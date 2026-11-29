@@ -168,6 +168,94 @@ double audioexport::exportAudioRampFactor(const ClipInfo &clip, bool reversed, d
     return std::abs(factor - 1.0) <= 1e-9 ? 1.0 : factor;
 }
 
+bool audioexport::exportAudioHasVariableRamp(const ClipInfo &clip, bool reversed,
+                                             double entrySpeed, bool envForce)
+{
+    bool nonConstant = false;
+    exportAudioRampFactor(clip, reversed, entrySpeed, envForce, &nonConstant);
+    return nonConstant;
+}
+
+double audioexport::variableRampSourceTimeSec(double timelineLocalSec, double entrySpeed,
+                                              const speedramp::SpeedRamp &ramp)
+{
+    if (!std::isfinite(timelineLocalSec) || timelineLocalSec <= 0.0)
+        return 0.0;
+    const double effSpeed = qBound(speedramp::SpeedRamp::kMinSpeed,
+                                   (std::isfinite(entrySpeed) && entrySpeed > 0.0) ? entrySpeed : 1.0,
+                                   speedramp::SpeedRamp::kMaxSpeed);
+    const qint64 scaledUs = qRound64(timelineLocalSec * effSpeed * 1000000.0);
+    return static_cast<double>(ramp.timelineToSourceUs(scaledUs)) / 1000000.0;
+}
+
+bool audioexport::resampleVariableSpeedRamp(const std::vector<float> &srcInterleaved,
+                                            int sampleRate, int channels,
+                                            double entrySpeed,
+                                            const speedramp::SpeedRamp &ramp,
+                                            double timelineLengthSec,
+                                            std::vector<float> &outInterleaved)
+{
+    if (sampleRate <= 0 || channels < 1 || !std::isfinite(timelineLengthSec)
+        || timelineLengthSec <= 0.0 || srcInterleaved.empty())
+        return false;
+
+    const size_t srcFrames = srcInterleaved.size() / static_cast<size_t>(channels);
+    if (srcFrames == 0)
+        return false;
+
+    const qint64 outFrames = qMax<qint64>(1, qRound64(timelineLengthSec * static_cast<double>(sampleRate)));
+    outInterleaved.assign(static_cast<size_t>(outFrames) * static_cast<size_t>(channels), 0.0f);
+
+    const double invSr = 1.0 / static_cast<double>(sampleRate);
+    const double srD = static_cast<double>(sampleRate);
+    const double maxSrcFrame = static_cast<double>(srcFrames - 1);
+    // 2 ms cosine taper at the very end of the source buffer to avoid a click
+    // if a fast ramp exhausts the source before timelineLengthSec.
+    const double fadeFrames = std::min(static_cast<double>(srcFrames) * 0.25,
+                                       std::max(1.0, 0.002 * srD));
+    const double fadeStartFrame = maxSrcFrame - fadeFrames;
+
+    auto sampleAt = [&](qint64 idx, int ch) -> double {
+        const qint64 clamped = qBound<qint64>(0, idx, static_cast<qint64>(srcFrames) - 1);
+        return static_cast<double>(srcInterleaved[static_cast<size_t>(clamped) * static_cast<size_t>(channels) + static_cast<size_t>(ch)]);
+    };
+
+    for (qint64 k = 0; k < outFrames; ++k) {
+        const double tSec = static_cast<double>(k) * invSr;
+        const double srcSec = variableRampSourceTimeSec(tSec, entrySpeed, ramp);
+        const double srcPos = srcSec * srD;
+        if (srcPos < 0.0 || srcPos > maxSrcFrame)
+            continue; // silence after source exhaustion
+
+        const qint64 i1 = static_cast<qint64>(std::floor(srcPos));
+        const double frac = srcPos - static_cast<double>(i1);
+        const double f2 = frac * frac;
+        const double f3 = f2 * frac;
+
+        double endTaper = 1.0;
+        if (fadeFrames > 0.0 && srcPos > fadeStartFrame) {
+            const double u = std::clamp((srcPos - fadeStartFrame) / fadeFrames, 0.0, 1.0);
+            endTaper = 0.5 * (1.0 + std::cos(3.14159265358979323846 * u));
+        }
+
+        const size_t outBase = static_cast<size_t>(k) * static_cast<size_t>(channels);
+        for (int ch = 0; ch < channels; ++ch) {
+            // 4-point Catmull-Rom cubic interpolation
+            const double p0 = sampleAt(i1 - 1, ch);
+            const double p1 = sampleAt(i1,     ch);
+            const double p2 = sampleAt(i1 + 1, ch);
+            const double p3 = sampleAt(i1 + 2, ch);
+            const double y = 0.5 * ((2.0 * p1)
+                + (-p0 + p2) * frac
+                + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * f2
+                + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * f3);
+            outInterleaved[outBase + static_cast<size_t>(ch)] =
+                static_cast<float>(std::clamp(y * endTaper, -1.0, 1.0));
+        }
+    }
+    return true;
+}
+
 QString audioexport::singleChainForTest(const MixPlan &plan, int index)
 {
     if (index < 0 || index >= plan.entries.size())
@@ -427,7 +515,8 @@ audioexport::MixPlan audioexport::buildMixPlan(Timeline *timeline, AudioMixer *m
             audioTracks[entry.sourceTrack]->clips()[entry.sourceClipIndex],
             reversedFlags.value(entryIndex, false), entry.speed, atempoEnvForce, nonConstant);
     };
-    // Warn before the passthrough return, so a passthrough export warns too.
+    // Wave 37: variable (non-constant) speed ramps with atempo enabled are resampled
+    // in C++ float PCM on the track-FX path rather than falling back to 1x passthrough.
     for (int entryIndex = 0; entryIndex < entries.size(); ++entryIndex) {
         const PlaybackEntry &entry = entries[entryIndex];
         if (entry.audioMuted || !trackAudible(entry.sourceTrack)
@@ -436,11 +525,8 @@ audioexport::MixPlan audioexport::buildMixPlan(Timeline *timeline, AudioMixer *m
             continue;
         bool nonConstant = false;
         rampFactorOf(entryIndex, &nonConstant);
-        if (nonConstant) {
-            qWarning().noquote()
-                << QStringLiteral("Export audio: the speed ramp of a clip that follows speed is not constant; its audio is exported without the ramp: %1")
-                       .arg(entry.filePath);
-        }
+        if (nonConstant)
+            plan.useTrackFx = true;
     }
     if (options.forcedOutputPath.isEmpty() && !plan.useTrackFx && !plan.useMasterEq
         && loudnessauto::timelineAudioMatchesPassthrough(timeline)) {
@@ -458,6 +544,7 @@ audioexport::MixPlan audioexport::buildMixPlan(Timeline *timeline, AudioMixer *m
     plan.entries.reserve(entries.size());
     plan.reversed.reserve(entries.size());
     plan.rampFactors.reserve(entries.size());
+    plan.variableRamps.reserve(entries.size());
     plan.channelModes.reserve(entries.size());
     for (int entryIndex = 0; entryIndex < entries.size(); ++entryIndex) {
         const PlaybackEntry &entry = entries[entryIndex];
@@ -478,10 +565,20 @@ audioexport::MixPlan audioexport::buildMixPlan(Timeline *timeline, AudioMixer *m
                        .arg(entry.filePath);
             continue;
         }
-        const double rampFactor = rampFactorOf(entryIndex, nullptr);
+        bool nonConstant = false;
+        const double rampFactor = rampFactorOf(entryIndex, &nonConstant);
+        speedramp::SpeedRamp varRamp;
+        if (nonConstant
+            && entry.sourceTrack >= 0 && entry.sourceTrack < audioTracks.size()
+            && audioTracks[entry.sourceTrack]
+            && entry.sourceClipIndex >= 0
+            && entry.sourceClipIndex < audioTracks[entry.sourceTrack]->clips().size()) {
+            varRamp = audioTracks[entry.sourceTrack]->clips()[entry.sourceClipIndex].speedRamp;
+        }
         plan.entries.append(entry);
         plan.reversed.append(reversed);
         plan.rampFactors.append(rampFactor);
+        plan.variableRamps.append(varRamp);
         plan.channelModes.append(audioChannelModeForPlaybackEntry(entry));
     }
     return plan;
@@ -666,6 +763,16 @@ QString audioexport::executeMixPlan(const MixPlan &plan, const std::function<boo
                     }
                     if (samples.size() > keep)
                         samples.resize(keep);
+                }
+                // Wave 37: variable speed-ramp C++ Catmull-Rom resampling.
+                const speedramp::SpeedRamp varRamp = plan.variableRamps.value(i);
+                if (!varRamp.keyframes.isEmpty()) {
+                    std::vector<float> resampled;
+                    if (resampleVariableSpeedRamp(samples, rate, channels, entry.speed,
+                                                  varRamp, entry.timelineEnd - entry.timelineStart,
+                                                  resampled)) {
+                        samples = std::move(resampled);
+                    }
                 }
                 buffers.push_back({qRound64(entry.timelineStart * AudioMixer::kSampleRateHz),
                                    std::move(samples)});
