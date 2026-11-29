@@ -2052,7 +2052,7 @@ int runRampExportSelftest()
         tally.gate(7, ok, d.str());
     }
 
-    // ---- G8: a ramp that is not constant: the base exe's chain and one warning ----
+    // ---- G8: a ramp that is not constant: Wave 37 routes to C++ variable-ramp PCM resampling ----
     {
         std::ostringstream d;
         bool ok = wavOk;
@@ -2067,14 +2067,16 @@ int runRampExportSelftest()
             const int warnings = g_rampWarnings.load();
             const int i = planIndex(plan, 0);
             const QStringList chains = i >= 0 ? chainsOf(plan, i) : QStringList{QString(), QString(), QString()};
+            const bool hasVar = i >= 0 && !plan.variableRamps.value(i).keyframes.isEmpty();
             const std::string name = atempo ? "g6.twokey" : "g8.twokeyoff";
-            d << (atempo ? " on:" : " off:") << "warnings=" << warnings;
-            ok = warnings == (atempo ? 1 : 0) && ok;
+            d << (atempo ? " on:" : " off:") << "warnings=" << warnings << " var=" << hasVar;
+            ok = (warnings == 0) && (hasVar == atempo) && (!atempo || plan.useTrackFx) && ok;
             ok = pinned(name + ".single", sha16Of(chains[0].toUtf8()), d) && ok;
             ok = pinned(name + ".pre", sha16Of(chains[1].toUtf8()), d) && ok;
             ok = pinned(name + ".post", sha16Of(chains[2].toUtf8()), d) && ok;
         }
-        // A lone untrimmed clip on V1's file is passthrough: the warning still fires (atempo on).
+        // A lone untrimmed clip on V1's file: atempo on disables passthrough so C++ variable-ramp
+        // resampling runs; atempo off keeps passthrough.
         for (bool atempo : {true, false}) {
             ClipInfo a = audioClip(movA, 0.0, 10.0, 0.0, atempo);
             a.speedRamp.keyframes = {{0, 1.0}, {1000000, 2.0}};
@@ -2086,11 +2088,10 @@ int runRampExportSelftest()
             const int warnings = g_rampWarnings.load();
             d << (atempo ? " passthrough-on:" : " passthrough-off:") << "passthrough=" << passthrough
               << " warnings=" << warnings;
-            ok = passthrough && warnings == (atempo ? 1 : 0) && ok;
+            ok = (passthrough == !atempo) && (warnings == 0) && ok;
         }
         // A project-loaded ramp whose first key starts after clip time 0 holds source 0
-        // before that key, so it is not a constant speed from timeline 0: factor 1, base-exe
-        // chain, and one warning when atempo is on (none when off).
+        // before that key, so it is also routed to C++ variable-ramp resampling when atempo is on.
         {
             const QJsonObject lateJson = QJsonDocument::fromJson(
                 QByteArrayLiteral(R"({"keyframes":[{"t":1000000,"s":1.5}]})")).object();
@@ -2110,10 +2111,11 @@ int runRampExportSelftest()
                 const int warnings = g_rampWarnings.load();
                 const int i = planIndex(plan, 0);
                 const double factor = i >= 0 ? plan.rampFactors.value(i, 1.0) : -1.0;
+                const bool hasVar = i >= 0 && !plan.variableRamps.value(i).keyframes.isEmpty();
                 const QStringList chains = i >= 0 ? chainsOf(plan, i) : QStringList{QString(), QString(), QString()};
-                const bool legOk = factor == 1.0 && warnings == (atempo ? 1 : 0);
-                d << (atempo ? " late-on:" : " late-off:") << "f=" << factor << " warnings=" << warnings
-                  << (legOk ? "" : " [FAIL]");
+                const bool legOk = factor == 1.0 && warnings == 0 && (hasVar == atempo);
+                d << (atempo ? " late-on:" : " late-off:") << "f=" << factor << " var=" << hasVar
+                  << " warnings=" << warnings << (legOk ? "" : " [FAIL]");
                 ok = legOk && ok;
                 ok = pinned("g6.off15.single", sha16Of(chains[0].toUtf8()), d) && ok;
                 ok = pinned("g6.off15.pre", sha16Of(chains[1].toUtf8()), d) && ok;

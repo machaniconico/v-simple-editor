@@ -4,6 +4,7 @@
 #include "AudioMixer.h"
 #include "AudioTrackFx.h"
 #include "PlaybackTypes.h"
+#include "SpeedRampData.h"
 #include <QMap>
 #include <QString>
 #include <QStringList>
@@ -60,6 +61,9 @@ struct MixPlan {
     QVector<bool> reversed;
     // Per entry: the resample factor of exportAudioRampFactor (1.0 = no speed stage).
     QVector<double> rampFactors;
+    // Wave 37: per-entry variable (non-constant) speed ramp for C++ Catmull-Rom
+    // resampling on the PCM float track-FX path (empty keyframes = not variable).
+    QVector<speedramp::SpeedRamp> variableRamps;
     QVector<AudioChannelMode> channelModes;
     QMap<int, trackfx::Chain> trackChains;
     QMap<int, AudioEQConfig> legacyEqConfigs;
@@ -94,6 +98,22 @@ struct MixPlan {
 // such a clip's ramp has keyframes of different speeds (export keeps it ramp-free).
 double exportAudioRampFactor(const ClipInfo &clip, bool reversed, double entrySpeed,
                              bool envForce, bool *nonConstant = nullptr);
+// Wave 37: true when a forward non-sequence-ref clip with atempo enabled carries
+// a non-constant speed ramp that executeMixPlan resamples in C++ float PCM.
+bool exportAudioHasVariableRamp(const ClipInfo &clip, bool reversed, double entrySpeed,
+                                bool envForce);
+// Exact source time (seconds) corresponding to clip-local timeline time under
+// entrySpeed * ramp, matching SpeedRamp::timelineToSourceUs / preview mixer.
+double variableRampSourceTimeSec(double timelineLocalSec, double entrySpeed,
+                                 const speedramp::SpeedRamp &ramp);
+// Resamples interleaved float PCM according to a variable speed ramp using
+// 4-point Catmull-Rom cubic interpolation with a click-free 2 ms end taper.
+bool resampleVariableSpeedRamp(const std::vector<float> &srcInterleaved,
+                               int sampleRate, int channels,
+                               double entrySpeed,
+                               const speedramp::SpeedRamp &ramp,
+                               double timelineLengthSec,
+                               std::vector<float> &outInterleaved);
 // GUI thread only: reads the Timeline, the mixer and the global playback bindings.
 MixPlan buildMixPlan(Timeline *timeline, AudioMixer *mixer, const MixOptions &options);
 // Selftest: the filter text executeMixPlan hands ffmpeg for plan entry `index`: the single
