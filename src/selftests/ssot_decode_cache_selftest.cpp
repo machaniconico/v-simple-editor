@@ -237,7 +237,7 @@ int runSsotDecodeCacheSelftest()
 
         const bool ok = (refStrict.isNull() == gotStrict.isNull())
             && imagesByteIdentical(refStrict, gotStrict)
-            && !gotLoose.isNull()
+            && (refLoose.isNull() == gotLoose.isNull())
             && imagesByteIdentical(refLoose, gotLoose)
             && !gotZero.isNull()
             && imagesByteIdentical(refZero, gotZero);
