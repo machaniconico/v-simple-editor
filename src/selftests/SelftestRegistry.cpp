@@ -205,6 +205,7 @@ int runSpeedRampAudioSelftest();
 int runSsotDecodeCacheSelftest();
 int runRampPlaybackSyncSelftest();
 int runStreamingAuthHarnessSelftest();
+int runWave46CarryoverSelftest();
 int runLoudnessExportWireSelftest();
 int runLoudnessPersistSelftest();
 int runLoudnessSelftest();
@@ -1017,6 +1018,8 @@ const ArgvSelftestEntry kArgvSelftests[] = {
       "Wave 40 Speed-Ramp Real-Time Playback Pacing & A/V Clamp SSOT: clampedTimelineToSourceUs/clampedSourceToTimelineUs [0.1,10.0] parity across ClipInfo/AudioExportMix/VideoPlayer, effectiveClipSourceSpeedAt, and real-time 1.5x/0.5x wall-clock pacing (7 gates)" },
     { "streaming-auth-harness", "VEDITOR_STREAMING_AUTH_HARNESS_SELFTEST", runStreamingAuthHarnessSelftest, true,
       "Wave 43 Streaming Pipeline Real-Authentication Harness (YouTube/Vimeo/Twitch/X/Instagram): secret redaction, env resolution, fail-closed missing creds, strict HTTP 200/401 preflight probes, Twitch RTMP key validation, and 5-platform batch verification (8 gates)" },
+    { "wave46-carryover", "VEDITOR_WAVE46_CARRYOVER_SELFTEST", runWave46CarryoverSelftest, true,
+      "Wave 46 Long-Standing Carryover Resolution: CHILD-3D-FOLLOW 3D null projection tracking under Camera3D, 2D parent preservation, BrushAnimation LRU render cache & fast playback downsampling (6 gates)" },
     { "gpu-composite-flag", "VEDITOR_GPU_COMPOSITE_FLAG_SELFTEST", runGpuCompositeFlagSelftest, false,
       "GPU合成フラグ解決(env OR settings)の純粋リゾルバ検証" },
     { "gpu-composite-math", "VEDITOR_GPU_COMPOSITE_MATH_SELFTEST", runGpuCompositeMathSelftest, false,

@@ -217,12 +217,25 @@ void BrushAnimation::setText(const QString &text, const QFont &font, const QPoin
 
 void BrushAnimation::setBrushWidth(double width)
 {
-    m_brushWidth = std::max(width, kMinBrushWidth);
+    const double next = std::max(width, kMinBrushWidth);
+    if (std::abs(next - m_brushWidth) > 1e-9) {
+        m_brushWidth = next;
+        clearRenderCache();
+    }
 }
 
 void BrushAnimation::setMode(BrushAnimationMode mode)
 {
-    m_mode = mode;
+    if (m_mode != mode) {
+        m_mode = mode;
+        clearRenderCache();
+    }
+}
+
+void BrushAnimation::clearRenderCache() const
+{
+    QMutexLocker lock(&m_cacheMutex);
+    m_renderCache.clear();
 }
 
 void BrushAnimation::setProgress(double progress)
@@ -235,7 +248,7 @@ double BrushAnimation::totalLength() const
     return m_totalLength;
 }
 
-QImage BrushAnimation::renderFrame(QSize canvasSize, double progress) const
+QImage BrushAnimation::renderFrameUncached(QSize canvasSize, double clampedProgress) const
 {
     QImage image(canvasSize, QImage::Format_ARGB32_Premultiplied);
     image.fill(Qt::transparent);
@@ -244,7 +257,6 @@ QImage BrushAnimation::renderFrame(QSize canvasSize, double progress) const
         return image;
     }
 
-    const double clampedProgress = clampUnit(progress);
     if (clampedProgress <= 0.0) {
         return image;
     }
@@ -277,6 +289,79 @@ QImage BrushAnimation::renderFrame(QSize canvasSize, double progress) const
     painter.setBrush(Qt::white);
     painter.drawPath(stroked);
     return image;
+}
+
+QImage BrushAnimation::renderFrame(QSize canvasSize, double progress) const
+{
+    const double clampedProgress = clampUnit(progress);
+    if (!canvasSize.isValid() || m_totalLength <= kLengthEpsilon || m_text.isEmpty()
+        || clampedProgress <= 0.0) {
+        return renderFrameUncached(canvasSize, clampedProgress);
+    }
+
+    constexpr int kMaxCachedBrushFrames = 16;
+    const int qProg = qRound(clampedProgress * 10000.0);
+    {
+        QMutexLocker lock(&m_cacheMutex);
+        for (auto it = m_renderCache.end(); it != m_renderCache.begin(); ) {
+            --it;
+            if (it->canvasSize == canvasSize && it->quantizedProgress == qProg) {
+                QImage hit = it->image;
+                auto nextIt = std::next(it);
+                if (nextIt != m_renderCache.end())
+                    m_renderCache.splice(m_renderCache.end(), m_renderCache, it);
+                m_cacheHits.fetch_add(1, std::memory_order_relaxed);
+                return hit;
+            }
+        }
+    }
+
+    m_cacheMisses.fetch_add(1, std::memory_order_relaxed);
+    QImage rendered = renderFrameUncached(canvasSize, clampedProgress);
+    {
+        QMutexLocker lock(&m_cacheMutex);
+        if (static_cast<int>(m_renderCache.size()) >= kMaxCachedBrushFrames)
+            m_renderCache.pop_front();
+        m_renderCache.push_back({canvasSize, qProg, rendered});
+    }
+    return rendered;
+}
+
+QImage BrushAnimation::renderFrameFast(QSize canvasSize, double progress, int downsampleDivisor) const
+{
+    const int div = qBound(1, downsampleDivisor, 4);
+    if (div == 1 || !canvasSize.isValid())
+        return renderFrame(canvasSize, progress);
+
+    const QSize smallSize(qMax(1, canvasSize.width() / div), qMax(1, canvasSize.height() / div));
+    QImage small(smallSize, QImage::Format_ARGB32_Premultiplied);
+    small.fill(Qt::transparent);
+
+    const double clampedProgress = clampUnit(progress);
+    if (m_totalLength <= kLengthEpsilon || m_text.isEmpty() || clampedProgress <= 0.0)
+        return QImage(canvasSize, QImage::Format_ARGB32_Premultiplied);
+
+    QPainterPath sourcePath = (m_mode == PerCharacter)
+        ? buildPerCharacterPath(m_characterPaths, m_characterLengths, clampedProgress)
+        : buildPerStrokePath(m_fullPath, m_totalLength, clampedProgress);
+    if (sourcePath.isEmpty())
+        return small.scaled(canvasSize, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+
+    QPainterPathStroker stroker;
+    stroker.setWidth(std::max(m_brushWidth, kMinBrushWidth));
+    stroker.setCapStyle(Qt::RoundCap);
+    stroker.setJoinStyle(Qt::RoundJoin);
+    stroker.setMiterLimit(4.0);
+    const QPainterPath stroked = stroker.createStroke(sourcePath);
+    if (!stroked.isEmpty()) {
+        QPainter p(&small);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        p.scale(1.0 / div, 1.0 / div);
+        p.setPen(Qt::NoPen);
+        p.setBrush(Qt::white);
+        p.drawPath(stroked);
+    }
+    return small.scaled(canvasSize, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
 }
 
 QJsonObject BrushAnimation::toJson() const
@@ -327,6 +412,7 @@ void BrushAnimation::fromJson(const QJsonObject &obj)
 
 void BrushAnimation::rebuildGeometry()
 {
+    clearRenderCache();
     m_fullPath = QPainterPath();
     m_characterPaths.clear();
     m_characterLengths.clear();
