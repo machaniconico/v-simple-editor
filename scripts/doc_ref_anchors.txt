@@ -1,7 +1,7 @@
 # doc_ref_check anchors (UTF-8): path:range<TAB>literal. The first TAB splits; the literal may contain spaces.
 # The key is the resolved reference (a basename is enough when it is unique); the literal must appear in the range (+- --slack).
 # A literal shorter than 6 chars or on more than 3 lines of the target is a WEAK_ANCHOR; one no reference uses is an UNUSED_ANCHOR.
-README.md:833	ブラシを持つクリップの RenderInPlace
+README.md:834	ブラシを持つクリップの RenderInPlace
 src/AudioExportMix.cpp:297	audioexport::sortedDedupedEnvelope(
 src/AudioExportMix.cpp:309	audio::clampClipGain(point.gain)
 src/AudioExportMix.cpp:323	audioexport::mergeDuckingEnvelope(
@@ -49,7 +49,7 @@ src/Timeline.cpp:2207	secondHalf.leadIn = Transition{};
 src/Timeline.cpp:2280	secondHalf.dynamicTimeOffsetSec += cutLocalSec;
 src/TimelineFrameRenderer.cpp:1900	bool timelineBrushWantsSpecialPath(
 src/TimelineFrameRenderer.cpp:2365-2368	hit.decodable = clipgeom::isNullObjectFilePath(
-src/TimelineFrameRenderer.cpp:3460	V1 base painted last
+src/TimelineFrameRenderer.cpp:3483	V1 base painted last
 src/VideoPlayer.cpp:4519	tlrender::EchoFrameProvider echoFrameProvider;
 src/VideoPlayer.cpp:4606	return VideoEffectProcessor::applyEffectStack(
 src/clipanim/ClipAnim.cpp:712	Layer3DTransform layer3DAt(
