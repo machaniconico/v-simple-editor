@@ -203,6 +203,7 @@ int runSequenceSettingsSelftest();
 int runBladeMcpRippleSelftest();
 int runSpeedRampAudioSelftest();
 int runSsotDecodeCacheSelftest();
+int runRampPlaybackSyncSelftest();
 int runLoudnessExportWireSelftest();
 int runLoudnessPersistSelftest();
 int runLoudnessSelftest();
@@ -1011,6 +1012,8 @@ const ArgvSelftestEntry kArgvSelftests[] = {
       "Wave 37 Variable Speed-Ramp Audio Export & Preview Parity: 4-point Catmull-Rom cubic resampling, click/pitch timing on accel/decel ramps, source exhaustion cosine taper, MixPlan routing, end-to-end FFmpeg WAV export, timelineToSourceUs parity (8 gates)" },
     { "ssot-decode-cache", "VEDITOR_SSOT_DECODE_CACHE_SELFTEST", runSsotDecodeCacheSelftest, true,
       "Wave 38 A7 SSOT Decode Acceleration: persistent FFmpeg decoder session pool, sequential forward seek avoidance, reverse GOP AVFrame buffer, byte-budgeted LRU frame/interval cache, EOF/flush parity, file-change invalidation, thread-safety & renderFrameAt throughput (8 gates)" },
+    { "ramp-playback-sync", "VEDITOR_RAMP_PLAYBACK_SYNC_SELFTEST", runRampPlaybackSyncSelftest, true,
+      "Wave 40 Speed-Ramp Real-Time Playback Pacing & A/V Clamp SSOT: clampedTimelineToSourceUs/clampedSourceToTimelineUs [0.1,10.0] parity across ClipInfo/AudioExportMix/VideoPlayer, effectiveClipSourceSpeedAt, and real-time 1.5x/0.5x wall-clock pacing (6 gates)" },
     { "gpu-composite-flag", "VEDITOR_GPU_COMPOSITE_FLAG_SELFTEST", runGpuCompositeFlagSelftest, false,
       "GPU合成フラグ解決(env OR settings)の純粋リゾルバ検証" },
     { "gpu-composite-math", "VEDITOR_GPU_COMPOSITE_MATH_SELFTEST", runGpuCompositeMathSelftest, false,

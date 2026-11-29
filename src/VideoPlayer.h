@@ -521,6 +521,11 @@ private:
     // the front, V2/V3/... follow. Empty if no entry is active at timelineUs
     // (no edge-case fallback to first/last; the composite path treats an
     // empty result as "no frame to draw").
+    // Wave 40 (S0-2 (b)): instantaneous effective source-per-timeline speed of
+    // `entryIdx` at `timelineUs`, combining uniform entry speed and SpeedRamp
+    // clamped to [SpeedRamp::kMinSpeed, SpeedRamp::kMaxSpeed].
+    double effectiveClipSourceSpeedAt(int entryIdx, int64_t timelineUs) const;
+
     QVector<int> findActiveEntriesAt(int64_t timelineUs) const;
     bool isTimelinePositionInGap(int64_t timelineUs) const;
     int64_t entryLocalPositionUs(int entryIdx, int64_t timelineUs) const;

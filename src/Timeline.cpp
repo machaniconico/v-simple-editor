@@ -110,10 +110,9 @@ double ClipInfo::sourceSecondAtLocalTime(double localSec) const
         if (speedRamp.isIdentity()) {
             sourceSecond += boundedLocal * uniformSpeed;
         } else {
-            const qint64 scaledTimelineUs = qRound64(
-                boundedLocal * uniformSpeed * 1'000'000.0);
+            const qint64 localUs = qRound64(boundedLocal * 1'000'000.0);
             sourceSecond += static_cast<double>(
-                speedRamp.timelineToSourceUs(scaledTimelineUs)) / 1'000'000.0;
+                speedRamp.clampedTimelineToSourceUs(localUs, uniformSpeed)) / 1'000'000.0;
         }
     }
 
@@ -165,8 +164,8 @@ double ClipInfo::localSecondAtSourceTime(double sourceSec) const
         return targetOffset / uniformSpeed;
     const qint64 sourceOffsetUs = qRound64(targetOffset * 1'000'000.0);
     return qMax(0.0, static_cast<double>(
-        speedRamp.sourceToTimelineUs(sourceOffsetUs))
-        / uniformSpeed / 1'000'000.0);
+        speedRamp.clampedSourceToTimelineUs(sourceOffsetUs, uniformSpeed))
+        / 1'000'000.0);
 }
 
 bool ClipInfo::sourceTimeRunsBackwardAtLocalTime(double localSec) const
