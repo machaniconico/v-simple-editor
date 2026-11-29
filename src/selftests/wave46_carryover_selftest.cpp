@@ -46,11 +46,13 @@ ClipInfo makeSolidShape(const QColor &color, double duration, double scale = 1.0
     c.duration = duration;
     c.speed = 1.0;
     c.videoScale = scale;
-    ShapeItem sh;
+    Shape sh;
     sh.type = ShapeType::Rectangle;
-    sh.rect = QRectF(0.0, 0.0, 1.0, 1.0);
-    sh.fillColor = color;
-    sh.strokeWidth = 0.0;
+    sh.position = QPointF(0.5, 0.5);
+    sh.properties.size = QSizeF(1.0, 1.0);
+    sh.fill.enabled = true;
+    sh.fill.color = color;
+    sh.stroke.enabled = false;
     c.shapes.append(sh);
     return c;
 }
@@ -79,9 +81,7 @@ int runWave46CarryoverSelftest()
 
         Camera3DState cam;
         cam.trueProjection = true;
-        cam.posX = 20.0; // camera shifted +20 px right -> world origin projects left
-        cam.posY = -10.0;
-        cam.posZ = 0.0;
+        cam.position = QVector3D(20.0f, -10.0f, 0.0f);
         tl.setProjectCamera(cam);
 
         // V1: dark blue background
@@ -89,14 +89,14 @@ int runWave46CarryoverSelftest()
         // V2: 3D Null object at world (30, 15, 0)
         tl.addVideoTrack();
         ClipInfo null3d;
-        null3d.filePath = clipgeom::kNullObjectFilePath;
+        null3d.filePath = clipgeom::nullObjectFilePath();
         null3d.inPoint = 0.0;
         null3d.outPoint = 2.0;
         null3d.duration = 2.0;
         null3d.is3DLayer = true;
-        null3d.layer3D.posX = 30.0;
-        null3d.layer3D.posY = 15.0;
-        null3d.layer3D.posZ = 0.0;
+        null3d.layer3D.worldX = 30.0;
+        null3d.layer3D.worldY = 15.0;
+        null3d.layer3D.positionZ = 0.0;
         tl.videoTracks()[1]->addClip(null3d);
 
         // V3: small red square child parented to V2's 3D null
@@ -133,7 +133,7 @@ int runWave46CarryoverSelftest()
         tl.videoTracks()[0]->addClip(makeSolidShape(QColor(10, 20, 60), 2.0, 1.0));
         tl.addVideoTrack();
         ClipInfo null2d;
-        null2d.filePath = clipgeom::kNullObjectFilePath;
+        null2d.filePath = clipgeom::nullObjectFilePath();
         null2d.duration = 2.0;
         null2d.outPoint = 2.0;
         null2d.is3DLayer = false;
@@ -238,21 +238,19 @@ int runWave46CarryoverSelftest()
 
         Camera3DState cam;
         cam.trueProjection = true;
-        cam.posX = -15.0;
-        cam.posY = 12.0;
-        cam.posZ = -100.0; // pull camera back
+        cam.position = QVector3D(-15.0f, 12.0f, -100.0f);
         tl.setProjectCamera(cam);
 
         tl.videoTracks()[0]->addClip(makeSolidShape(QColor(10, 20, 60), 2.0, 1.0));
         tl.addVideoTrack();
         ClipInfo null3d;
-        null3d.filePath = clipgeom::kNullObjectFilePath;
+        null3d.filePath = clipgeom::nullObjectFilePath();
         null3d.duration = 2.0;
         null3d.outPoint = 2.0;
         null3d.is3DLayer = true;
-        null3d.layer3D.posX = -25.0;
-        null3d.layer3D.posY = 20.0;
-        null3d.layer3D.posZ = 50.0;
+        null3d.layer3D.worldX = -25.0;
+        null3d.layer3D.worldY = 20.0;
+        null3d.layer3D.positionZ = 50.0;
         tl.videoTracks()[1]->addClip(null3d);
 
         tl.addVideoTrack();
