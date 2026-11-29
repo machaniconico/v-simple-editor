@@ -338,15 +338,15 @@ int runSsotDecodeCacheSelftest()
     // ── G8: End-to-end tlrender::renderFrameAt parity & throughput speedup ──
     {
         Timeline tl;
-        tl.setProjectFps(kFps);
-        tl.setProjectOutputSize(QSize(kW, kH));
+        tl.setProjectOutputConfig(kW, kH, true, kFps);
         ClipInfo clip;
         clip.filePath = videoPath;
         clip.inPoint = 0.0;
         clip.outPoint = 2.0;
         clip.duration = 2.0;
         clip.speed = 1.0;
-        tl.addVideoClip(0, clip);
+        if (!tl.videoTracks().isEmpty() && tl.videoTracks().first())
+            tl.videoTracks().first()->addClip(clip);
 
         auto &globalCache = playback::SsotDecodeCache::instance();
         globalCache.clear();
