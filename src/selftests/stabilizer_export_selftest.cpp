@@ -3855,16 +3855,15 @@ int runStabilizerExportSelftest()
                         ok = ok && run.sync <= 1;
                     ok17 = ok && ok17;
                 }
-                // (e) previewSeek (non-precise) to f70 -> play(); plain is recorded.
+                // (e) previewSeek (non-precise) to f70 -> play(); Wave 39 resolved A3 on plain too.
                 {
                     seekMs(r, 30, true);
                     seekMs(r, 70, false);
                     d << " (e) previewSeek playhead=" << playhead(r) << "us";
                     Run run = play17(r, frameUs(76), 3000);
-                    const bool ok = flow17(ssot ? "(e) previewSeek f70" : "(e) previewSeek f70 [A3 declared, recorded]",
+                    const bool ok = flow17(ssot ? "(e) previewSeek f70" : "(e) previewSeek f70 [A3 resolved]",
                                            run, frameUs(73));
-                    if (ssot)
-                        ok17 = ok && (kind != 'N' || run.sync <= 1) && ok17;
+                    ok17 = ok && ((kind != 'N' && kind != 'P') || run.sync <= 1) && ok17;
                 }
                 if (kind == 'N') {
                     // (f) [N] a precise seek (KeepDecoder) -> play() and 1F->: at most one
@@ -3923,8 +3922,9 @@ int runStabilizerExportSelftest()
                     d << " (h) cpu composite box=" << box << "f expect " << expect << "f syncs="
                       << fxSyncs << " cpuStack=" << cpuStack << " fxComparable=" << fxComparable
                       << " fxDiff=" << fxDiff;
-                    if (media) {
-                        bool ok = flow17("(h) play", run, from + frameUs(3)) && fxSyncs == 1
+                    if (media || kind == 'P') {
+                        bool ok = flow17("(h) play", run, from + frameUs(3))
+                            && (media ? fxSyncs == 1 : fxSyncs == 0)
                             && run.sync == 0 && cpuStack;
                         if (r.gl)
                             ok = ok && box == expect && fxComparable && fxDiff > 0 && fxDiff < 255;
@@ -3932,13 +3932,14 @@ int runStabilizerExportSelftest()
                             d << " (h) composite skipped (GL unavailable)";
                         ok17 = ok && ok17;
                     } else {
-                        d << (ssot ? "" : " [declared, Wave 25]");
+                        d << (ssot ? "" : " [resolved Wave 39]");
                     }
                 }
                 if (kind == 'P') {
                     const int all = syncs(r) - syncs0;
                     d << " (f) plain syncs=" << all;
-                    ok17 = all == 0 && ok17;
+                    // Wave 39 (A3): at most 1 sync in (e) previewSeek -> play(); 0 elsewhere.
+                    ok17 = all <= 1 && ok17;
                 }
                 if (kind == 'N' || media)
                     ok17 = ctrlOk && ok17;
@@ -4653,11 +4654,10 @@ int runStabilizerExportSelftest()
                         ok18 = ok18 && ok;
                     }
                 }
-                // (d3) [pin] a seek into the gap (entry B already active), then 1F->:
-                // HEAD's values. The seek shows B#70 while renderFrameAt is empty
-                // (declared, Wave 25). Within a frame of B's start the seek's playhead
-                // reprojects onto it (g1 3005000 us, gN 3490000 us) and the step shows
-                // B#71; from 3.2 s the step lands on B's start (B#70). Each = renderFrameAt.
+                // (d3) Wave 39 (US-2403 G18 d3 resolved): a seek into a gap keeps the
+                // playhead at gapAt without snapping onto B's start, displays an empty
+                // frame matching renderFrameAt ("none"), and 1F-> lands cleanly on B's
+                // first frame (B#70) without skipping it.
                 struct Gap18 {
                     char kind;
                     qint64 gapAt;
@@ -4666,8 +4666,8 @@ int runStabilizerExportSelftest()
                     const char *pinFrame;
                 };
                 for (const Gap18 &g : {Gap18{'G', 3200000, 3200000, 3500000, "B#70"},
-                                       Gap18{'G', 3490000, 3500000, 3533334, "B#71"},
-                                       Gap18{'1', 3005000, 3010000, 3043333, "B#71"}}) {
+                                       Gap18{'G', 3490000, 3490000, 3500000, "B#70"},
+                                       Gap18{'1', 3005000, 3005000, 3010000, "B#70"}}) {
                     if (g.kind != x.kind)
                         continue;
                     seekTo(r, g.gapAt);
@@ -4680,12 +4680,12 @@ int runStabilizerExportSelftest()
                     const std::string shown = shown18(r);
                     const std::string refAt = frameId(ref(r, at));
                     const bool ok = seekPh == g.seekPinUs && entry0 == bIdx
-                        && shownIs(r, seekShown, bHead) && seekRef == "none" && at == g.pinUs
+                        && seekShown == "none" && seekRef == "none" && at == g.pinUs
                         && refAt == g.pinFrame && shownIs(r, shown, g.pinFrame);
-                    d << " (d3) [pin] seek " << g.gapAt << "us playhead=" << seekPh << "us (pin "
+                    d << " (d3) seek " << g.gapAt << "us playhead=" << seekPh << "us (expect "
                       << g.seekPinUs << ") entry=" << entry0 << " shown=" << seekShown
                       << " renderFrameAt=" << seekRef
-                      << " -> 1F-> playhead=" << at << "us (pin " << g.pinUs << ") shown=" << shown
+                      << " -> 1F-> playhead=" << at << "us (expect " << g.pinUs << ") shown=" << shown
                       << " renderFrameAt=" << refAt << " ok=" << ok;
                     ok18 = ok18 && ok;
                 }
