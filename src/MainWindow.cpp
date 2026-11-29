@@ -9648,8 +9648,22 @@ double MainWindow::clipSourceTimeAtPlayheadSeconds(int trackIdx, int clipIdx, co
                                        (m_timeline ? m_timeline->playheadPosition() : 0.0) - clipStart,
                                        clip.effectiveDuration());
     const double clipOut = clipSourceOutPoint(clip);
-    const double sourceSeconds = clip.inPoint + localSeconds * qMax(clip.speed, 0.0001);
+    // Wave 42 (F35 (iii)): delegate to ClipInfo::sourceSecondAtLocalTime so
+    // editing tools (roto, effect mask, auto-matte, object removal, deflicker)
+    // open the exact same source frame as preview and export on speed-ramped,
+    // time-remapped, and reversed clips.
+    ClipInfo resolved = clip;
+    if (resolved.outPoint <= resolved.inPoint && clipOut > resolved.inPoint)
+        resolved.outPoint = clipOut;
+    const double sourceSeconds = resolved.sourceSecondAtLocalTime(localSeconds);
     return qBound(clip.inPoint, sourceSeconds, clipOut);
+}
+
+// Test seam for Wave 42 (F35 (iii)) selftest without modifying MainWindow.h.
+double veditorClipSourceTimeAtPlayheadForTest(const MainWindow *w, int trackIdx, int clipIdx,
+                                              const ClipInfo &clip)
+{
+    return w ? w->clipSourceTimeAtPlayheadSeconds(trackIdx, clipIdx, clip) : clip.inPoint;
 }
 
 QImage MainWindow::decodeClipFrameAtSourceTime(const ClipInfo &clip, double sourceTimeSeconds) const

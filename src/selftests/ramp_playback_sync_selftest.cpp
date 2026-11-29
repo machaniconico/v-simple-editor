@@ -1,9 +1,13 @@
 #include "SelftestRegistry.h"
 #include "../AudioExportMix.h"
+#include "../MainWindow.h"
 #include "../SpeedRampData.h"
 #include "../Timeline.h"
 #include "../VideoPlayer.h"
 #include "../libavcore/Encode.h"
+
+double veditorClipSourceTimeAtPlayheadForTest(const MainWindow *w, int trackIdx, int clipIdx,
+                                              const ClipInfo &clip);
 
 #include <QColor>
 #include <QCoreApplication>
@@ -293,6 +297,59 @@ int runRampPlaybackSyncSelftest()
         const double s10 = player.effectiveClipSourceSpeedAt(0, 1'000'000);
         const bool ok = (std::abs(s10 - 1.0) < 1e-9);
         gate("G6", ok, QStringLiteral("identity 1.0x effectiveClipSourceSpeedAt=%1").arg(s10, 0, 'f', 3));
+    }
+
+    // ── G7: Wave 42 (F35 (iii)) Editing tools source-frame mapping with speed ramp / remap / reverse ──
+    {
+        MainWindow mw;
+        Timeline *tl = mw.findChild<Timeline *>();
+        bool ok = (tl != nullptr);
+        if (tl) {
+            ClipInfo ramped;
+            ramped.filePath = videoPath;
+            ramped.inPoint = 0.5;
+            ramped.outPoint = 5.5;
+            ramped.duration = 6.0;
+            ramped.speed = 1.0;
+            ramped.speedRamp.keyframes = {{0, 1.5}}; // 1.5x constant ramp
+            if (!tl->videoTracks().isEmpty() && tl->videoTracks().first())
+                tl->videoTracks().first()->addClip(ramped);
+
+            tl->setPlayheadPosition(1.0);
+            const double got15 = veditorClipSourceTimeAtPlayheadForTest(&mw, 0, 0, ramped);
+            const double exp15 = ramped.sourceSecondAtLocalTime(1.0); // 0.5 + 1.5 = 2.0
+
+            // Variable ramp 0.5x -> 2.0x over 2s: at t=1.0s, integral = (0.5 + 1.25)/2 * 1.0 = 0.875s -> 1.375s
+            ClipInfo varClip = ramped;
+            varClip.speedRamp.keyframes = {{0, 0.5}, {2'000'000, 2.0}};
+            const double gotVar = veditorClipSourceTimeAtPlayheadForTest(&mw, 0, 0, varClip);
+            const double expVar = varClip.sourceSecondAtLocalTime(1.0);
+
+            // Reversed clip: at t=1.0s on [0.5, 5.5] (1.0x), source = 5.5 - 1.0 = 4.5s
+            ClipInfo revClip = ramped;
+            revClip.speedRamp = speedramp::SpeedRamp::identity();
+            revClip.reversed = true;
+            const double gotRev = veditorClipSourceTimeAtPlayheadForTest(&mw, 0, 0, revClip);
+            const double expRev = revClip.sourceSecondAtLocalTime(1.0);
+
+            // Plain 1.0x clip stays unchanged: 0.5 + 1.0 = 1.5s
+            ClipInfo plainClip = ramped;
+            plainClip.speedRamp = speedramp::SpeedRamp::identity();
+            const double gotPlain = veditorClipSourceTimeAtPlayheadForTest(&mw, 0, 0, plainClip);
+
+            ok = (std::abs(got15 - exp15) < 1e-6 && std::abs(got15 - 2.0) < 1e-6)
+                && (std::abs(gotVar - expVar) < 1e-6 && std::abs(gotVar - 1.375) < 1e-3)
+                && (std::abs(gotRev - expRev) < 1e-6 && std::abs(gotRev - 4.5) < 1e-6)
+                && (std::abs(gotPlain - 1.5) < 1e-6);
+            gate("G7", ok,
+                 QStringLiteral("edit-tool F35(iii): 1.5x=%1(exp %2) var=%3(exp %4) rev=%5(exp %6) plain=%7")
+                     .arg(got15, 0, 'f', 3).arg(exp15, 0, 'f', 3)
+                     .arg(gotVar, 0, 'f', 3).arg(expVar, 0, 'f', 3)
+                     .arg(gotRev, 0, 'f', 3).arg(expRev, 0, 'f', 3)
+                     .arg(gotPlain, 0, 'f', 3));
+        } else {
+            gate("G7", false, QStringLiteral("MainWindow has no Timeline child"));
+        }
     }
 
     std::cout << "ramp-playback-sync summary: " << passed << " PASS, " << failed << " FAIL, 0 SKIP\n";
