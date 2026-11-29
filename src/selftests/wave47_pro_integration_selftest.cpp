@@ -36,14 +36,13 @@ ClipInfo makeSolidRectClip(const QColor &color, double durationSec, const QSize 
     s.fill.enabled = true;
     s.fill.color = color;
     s.stroke.enabled = false;
-    ShapeLayer layer;
-    layer.addShape(s);
 
     ClipInfo c;
-    c.filePath = shapeclip::shapeClipFilePath();
+    c.inPoint = 0.0;
     c.duration = durationSec;
     c.outPoint = durationSec;
-    c.shapeData = layer.toJson();
+    c.speed = 1.0;
+    c.shapes.append(s);
     return c;
 }
 
@@ -127,25 +126,23 @@ int runWave47ProIntegrationSelftest()
         g.connect(srcId, 0, invId, 0);
         g.connect(invId, 0, outId, 0);
 
-        Timeline tlSave;
-        tlSave.setProjectOutputConfig(canvas.width(), canvas.height(), true, 30.0);
+        ProjectData saveData;
         ClipInfo c0 = makeSolidRectClip(QColor(40, 80, 120), 1.0, canvas);
         c0.nodeGraphJson = g.toJson();
         ClipInfo c1 = makeSolidRectClip(QColor(40, 80, 120), 1.0, canvas); // empty nodeGraphJson
-        tlSave.videoTracks()[0]->addClip(c0);
-        tlSave.videoTracks()[0]->addClip(c1);
+        saveData.videoTracks.append(QVector<ClipInfo>{c0, c1});
 
-        const bool saved = ProjectFile::save(projPath, &tlSave);
+        const bool saved = ProjectFile::save(projPath, saveData);
         QFile rawFile(projPath);
         QByteArray rawBytes;
         if (rawFile.open(QIODevice::ReadOnly))
             rawBytes = rawFile.readAll();
 
-        Timeline tlLoad;
-        const bool loaded = ProjectFile::load(projPath, &tlLoad);
-        const bool hasTwo = loaded && tlLoad.videoTracks().size() >= 1 && tlLoad.videoTracks()[0]->clipCount() == 2;
-        const bool c0Preserved = hasTwo && !tlLoad.videoTracks()[0]->clipAt(0).nodeGraphJson.isEmpty();
-        const bool c1Empty = hasTwo && tlLoad.videoTracks()[0]->clipAt(1).nodeGraphJson.isEmpty();
+        ProjectData loadData;
+        const bool loaded = ProjectFile::load(projPath, loadData);
+        const bool hasTwo = loaded && loadData.videoTracks.size() >= 1 && loadData.videoTracks[0].size() == 2;
+        const bool c0Preserved = hasTwo && !loadData.videoTracks[0][0].nodeGraphJson.isEmpty();
+        const bool c1Empty = hasTwo && loadData.videoTracks[0][1].nodeGraphJson.isEmpty();
         const int keyCount = rawBytes.count("\"nodeGraph\"");
         const bool ok = saved && loaded && c0Preserved && c1Empty && (keyCount == 1);
         gate("G3", ok,
@@ -156,7 +153,9 @@ int runWave47ProIntegrationSelftest()
     // ── G4: MultiCamSession applySessionToTimeline + 1-step Undo ───────────────
     {
         Timeline tl;
-        tl.videoTracks()[0]->addClip(makeSolidRectClip(QColor(10, 10, 10), 5.0, canvas));
+        ClipInfo orig = makeSolidRectClip(QColor(10, 10, 10), 5.0, canvas);
+        orig.filePath = QStringLiteral("orig_clip.mp4");
+        tl.videoTracks()[0]->addClip(orig);
 
         MultiCamSession session;
         session.addSource(QStringLiteral("camA.mp4"), QStringLiteral("Cam A"));
@@ -169,16 +168,18 @@ int runWave47ProIntegrationSelftest()
         session.switchToCamera(0, 7.0);
 
         const int inserted = multicam::applySessionToTimeline(&tl, session, 0);
+        const auto &afterClips = tl.videoTracks()[0]->clips();
         const bool appliedOk = (inserted == 3)
-            && tl.videoTracks()[0]->clipCount() == 3
-            && tl.videoTracks()[0]->clipAt(0).filePath == QLatin1String("camA.mp4")
-            && tl.videoTracks()[0]->clipAt(1).filePath == QLatin1String("camB.mp4")
-            && std::abs(tl.videoTracks()[0]->clipAt(1).inPoint - 2.5) < 1e-6
-            && tl.videoTracks()[0]->clipAt(2).filePath == QLatin1String("camA.mp4");
+            && afterClips.size() == 3
+            && afterClips[0].filePath == QLatin1String("camA.mp4")
+            && afterClips[1].filePath == QLatin1String("camB.mp4")
+            && std::abs(afterClips[1].inPoint - 2.5) < 1e-6
+            && afterClips[2].filePath == QLatin1String("camA.mp4");
 
         tl.undo();
-        const bool undoOk = tl.videoTracks()[0]->clipCount() == 1
-            && tl.videoTracks()[0]->clipAt(0).filePath == shapeclip::shapeClipFilePath();
+        const auto &undoClips = tl.videoTracks()[0]->clips();
+        const bool undoOk = undoClips.size() == 1
+            && undoClips[0].filePath == QLatin1String("orig_clip.mp4");
         gate("G4", appliedOk && undoOk,
              QStringLiteral("MultiCamSession apply+undo: inserted=%1 appliedOk=%2 undoOk=%3")
                  .arg(inserted).arg(appliedOk).arg(undoOk));
@@ -197,12 +198,13 @@ int runWave47ProIntegrationSelftest()
         proj.switches.append(MultiCamSwitch{6'000'000, 1});
 
         const int inserted = multicam::applyProjectToTimeline(&tl, proj, 8.0, 0);
+        const auto &afterClips = tl.videoTracks()[0]->clips();
         const bool appliedOk = (inserted == 3)
-            && tl.videoTracks()[0]->clipCount() == 3
-            && tl.videoTracks()[0]->clipAt(0).filePath == QLatin1String("angle1.mp4")
-            && tl.videoTracks()[0]->clipAt(1).filePath == QLatin1String("angle2.mp4")
-            && std::abs(tl.videoTracks()[0]->clipAt(1).inPoint - 1.0) < 1e-6
-            && tl.videoTracks()[0]->clipAt(2).filePath == QLatin1String("angle1.mp4");
+            && afterClips.size() == 3
+            && afterClips[0].filePath == QLatin1String("angle1.mp4")
+            && afterClips[1].filePath == QLatin1String("angle2.mp4")
+            && std::abs(afterClips[1].inPoint - 1.0) < 1e-6
+            && afterClips[2].filePath == QLatin1String("angle1.mp4");
 
         tl.undo();
         const bool undoOk = tl.videoTracks()[0]->clipCount() == 1;
