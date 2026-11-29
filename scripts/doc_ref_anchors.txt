@@ -1,7 +1,7 @@
 # doc_ref_check anchors (UTF-8): path:range<TAB>literal. The first TAB splits; the literal may contain spaces.
 # The key is the resolved reference (a basename is enough when it is unique); the literal must appear in the range (+- --slack).
 # A literal shorter than 6 chars or on more than 3 lines of the target is a WEAK_ANCHOR; one no reference uses is an UNUSED_ANCHOR.
-README.md:827	ブラシを持つクリップの RenderInPlace
+README.md:828	ブラシを持つクリップの RenderInPlace
 src/AudioExportMix.cpp:299	audioexport::sortedDedupedEnvelope(
 src/AudioExportMix.cpp:311	audio::clampClipGain(point.gain)
 src/AudioExportMix.cpp:325	audioexport::mergeDuckingEnvelope(
@@ -50,8 +50,8 @@ src/Timeline.cpp:2281	secondHalf.dynamicTimeOffsetSec += cutLocalSec;
 src/TimelineFrameRenderer.cpp:1900	bool timelineBrushWantsSpecialPath(
 src/TimelineFrameRenderer.cpp:2362-2365	hit.decodable = clipgeom::isNullObjectFilePath(
 src/TimelineFrameRenderer.cpp:3343	V1 base painted last
-src/VideoPlayer.cpp:4455	tlrender::EchoFrameProvider echoFrameProvider;
-src/VideoPlayer.cpp:4542	return VideoEffectProcessor::applyEffectStack(
+src/VideoPlayer.cpp:4502	tlrender::EchoFrameProvider echoFrameProvider;
+src/VideoPlayer.cpp:4589	return VideoEffectProcessor::applyEffectStack(
 src/clipanim/ClipAnim.cpp:712	Layer3DTransform layer3DAt(
 src/clipanim/ClipAnim.cpp:739	clipLocalSeconds + clip.dynamicTimeOffsetSec
 src/mcp/McpEditorTools.cpp:3237-3247	windowGuard->prepareExportAudioMix(
