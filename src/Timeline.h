@@ -42,6 +42,7 @@
 #include "LayerStyle.h"
 #include "LayerCompositor.h"
 #include "color/ClipColor.h"
+#include "color/CameraRawDevelop.h"
 #include "AdjustmentLayer.h"
 #include "MotionStabilizer.h"
 #include "Camera3D.h"
@@ -284,6 +285,9 @@ struct ClipInfo {
     // Wave 47: optional per-clip procedural NodeGraph (NodeGraph::toJson()).
     // Empty = strict no-op (existing clips stay byte-identical).
     QJsonObject nodeGraphJson;
+    // Wave 48: non-destructive Camera RAW linear develop parameters.
+    // isDefault() == true => strict no-op in gradeClipNativeFrame and omitted from JSON.
+    cameraraw::CameraRawParams cameraRaw;
 
     // Future multi-track compositing groundwork. 1.0 = opaque (current
     // V1-wins behaviour). <1.0 values are placeholders until the layered

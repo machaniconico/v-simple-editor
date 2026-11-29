@@ -1717,6 +1717,8 @@ QJsonObject ProjectFile::clipToJson(const ClipInfo &clip)
         obj["brush"] = clip.brushData;
     if (!clip.nodeGraphJson.isEmpty())
         obj["nodeGraph"] = clip.nodeGraphJson;
+    if (!clip.cameraRaw.isDefault())
+        obj["cameraRaw"] = clip.cameraRaw.toJson();
     // US-2009: stabilizer keyframes (source-time PTS) ride on the clip; omitted when empty.
     if (!clip.stabilizerKeyframes.isEmpty()) {
         QJsonArray stabilizer;
@@ -1893,6 +1895,8 @@ ClipInfo ProjectFile::clipFromJson(const QJsonObject &obj)
         clip.timeRemapCurve = timeremap::TimeRemapCurve::fromJson(obj["timeRemapCurve"].toObject());
     clip.brushData = obj["brush"].toObject();
     clip.nodeGraphJson = obj["nodeGraph"].toObject();
+    if (obj.contains("cameraRaw"))
+        clip.cameraRaw = cameraraw::CameraRawParams::fromJson(obj["cameraRaw"].toObject());
     for (const QJsonValue &v : obj["stabilizerKeyframes"].toArray()) {
         const QJsonObject k = v.toObject();
         StabilizerKeyframe kf;
