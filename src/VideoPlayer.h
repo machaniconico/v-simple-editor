@@ -522,6 +522,7 @@ private:
     // (no edge-case fallback to first/last; the composite path treats an
     // empty result as "no frame to draw").
     QVector<int> findActiveEntriesAt(int64_t timelineUs) const;
+    bool isTimelinePositionInGap(int64_t timelineUs) const;
     int64_t entryLocalPositionUs(int entryIdx, int64_t timelineUs) const;
     int64_t fileLocalToTimelineUs(int entryIdx, int64_t fileLocalUs) const;
     bool displayNestedSequenceFrameAt(const Timeline *timeline,

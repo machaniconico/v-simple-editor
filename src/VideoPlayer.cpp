@@ -2461,6 +2461,17 @@ QVector<int> VideoPlayer::findActiveEntriesAt(int64_t timelineUs) const
     return result;
 }
 
+bool VideoPlayer::isTimelinePositionInGap(int64_t timelineUs) const
+{
+    if (m_sequence.isEmpty())
+        return false;
+    const double tSec = static_cast<double>(timelineUs) / AV_TIME_BASE;
+    // At or past the very end of the sequence clamps to the last entry, not a gap.
+    if (tSec >= m_sequence.last().timelineEnd - 1e-6)
+        return false;
+    return findActiveEntriesAt(timelineUs).isEmpty();
+}
+
 int64_t VideoPlayer::entryLocalPositionUs(int entryIdx, int64_t timelineUs) const
 {
     if (entryIdx < 0 || entryIdx >= m_sequence.size()) return 0;
@@ -2679,17 +2690,40 @@ bool VideoPlayer::seekToTimelineUs(int64_t timelineUs, bool precise)
         && m_unreachedSyncFile == m_loadedFilePath && localUs < m_unreachedSyncUs) {
         m_unreachedSyncUs = -1;
     }
-    bool ok = seekInternal(localUs, !nestedSequencePreview, precise,
-                           nestedMode == NestedPreview::KeepDecoder);
-    const bool nestedSequenceRendered = nestedSequencePreview
-        && displayNestedSequenceFrameAt(previewTimeline, timelineUs);
-    if (nestedSequenceRendered)
-        ok = true;
-    if (nestedSequencePreview) {
-        if (!nestedSequenceRendered) {
-            // Keep the historic flattened-frame fallback when the nested
-            // renderer cannot produce an image (missing/offline media).
-            ok = seekInternal(localUs, true, precise);
+    const bool inGap = isTimelinePositionInGap(timelineUs);
+    bool ok = false;
+    bool nestedSequenceRendered = false;
+    if (inGap) {
+        // Wave 39 (US-2403 G18 d3): seeking into a gap keeps the next entry's
+        // decoder primed at its head without displaying its first frame, and
+        // presents an empty frame matching tlrender::renderFrameAt.
+        ok = seekInternal(localUs, /*displayFrame=*/false, precise);
+        m_currentFrameImage = QImage();
+        m_lastV1RawFrame = QImage();
+        m_lastSourceFrame = QImage();
+        m_lastSourceFrameHasBakedText = false;
+        m_lastSourceFrameV1StabBaked = false;
+        m_timelinePositionUs = timelineUs;
+        if (m_glPreview) {
+            const int w = m_canvasWidth > 0 ? m_canvasWidth : 64;
+            const int h = m_canvasHeight > 0 ? m_canvasHeight : 36;
+            QImage black(w, h, QImage::Format_RGBA8888);
+            black.fill(Qt::black);
+            m_glPreview->displayFrame(black);
+        }
+    } else {
+        ok = seekInternal(localUs, !nestedSequencePreview, precise,
+                          nestedMode == NestedPreview::KeepDecoder);
+        nestedSequenceRendered = nestedSequencePreview
+            && displayNestedSequenceFrameAt(previewTimeline, timelineUs);
+        if (nestedSequenceRendered)
+            ok = true;
+        if (nestedSequencePreview) {
+            if (!nestedSequenceRendered) {
+                // Keep the historic flattened-frame fallback when the nested
+                // renderer cannot produce an image (missing/offline media).
+                ok = seekInternal(localUs, true, precise);
+            }
         }
     }
     // Push the seeked-to clip's own transform so cross-clip seeks don't
@@ -3367,6 +3401,19 @@ void VideoPlayer::stepForward()
         }
         forceTimelineUiToCurrent();
     };
+
+    // Wave 39 (US-2403 G18 d3): stepping forward from inside a gap lands
+    // cleanly on the next clip's first frame (never skipping it).
+    if (isTimelinePositionInGap(fromUs)) {
+        const int nextIdx = findActiveEntryAt(fromUs);
+        if (nextIdx >= 0 && nextIdx < static_cast<int>(m_sequence.size())) {
+            const int64_t startUs = firstUsAtOrAfter(m_sequence[nextIdx].timelineStart);
+            seekToTimelineUs(startUs, /*precise=*/true);
+            m_timelinePositionUs = startUs;
+            forceTimelineUiToCurrent();
+            return;
+        }
+    }
 
     const int idx = findActiveEntryAt(newPos);
     if (idx >= 0 && idx < static_cast<int>(m_sequence.size())
@@ -5691,6 +5738,7 @@ void VideoPlayer::updatePositionUi()
             || timelineHasActiveReversedSequenceReference(
                 previewTimeline, m_timelinePositionUs);
         if (!reverseTimelineDriven
+            && !isTimelinePositionInGap(m_timelinePositionUs)
             && m_activeEntry >= 0 && m_activeEntry < m_sequence.size()) {
             const int64_t projected =
                 fileLocalToTimelineUs(m_activeEntry, m_currentPositionUs);
@@ -5802,12 +5850,13 @@ bool VideoPlayer::seekInternal(int64_t positionUs, bool displayFrame, bool preci
                 previewTimeline, m_timelinePositionUs);
         const bool shapeTimelineDriven = timelineHasActiveShapeClip(
             previewTimeline, m_timelinePositionUs);
-        if (reverseTimelineDriven || shapeTimelineDriven || decodeWithoutDisplay) {
+        if (reverseTimelineDriven || shapeTimelineDriven || decodeWithoutDisplay || displayFrame) {
             // The normal streaming path fills these caches in
             // presentDecodedFrame(). Reverse playback seeks instead, so keep
-            // the compositor's V1 source current here as well. US-2302: so does
-            // a KeepDecoder seek, whose paused frame a clip-local CPU preview
-            // (refreshPreviewClipCpuComposite) composes from.
+            // the compositor's V1 source current here as well. US-2302 / Wave 39
+            // (CHANGE 3): KeepDecoder and plain display seeks also update the
+            // raw V1 cache so paused clip-local CPU FX redraws
+            // (refreshPreviewClipCpuComposite) never compose a stale frame.
             m_lastV1RawFrame = image;
             m_lastSourceFrame = image;
             m_lastSourceFrameHasBakedText = false;
@@ -5844,8 +5893,8 @@ bool VideoPlayer::seekInternal(int64_t positionUs, bool displayFrame, bool preci
 
 int64_t VideoPlayer::syncDecoderToPlayheadIfBehind(bool consumerDecodeFollows)
 {
-    // (c1) The SSOT shows the frame and the decoder is the clock: a forward
-    // media entry in a nested-sequence SSOT interval.
+    // (c1) Forward media entry where the decoder may lag behind the playhead
+    // (SSOT intervals and Wave 39 A3 plain non-precise previewSeek).
     if (!sequenceActive() || m_activeEntry < 0 || m_activeEntry >= m_sequence.size()
         || !m_formatCtx || !m_codecCtx || m_videoStreamIndex < 0)
         return -1;
@@ -5853,8 +5902,7 @@ int64_t VideoPlayer::syncDecoderToPlayheadIfBehind(bool consumerDecodeFollows)
     const PlaybackEntry &entry = m_sequence[m_activeEntry];
     if (isShapeClipEntry(timeline, entry)
         || playbackEntryIsReversed(timeline, entry, &m_reverseStates)
-        || timelineHasActiveReversedSequenceReference(timeline, m_timelinePositionUs)
-        || !nestedSequencePreviewActive(timeline, m_timelinePositionUs))
+        || timelineHasActiveReversedSequenceReference(timeline, m_timelinePositionUs))
         return -1;
     // (c2) Sync an unknown/behind decoder, or rewind after a paused CPU redraw
     // when the consumer's next frame would exceed the reprojection window.
