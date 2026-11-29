@@ -156,6 +156,10 @@ public:
     // after setSequence with the same index alignment. Identity ramps are
     // the default so callers may omit this call for non-ramped sequences.
     void setSpeedRamps(const QVector<speedramp::SpeedRamp> &ramps);
+    // Wave 40 (S0-2 (b)): instantaneous effective source-per-timeline speed of
+    // `entryIdx` at `timelineUs`, combining uniform entry speed and SpeedRamp
+    // clamped to [SpeedRamp::kMinSpeed, SpeedRamp::kMaxSpeed].
+    double effectiveClipSourceSpeedAt(int entryIdx, int64_t timelineUs) const;
     // Audio-side schedule routed to AudioMixer. The mixer owns its own
     // FFmpeg decoder pool + ring buffers and mixes every active entry into
     // a single QAudioSink output, so unlinked J-cut/L-cut clips and stacked
@@ -521,11 +525,6 @@ private:
     // the front, V2/V3/... follow. Empty if no entry is active at timelineUs
     // (no edge-case fallback to first/last; the composite path treats an
     // empty result as "no frame to draw").
-    // Wave 40 (S0-2 (b)): instantaneous effective source-per-timeline speed of
-    // `entryIdx` at `timelineUs`, combining uniform entry speed and SpeedRamp
-    // clamped to [SpeedRamp::kMinSpeed, SpeedRamp::kMaxSpeed].
-    double effectiveClipSourceSpeedAt(int entryIdx, int64_t timelineUs) const;
-
     QVector<int> findActiveEntriesAt(int64_t timelineUs) const;
     bool isTimelinePositionInGap(int64_t timelineUs) const;
     int64_t entryLocalPositionUs(int entryIdx, int64_t timelineUs) const;
