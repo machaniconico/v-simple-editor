@@ -281,6 +281,9 @@ struct ClipInfo {
     // Empty = none. A split leaves both on the left half only.
     QJsonObject text3DConfig;
     QJsonObject brushData;
+    // Wave 47: optional per-clip procedural NodeGraph (NodeGraph::toJson()).
+    // Empty = strict no-op (existing clips stay byte-identical).
+    QJsonObject nodeGraphJson;
 
     // Future multi-track compositing groundwork. 1.0 = opaque (current
     // V1-wins behaviour). <1.0 values are placeholders until the layered

@@ -2,11 +2,13 @@
 
 #include <QColor>
 #include <QHash>
+#include <QPainter>
 #include <QQueue>
 #include <QSet>
 
 #include <QtGlobal>
 
+#include <algorithm>
 #include <cmath>
 #include <utility>
 
@@ -23,6 +25,12 @@ void NodeEvaluator::setOutputSize(QSize size)
     }
 
     m_outputSize = std::move(size);
+    invalidateAll();
+}
+
+void NodeEvaluator::setSourceImage(const QImage &sourceImage)
+{
+    m_sourceImage = sourceImage;
     invalidateAll();
 }
 
@@ -166,6 +174,83 @@ QVariant NodeEvaluator::evaluateGraphNode(const GraphNode &node,
 
     if (node.typeName == QLatin1String("Output") && !inputs.isEmpty()) {
         return inputs.first();
+    }
+
+    if (node.typeName == QLatin1String("Source") || node.typeName == QLatin1String("MediaIn")) {
+        if (m_sourceImage.isNull())
+            return transparentImage();
+        if (!m_outputSize.isEmpty() && m_sourceImage.size() != m_outputSize) {
+            return m_sourceImage.scaled(m_outputSize, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+        }
+        return m_sourceImage;
+    }
+
+    if (node.typeName == QLatin1String("Solid")) {
+        QImage img(m_outputSize.isEmpty() ? QSize(1, 1) : m_outputSize,
+                   QImage::Format_ARGB32_Premultiplied);
+        const QColor color = node.params.value(QStringLiteral("color"), QColor(Qt::black)).value<QColor>();
+        img.fill(color.isValid() ? color : QColor(Qt::black));
+        return img;
+    }
+
+    if (node.typeName == QLatin1String("ColorGain") || node.typeName == QLatin1String("Gain")) {
+        QImage src = (!inputs.isEmpty() && inputs.first().canConvert<QImage>())
+                         ? inputs.first().value<QImage>()
+                         : transparentImage();
+        if (src.isNull())
+            return src;
+        QImage out = src.convertToFormat(QImage::Format_ARGB32);
+        const double scalar = node.params.value(QStringLiteral("gain"), 1.0).toDouble();
+        const double gR = node.params.value(QStringLiteral("gainR"), scalar).toDouble();
+        const double gG = node.params.value(QStringLiteral("gainG"), scalar).toDouble();
+        const double gB = node.params.value(QStringLiteral("gainB"), scalar).toDouble();
+        for (int y = 0; y < out.height(); ++y) {
+            QRgb *line = reinterpret_cast<QRgb *>(out.scanLine(y));
+            for (int x = 0; x < out.width(); ++x) {
+                const QRgb px = line[x];
+                const int r = std::clamp(static_cast<int>(std::lround(qRed(px) * gR)), 0, 255);
+                const int g = std::clamp(static_cast<int>(std::lround(qGreen(px) * gG)), 0, 255);
+                const int b = std::clamp(static_cast<int>(std::lround(qBlue(px) * gB)), 0, 255);
+                line[x] = qRgba(r, g, b, qAlpha(px));
+            }
+        }
+        return out.convertToFormat(QImage::Format_ARGB32_Premultiplied);
+    }
+
+    if (node.typeName == QLatin1String("Invert")) {
+        QImage src = (!inputs.isEmpty() && inputs.first().canConvert<QImage>())
+                         ? inputs.first().value<QImage>()
+                         : transparentImage();
+        if (src.isNull())
+            return src;
+        QImage out = src.convertToFormat(QImage::Format_ARGB32);
+        for (int y = 0; y < out.height(); ++y) {
+            QRgb *line = reinterpret_cast<QRgb *>(out.scanLine(y));
+            for (int x = 0; x < out.width(); ++x) {
+                const QRgb px = line[x];
+                line[x] = qRgba(255 - qRed(px), 255 - qGreen(px), 255 - qBlue(px), qAlpha(px));
+            }
+        }
+        return out.convertToFormat(QImage::Format_ARGB32_Premultiplied);
+    }
+
+    if (node.typeName == QLatin1String("Mix") || node.typeName == QLatin1String("Merge")) {
+        QImage bg = (!inputs.isEmpty() && inputs.first().canConvert<QImage>())
+                        ? inputs.first().value<QImage>()
+                        : transparentImage();
+        QImage fg = (inputs.size() >= 2 && inputs.at(1).canConvert<QImage>())
+                        ? inputs.at(1).value<QImage>()
+                        : transparentImage();
+        if (bg.isNull())
+            return fg;
+        QImage out = bg.convertToFormat(QImage::Format_ARGB32_Premultiplied);
+        const double mix = std::clamp(node.params.value(QStringLiteral("mix"), 1.0).toDouble(), 0.0, 1.0);
+        if (!fg.isNull() && mix > 0.0) {
+            QPainter p(&out);
+            p.setOpacity(mix);
+            p.drawImage(0, 0, fg);
+        }
+        return out;
     }
 
     return {};

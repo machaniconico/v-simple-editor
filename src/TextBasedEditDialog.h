@@ -49,6 +49,8 @@ private slots:
     void onItemChanged();
     // 「タイムラインに適用」押下。deletionRanges を emit して accept する。
     void onApply();
+    // Wave 47: フィラー語を自動検出して削除対象チェックを入れる。
+    void onSelectFillers();
 
 private:
     void rebuildList();
@@ -62,6 +64,7 @@ private:
     QLineEdit*        m_searchEdit  = nullptr;
     QListWidget*      m_listWidget  = nullptr;
     QLabel*           m_summaryLabel = nullptr;
+    QPushButton*      m_fillerButton = nullptr;
     QPushButton*      m_applyButton = nullptr;
     QDialogButtonBox* m_buttonBox   = nullptr;
 };

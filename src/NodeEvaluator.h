@@ -21,6 +21,7 @@ public:
 
     void setGraph(NodeGraph *graph);
     void setOutputSize(QSize size);
+    void setSourceImage(const QImage &sourceImage);
     void setNodeEvaluatorFn(NodeEvaluatorFn evaluatorFn);
 
     QImage render(double time);
@@ -60,6 +61,7 @@ private:
 
     NodeGraph *m_graph = nullptr;
     QSize m_outputSize;
+    QImage m_sourceImage;
     NodeEvaluatorFn m_nodeEvaluatorFn;
     QHash<CacheKey, QVariant> m_frameCache;
     QVector<CacheKey> m_cacheInsertionOrder;

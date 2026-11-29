@@ -27,6 +27,49 @@ QHash<QString, RegisteredNodeType> &nodeTypeRegistry()
                             {},
                             {}
                         });
+        builtins.insert(QStringLiteral("Source"),
+                        RegisteredNodeType{
+                            QStringLiteral("Source"),
+                            {},
+                            {NodePort{QStringLiteral("Image"), NodeSocketType::Image, false}},
+                            {}
+                        });
+        builtins.insert(QStringLiteral("MediaIn"),
+                        RegisteredNodeType{
+                            QStringLiteral("MediaIn"),
+                            {},
+                            {NodePort{QStringLiteral("Image"), NodeSocketType::Image, false}},
+                            {}
+                        });
+        builtins.insert(QStringLiteral("Solid"),
+                        RegisteredNodeType{
+                            QStringLiteral("Solid"),
+                            {},
+                            {NodePort{QStringLiteral("Image"), NodeSocketType::Image, false}},
+                            {{QStringLiteral("color"), QStringLiteral("#000000")}}
+                        });
+        builtins.insert(QStringLiteral("ColorGain"),
+                        RegisteredNodeType{
+                            QStringLiteral("ColorGain"),
+                            {NodePort{QStringLiteral("Image"), NodeSocketType::Image, true}},
+                            {NodePort{QStringLiteral("Image"), NodeSocketType::Image, false}},
+                            {{QStringLiteral("gain"), 1.0}}
+                        });
+        builtins.insert(QStringLiteral("Invert"),
+                        RegisteredNodeType{
+                            QStringLiteral("Invert"),
+                            {NodePort{QStringLiteral("Image"), NodeSocketType::Image, true}},
+                            {NodePort{QStringLiteral("Image"), NodeSocketType::Image, false}},
+                            {}
+                        });
+        builtins.insert(QStringLiteral("Mix"),
+                        RegisteredNodeType{
+                            QStringLiteral("Mix"),
+                            {NodePort{QStringLiteral("Background"), NodeSocketType::Image, true},
+                             NodePort{QStringLiteral("Foreground"), NodeSocketType::Image, true}},
+                            {NodePort{QStringLiteral("Image"), NodeSocketType::Image, false}},
+                            {{QStringLiteral("mix"), 0.5}}
+                        });
         return builtins;
     }();
     return registry;

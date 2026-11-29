@@ -206,6 +206,7 @@ int runSsotDecodeCacheSelftest();
 int runRampPlaybackSyncSelftest();
 int runStreamingAuthHarnessSelftest();
 int runWave46CarryoverSelftest();
+int runWave47ProIntegrationSelftest();
 int runLoudnessExportWireSelftest();
 int runLoudnessPersistSelftest();
 int runLoudnessSelftest();
@@ -1020,6 +1021,8 @@ const ArgvSelftestEntry kArgvSelftests[] = {
       "Wave 43 Streaming Pipeline Real-Authentication Harness (YouTube/Vimeo/Twitch/X/Instagram): secret redaction, env resolution, fail-closed missing creds, strict HTTP 200/401 preflight probes, Twitch RTMP key validation, and 5-platform batch verification (8 gates)" },
     { "wave46-carryover", "VEDITOR_WAVE46_CARRYOVER_SELFTEST", runWave46CarryoverSelftest, true,
       "Wave 46 Long-Standing Carryover Resolution: CHILD-3D-FOLLOW 3D null projection tracking under Camera3D, 2D parent preservation, BrushAnimation LRU render cache & fast playback downsampling (6 gates)" },
+    { "wave47-pro-integration", "VEDITOR_WAVE47_PRO_INTEGRATION_SELFTEST", runWave47ProIntegrationSelftest, true,
+      "Wave 47 Pro Module Integration: NodeGraph SSOT render + sparse JSON, MultiCam 1-step Undo timeline apply, TextBasedEdit JP/EN filler auto-detection & segment reordering (8 gates)" },
     { "gpu-composite-flag", "VEDITOR_GPU_COMPOSITE_FLAG_SELFTEST", runGpuCompositeFlagSelftest, false,
       "GPU合成フラグ解決(env OR settings)の純粋リゾルバ検証" },
     { "gpu-composite-math", "VEDITOR_GPU_COMPOSITE_MATH_SELFTEST", runGpuCompositeMathSelftest, false,

@@ -1,4 +1,5 @@
 #include "MultiCam.h"
+#include "Timeline.h"
 
 #include <QFileInfo>
 #include <QJsonArray>
@@ -53,6 +54,14 @@ void MultiCamSession::setSyncOffset(int sourceIndex, double offset)
     if (sourceIndex < 0 || sourceIndex >= m_sources.size())
         return;
     m_sources[sourceIndex].syncOffset = offset;
+    emit sourcesChanged();
+}
+
+void MultiCamSession::setSourceDuration(int sourceIndex, double duration)
+{
+    if (sourceIndex < 0 || sourceIndex >= m_sources.size())
+        return;
+    m_sources[sourceIndex].duration = std::max(0.0, duration);
     emit sourcesChanged();
 }
 
@@ -263,3 +272,119 @@ int MultiCamProject::activeAngleAt(qint64 timelineUs) const
     }
     return defaultAngleId;
 }
+
+namespace multicam {
+
+int applySessionToTimeline(Timeline *timeline, const MultiCamSession &session,
+                           int targetVideoTrack)
+{
+    if (!timeline || targetVideoTrack < 0)
+        return 0;
+    const QVector<MultiCamSession::EditSegment> segments = session.generateEditList();
+    if (segments.isEmpty())
+        return 0;
+
+    const auto &sources = session.sources();
+    QVector<ClipInfo> clipsToInsert;
+    clipsToInsert.reserve(segments.size());
+    for (const auto &seg : segments) {
+        if (seg.cameraIndex < 0 || seg.cameraIndex >= sources.size())
+            continue;
+        const double segDur = seg.timelineEnd - seg.timelineStart;
+        if (segDur <= 1e-6)
+            continue;
+        const CameraSource &src = sources.at(seg.cameraIndex);
+        ClipInfo clip;
+        clip.filePath = src.filePath;
+        clip.inPoint = std::max(0.0, seg.sourceStart);
+        clip.outPoint = clip.inPoint + segDur;
+        clip.duration = src.duration > 0.0 ? src.duration : clip.outPoint;
+        clipsToInsert.append(clip);
+    }
+    if (clipsToInsert.isEmpty())
+        return 0;
+
+    while (timeline->videoTracks().size() <= targetVideoTrack)
+        timeline->addVideoTrack();
+    TimelineTrack *track = timeline->videoTracks().at(targetVideoTrack);
+    while (track->clipCount() > 0)
+        track->removeClip(track->clipCount() - 1);
+    for (const ClipInfo &clip : clipsToInsert)
+        track->addClip(clip);
+    timeline->saveUndoState(QStringLiteral("マルチカムを適用"));
+    return clipsToInsert.size();
+}
+
+int applyProjectToTimeline(Timeline *timeline, const MultiCamProject &project,
+                           double totalDurationSec, int targetVideoTrack)
+{
+    if (!timeline || targetVideoTrack < 0 || project.angles.isEmpty() || totalDurationSec <= 1e-6)
+        return 0;
+
+    auto findAngle = [&](int id) -> const MultiCamAngle * {
+        for (const auto &a : project.angles) {
+            if (a.id == id)
+                return &a;
+        }
+        return &project.angles.first();
+    };
+
+    struct Span {
+        double startSec;
+        double endSec;
+        int angleId;
+    };
+    QVector<Span> spans;
+    QVector<MultiCamSwitch> sorted = project.switches;
+    std::sort(sorted.begin(), sorted.end(),
+              [](const MultiCamSwitch &a, const MultiCamSwitch &b) {
+                  return a.timelineUs < b.timelineUs;
+              });
+
+    double cursor = 0.0;
+    int currentAngleId = project.defaultAngleId != 0
+                             ? project.defaultAngleId
+                             : project.angles.first().id;
+    for (const auto &sw : sorted) {
+        const double swSec = std::clamp(static_cast<double>(sw.timelineUs) / 1e6, 0.0, totalDurationSec);
+        if (swSec > cursor + 1e-6) {
+            spans.append(Span{cursor, swSec, currentAngleId});
+            cursor = swSec;
+        }
+        currentAngleId = sw.activeAngleId;
+    }
+    if (cursor < totalDurationSec - 1e-6)
+        spans.append(Span{cursor, totalDurationSec, currentAngleId});
+
+    QVector<ClipInfo> clipsToInsert;
+    clipsToInsert.reserve(spans.size());
+    for (const auto &sp : spans) {
+        const MultiCamAngle *angle = findAngle(sp.angleId);
+        if (!angle)
+            continue;
+        const double dur = sp.endSec - sp.startSec;
+        if (dur <= 1e-6)
+            continue;
+        const double offsetSec = static_cast<double>(angle->syncOffsetUs) / 1e6;
+        ClipInfo clip;
+        clip.filePath = angle->sourcePath;
+        clip.inPoint = std::max(0.0, sp.startSec - offsetSec);
+        clip.outPoint = clip.inPoint + dur;
+        clip.duration = std::max(clip.outPoint, totalDurationSec);
+        clipsToInsert.append(clip);
+    }
+    if (clipsToInsert.isEmpty())
+        return 0;
+
+    while (timeline->videoTracks().size() <= targetVideoTrack)
+        timeline->addVideoTrack();
+    TimelineTrack *track = timeline->videoTracks().at(targetVideoTrack);
+    while (track->clipCount() > 0)
+        track->removeClip(track->clipCount() - 1);
+    for (const ClipInfo &clip : clipsToInsert)
+        track->addClip(clip);
+    timeline->saveUndoState(QStringLiteral("マルチカムを適用"));
+    return clipsToInsert.size();
+}
+
+} // namespace multicam
