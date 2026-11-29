@@ -208,6 +208,7 @@ int runStreamingAuthHarnessSelftest();
 int runWave46CarryoverSelftest();
 int runWave47ProIntegrationSelftest();
 int runCameraRawSelftest();
+int runSurroundControllerSelftest();
 int runLoudnessExportWireSelftest();
 int runLoudnessPersistSelftest();
 int runLoudnessSelftest();
@@ -1026,6 +1027,8 @@ const ArgvSelftestEntry kArgvSelftests[] = {
       "Wave 47 Pro Module Integration: NodeGraph SSOT render + sparse JSON, MultiCam 1-step Undo timeline apply, TextBasedEdit JP/EN filler auto-detection & segment reordering (8 gates)" },
     { "camera-raw", "VEDITOR_CAMERA_RAW_SELFTEST", runCameraRawSelftest, true,
       "Wave 48 Camera RAW Non-Destructive Develop: linear EV/ISO/WB/highlight recovery, 16-bit RGBA64 preservation, sparse JSON, SSOT render & 1-step Undo (8 gates)" },
+    { "surround-controller", "VEDITOR_SURROUND_CONTROLLER_SELFTEST", runSurroundControllerSelftest, false,
+      "Wave 49 Spatial Audio 5.1ch Surround Panner (VBAP, ITU-R BS.775 downmix, 6ch WAV export) & HardwareController MIDI/HID router + MIDI Learn (8 gates)" },
     { "gpu-composite-flag", "VEDITOR_GPU_COMPOSITE_FLAG_SELFTEST", runGpuCompositeFlagSelftest, false,
       "GPU合成フラグ解決(env OR settings)の純粋リゾルバ検証" },
     { "gpu-composite-math", "VEDITOR_GPU_COMPOSITE_MATH_SELFTEST", runGpuCompositeMathSelftest, false,
