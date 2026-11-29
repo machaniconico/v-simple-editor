@@ -7102,7 +7102,7 @@ void VideoPlayer::handlePlaybackTick()
         }
     }
     if (!servedByNestedSequenceSsot && advanced && nestedSequenceActive
-        && !nestedSequenceActiveNow && !hasOverlayActive && !m_lastV1RawFrame.isNull()) {
+        && !nestedSequenceActiveNow && !hasOverlayActive() && !m_lastV1RawFrame.isNull()) {
         // Exited SSOT into a plain V1-only frame on tick 1: release baked mode
         // and present the deferred raw V1 frame immediately.
         if (m_glPreview) {
