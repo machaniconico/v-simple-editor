@@ -1116,7 +1116,7 @@
        (US-2010。Wave 20 の変更を参照)。
        プレビューの特殊合成経路 (buildSpecialClipComposite) は上位のトラックを手前に重ねます
         (zOrder = トラック番号。MainWindow.cpp:10120、MainWindow.cpp:10163 で昇順に並べる)。
-        書き出しは V1 を手前にする V1-wins の重なり順です (TimelineFrameRenderer.cpp:3457)。このため、
+        書き出しは V1 を手前にする V1-wins の重なり順です (TimelineFrameRenderer.cpp:3460)。このため、
        複数のトラックで不透明なレイヤーが重なる所ではプレビューと書き出しが異なります (3D テキストの有無によらず。US-1
        707 の run2 で maxDiff 117 を計測)。G13 の一致検証が確かめるのは、重ならない配置だけです。 (Wave 18 で変更) マッ
        トが無いフレームでは V1 を手前に並べ替え、書き出しと同じ重なり順になります (MainWindow.cpp:10210-10217。zOrder = ト
@@ -2083,7 +2083,7 @@
     24 以降の候補です。保存済みのプロジェクトはオフセット 0 のまま変わらず、新しい分割だけが対象です (clip-sidecar
     G13-G14)。
   ❍ 修正 (US-1913。書き出しは変わりません): 親素材が 0 バイトのとき、parentLayerAt が decodable=false を返す
-    ようになりました (TimelineFrameRenderer.cpp:2362-2365。ヌルオブジェクトとシーケンス参照は従来どおり
+    ようになりました (TimelineFrameRenderer.cpp:2365-2368。ヌルオブジェクトとシーケンス参照は従来どおり
     decodable、ファイルは存在して 1 バイト以上のときだけ decodable)。VideoPlayer は従来から親を採用せず
     (parentHit = 0、parentHitDecodable = 0、parentSourceIndex = -1)、書き出しも親無しと同じに描いていたので、
     整列 / サーフェスツール / 親ゲートも「親なし」と同じになり、プレビュー・書き出し・整列が一致します
@@ -2804,7 +2804,7 @@
                   Wave 10: roto を持つクリップは codec にかかわらずアルファ付き ProRes 4444 (.mov) で焼き込まれ、元クリ
                   ップの roto は外れる (Ctrl+Z で戻る。Wave 12 からは「元のクリップに戻す」でも戻る。3.10e (6))。
                   Wave 18: ブラシを持つクリップも codec にかかわらず ProRes 4444 (.mov) で焼き込まれ、差し替えクリップに
-                  ブラシは残らない (「元のクリップに戻す」/ Ctrl+Z で戻る。RenderInPlace.cpp:474-477、README.md:832。
+                  ブラシは残らない (「元のクリップに戻す」/ Ctrl+Z で戻る。RenderInPlace.cpp:474-477、README.md:833。
                   US-1803)。
      LLM:   「V1 の 1 番目のクリップを焼き込んで差し替えて」→ render_in_place
      呼び出し例:      render_in_place {"kind":"video","trackIndex":0,"clipIndex":0,"codec":"h264","handlesSec":0}
