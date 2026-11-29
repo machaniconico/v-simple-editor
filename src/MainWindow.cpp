@@ -9641,15 +9641,29 @@ double MainWindow::clipTimelineStartSeconds(int trackIdx, int clipIdx) const
     return start;
 }
 
+double veditorComputeClipSourceTimeAtPlayhead(double playheadSec, double clipStartSec,
+                                              double clipOutSec, const ClipInfo &clip)
+{
+    const double localSeconds = qBound(0.0,
+                                       playheadSec - clipStartSec,
+                                       clip.effectiveDuration());
+    // Wave 42 (F35 (iii)): delegate to ClipInfo::sourceSecondAtLocalTime so
+    // editing tools (roto, effect mask, auto-matte, object removal, deflicker)
+    // open the exact same source frame as preview and export on speed-ramped,
+    // time-remapped, and reversed clips.
+    ClipInfo resolved = clip;
+    if (resolved.outPoint <= resolved.inPoint && clipOutSec > resolved.inPoint)
+        resolved.outPoint = clipOutSec;
+    const double sourceSeconds = resolved.sourceSecondAtLocalTime(localSeconds);
+    return qBound(clip.inPoint, sourceSeconds, clipOutSec);
+}
+
 double MainWindow::clipSourceTimeAtPlayheadSeconds(int trackIdx, int clipIdx, const ClipInfo &clip) const
 {
     const double clipStart = clipTimelineStartSeconds(trackIdx, clipIdx);
-    const double localSeconds = qBound(0.0,
-                                       (m_timeline ? m_timeline->playheadPosition() : 0.0) - clipStart,
-                                       clip.effectiveDuration());
+    const double playhead = m_timeline ? m_timeline->playheadPosition() : 0.0;
     const double clipOut = clipSourceOutPoint(clip);
-    const double sourceSeconds = clip.inPoint + localSeconds * qMax(clip.speed, 0.0001);
-    return qBound(clip.inPoint, sourceSeconds, clipOut);
+    return veditorComputeClipSourceTimeAtPlayhead(playhead, clipStart, clipOut, clip);
 }
 
 QImage MainWindow::decodeClipFrameAtSourceTime(const ClipInfo &clip, double sourceTimeSeconds) const
