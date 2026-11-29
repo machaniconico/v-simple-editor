@@ -270,9 +270,9 @@ int runSpeedRampAudioSelftest()
         const QString result = audioexport::executeMixPlan(plan, [] { return false; }, &err);
         std::vector<float> rendered;
         const bool readOk = !result.isEmpty() && readAnyWavStereo(result, rendered);
-        const double fEarly = readOk ? estimateFreqHz(rendered, 0.1, 0.4) : 0.0; // ~295 Hz
-        const double fLate  = readOk ? estimateFreqHz(rendered, 1.5, 1.8) : 0.0; // ~765 Hz
-        const bool ok = wavOk && readOk && fEarly > 200.0 && fEarly < 380.0 && fLate > 650.0 && fLate < 900.0;
+        const double fEarly = readOk ? estimateFreqHz(rendered, 0.1, 0.4) : 0.0; // ~302 Hz
+        const double fLate  = readOk ? estimateFreqHz(rendered, 1.3, 1.6) : 0.0; // ~698 Hz (within 2.0s source)
+        const bool ok = wavOk && readOk && fEarly > 200.0 && fEarly < 380.0 && fLate > 620.0 && fLate < 820.0;
         check("G7", ok, QStringLiteral("readOk=%1 fEarly=%2 fLate=%3 err=%4")
                             .arg(readOk).arg(fEarly, 0, 'f', 1).arg(fLate, 0, 'f', 1).arg(err));
     }
