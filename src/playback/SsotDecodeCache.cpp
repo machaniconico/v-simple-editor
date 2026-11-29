@@ -219,6 +219,7 @@ struct SsotDecodeCache::DecoderSession {
     bool hasEverRead = false;
     bool hasLastDecoded = false;
     bool lastWasFlush = false;
+    bool lastPrevPtsKnown = false;
     bool eofReached = false;
     double prevFramePts = -std::numeric_limits<double>::infinity();
     double lastFramePts = -std::numeric_limits<double>::infinity();
@@ -268,6 +269,7 @@ struct SsotDecodeCache::DecoderSession {
     {
         hasLastDecoded = false;
         lastWasFlush = false;
+        lastPrevPtsKnown = false;
         eofReached = false;
         prevFramePts = -std::numeric_limits<double>::infinity();
         lastFramePts = -std::numeric_limits<double>::infinity();
@@ -925,6 +927,7 @@ QImage SsotDecodeCache::decodeWithSession(DecoderSession &session,
     // Fast path 1: same frame interval as last decoded frame (hold / slow-mo).
     if (session.hasLastDecoded
         && !session.lastWasFlush
+        && session.lastPrevPtsKnown
         && session.lastSwsMatrix == swsMatrix
         && !session.lastDecodedImage.isNull()
         && (session.prevFramePts + 1e-6 < sourceSec)
@@ -953,9 +956,11 @@ QImage SsotDecodeCache::decodeWithSession(DecoderSession &session,
         && ((sourceSec - session.lastFramePts) <= kForwardNoSeekMaxGapSec);
 
     double runningPrevPts = -std::numeric_limits<double>::infinity();
+    bool prevPtsKnown = false;
     if (canAdvanceSequential) {
         m_seeksAvoided.fetch_add(1, std::memory_order_relaxed);
         runningPrevPts = session.lastFramePts;
+        prevPtsKnown = true;
     } else {
         session.clearReverseGop();
         const int64_t seekTarget = static_cast<int64_t>(sourceSec * AV_TIME_BASE);
@@ -978,6 +983,10 @@ QImage SsotDecodeCache::decodeWithSession(DecoderSession &session,
         }
         session.resetDecodeTracking();
         runningPrevPts = -std::numeric_limits<double>::infinity();
+        // Only when decoding from file start (seekTarget <= 0) is -inf the true
+        // lower bound before the first decoded frame. After a mid-file seek,
+        // prevPts only becomes known once we actually skip at least one earlier frame.
+        prevPtsKnown = (seekTarget <= 0);
     }
 
     session.hasEverRead = true;
@@ -993,6 +1002,7 @@ QImage SsotDecodeCache::decodeWithSession(DecoderSession &session,
                 static_cast<double>(session.frame->pts) * timeBase;
             if (framePts + 1e-6 < sourceSec) {
                 runningPrevPts = framePts;
+                prevPtsKnown = true;
                 av_frame_unref(session.frame);
                 continue;
             }
@@ -1031,6 +1041,7 @@ QImage SsotDecodeCache::decodeWithSession(DecoderSession &session,
                 static_cast<double>(session.frame->pts) * timeBase;
             if (strictFlushPts && framePts + 1e-6 < sourceSec) {
                 runningPrevPts = framePts;
+                prevPtsKnown = true;
                 av_frame_unref(session.frame);
                 continue;
             }
@@ -1046,6 +1057,7 @@ QImage SsotDecodeCache::decodeWithSession(DecoderSession &session,
     if (decoded && !result.isNull()) {
         session.hasLastDecoded = true;
         session.lastWasFlush = fromFlush;
+        session.lastPrevPtsKnown = prevPtsKnown;
         session.prevFramePts = runningPrevPts;
         session.lastFramePts = decodedPts;
         session.lastDecodedImage = result;
@@ -1056,9 +1068,10 @@ QImage SsotDecodeCache::decodeWithSession(DecoderSession &session,
         outCacheEntry.swsMatrix = swsMatrix;
         outCacheEntry.usePreviousSourceFrame = false;
         outCacheEntry.strictFlushPts = strictFlushPts;
-        // Flush frames with !strictFlushPts may have framePts < sourceSec, so
-        // only allow exact-key reuse for them; normal frames are interval-exact.
-        outCacheEntry.exactOnly = fromFlush && !strictFlushPts;
+        // Flush frames with !strictFlushPts may have framePts < sourceSec, and
+        // mid-file keyframe hits have an unknown predecessor PTS; both require
+        // exact-key reuse so earlier timestamps can never false-hit.
+        outCacheEntry.exactOnly = (fromFlush && !strictFlushPts) || !prevPtsKnown;
         outCacheEntry.requestedSourceSec = sourceSec;
         outCacheEntry.prevPts = runningPrevPts;
         outCacheEntry.framePts = decodedPts;
@@ -1066,6 +1079,7 @@ QImage SsotDecodeCache::decodeWithSession(DecoderSession &session,
         outCanCache = true;
     } else {
         session.hasLastDecoded = false;
+        session.lastPrevPtsKnown = false;
     }
 
     return result;
