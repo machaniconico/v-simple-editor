@@ -374,6 +374,16 @@ void OAuthMockServer::handleRequest(QTcpSocket* socket, const Request& req) {
         routeXCreateTweet(socket, req);
         return;
     }
+    // Wave 43: Read-only auth preflight routes for all 5 streaming platforms
+    if (method == "GET" &&
+        (pathOnly == "/youtube/v3/channels"
+         || pathOnly == "/me"
+         || pathOnly == "/oauth2/validate"
+         || pathOnly == "/2/users/me"
+         || (pathOnly.startsWith("/v19.0/") && path.contains("access_token=")))) {
+        routeAuthPreflight(socket, req);
+        return;
+    }
 
     writeResponse(socket, 404, QByteArray("not found"));
 }
@@ -665,6 +675,55 @@ void OAuthMockServer::routeXCreateTweet(QTcpSocket* socket, const Request& req) 
         + QByteArray::number(m_xTweetCount)
         + "\"}}";
     writeResponse(socket, 201, response, {{"Content-Type", "application/json"}});
+}
+
+void OAuthMockServer::routeAuthPreflight(QTcpSocket* socket, const Request& req) {
+    ++m_authProbeCount;
+    const QByteArray pathOnly = normalizedPath(req.path);
+    QString presentedToken;
+
+    if (pathOnly.startsWith("/v19.0/")) {
+        const int idx = req.path.indexOf("access_token=");
+        if (idx >= 0) {
+            QByteArray val = req.path.mid(idx + 13);
+            const int amp = val.indexOf('&');
+            if (amp >= 0)
+                val = val.left(amp);
+            presentedToken = QUrl::fromPercentEncoding(val);
+        }
+    } else {
+        const QByteArray auth = req.headers.value("authorization").trimmed();
+        if (pathOnly == "/oauth2/validate") {
+            if (auth.startsWith("OAuth "))
+                presentedToken = QString::fromUtf8(auth.mid(6).trimmed());
+        } else {
+            if (auth.startsWith("Bearer "))
+                presentedToken = QString::fromUtf8(auth.mid(7).trimmed());
+        }
+    }
+
+    const bool authorized = !presentedToken.isEmpty()
+        && (m_expectedAuthToken.isEmpty() || presentedToken == m_expectedAuthToken);
+    if (!authorized) {
+        ++m_authRejectedCount;
+        writeResponse(socket, 401, "{\"error\":\"unauthorized\"}",
+                      {{"Content-Type", "application/json"}});
+        return;
+    }
+
+    QByteArray body = "{\"ok\":true}";
+    if (pathOnly == "/youtube/v3/channels")
+        body = "{\"items\":[{\"id\":\"UC_mock_channel\"}]}";
+    else if (pathOnly == "/me")
+        body = "{\"uri\":\"/users/mock_vimeo\"}";
+    else if (pathOnly == "/oauth2/validate")
+        body = "{\"client_id\":\"mock_twitch_client\",\"expires_in\":3600}";
+    else if (pathOnly == "/2/users/me")
+        body = "{\"data\":{\"id\":\"mock_x_user\",\"username\":\"veditor\"}}";
+    else if (pathOnly.startsWith("/v19.0/"))
+        body = "{\"id\":\"mock_ig_user\",\"username\":\"veditor_ig\"}";
+
+    writeResponse(socket, 200, body, {{"Content-Type", "application/json"}});
 }
 
 } // namespace selftests
