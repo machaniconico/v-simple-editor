@@ -362,6 +362,7 @@ add_executable(${PROJECT_NAME} ${APP_EXECUTABLE_TYPE}
     src/selftests/sequence_settings_selftest.cpp
     src/selftests/blade_mcp_ripple_selftest.cpp
     src/selftests/speed_ramp_audio_selftest.cpp
+    src/selftests/ssot_decode_cache_selftest.cpp
     src/selftests/platform_loudness_selftest.cpp
     src/selftests/wave25_parity_selftest.cpp
     src/selftests/ext_generator_selftest.cpp
@@ -516,6 +517,8 @@ add_executable(${PROJECT_NAME} ${APP_EXECUTABLE_TYPE}
     src/playback/PlaybackQualityPolicy.cpp
     src/playback/SnsFit.h
     src/playback/SnsFit.cpp
+    src/playback/SsotDecodeCache.h
+    src/playback/SsotDecodeCache.cpp
     src/selftests/composite_frame_cache_selftests.cpp
     src/selftests/playback_quality_policy_selftests.cpp
     src/selftests/sns_fit_selftest.cpp
