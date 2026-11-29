@@ -241,8 +241,8 @@ int runWave46CarryoverSelftest()
 
         Camera3DState cam;
         cam.trueProjection = true;
-        cam.position = QVector3D(-15.0f, 12.0f, 40.0f);
-        cam.target = QVector3D(-15.0f, 12.0f, -100.0f);
+        cam.position = QVector3D(-15.0f, 12.0f, -20.0f);
+        cam.target = QVector3D(-15.0f, 12.0f, -21.0f);
         tl.setProjectCamera(cam);
 
         tl.videoTracks()[0]->addClip(makeSolidShape(QColor(10, 20, 60), 2.0, canvas, 1.0, 0.0));
@@ -254,7 +254,7 @@ int runWave46CarryoverSelftest()
         null3d.is3DLayer = true;
         null3d.layer3D.worldX = -25.0;
         null3d.layer3D.worldY = 20.0;
-        null3d.layer3D.positionZ = -50.0;
+        null3d.layer3D.positionZ = 50.0;
         tl.videoTracks()[1]->addClip(null3d);
 
         tl.addVideoTrack();
@@ -267,7 +267,7 @@ int runWave46CarryoverSelftest()
         const QImage img = tlrender::renderFrameAt(&tl, 500'000, canvas);
         const QPointF gotCenter = centroidOfRedPixels(img);
         const auto expectedProj = camera3d::projectWorldPoint(
-            QVector3D(-25.0f, 20.0f, -50.0f), cam, canvas);
+            QVector3D(-25.0f, 20.0f, 50.0f), cam, canvas);
         const bool ok = !img.isNull()
             && expectedProj.has_value()
             && gotCenter.x() >= 0.0
