@@ -1177,9 +1177,6 @@ int runMatte16ParitySelftest()
                  rgb(117, 137, 92), QStringLiteral("fc3f7b24d8539fef")},
                 {"matte frame EXPORT16+MATTE16", renderBlend16Frame(matteTracks, kBoth, &mattes),
                  rgb(65, 29, 29), QStringLiteral("1e579a78cd9463e0")},
-                {"MATTE16 only + ODT matte-free blend frame [F47 latent, declared]",
-                 renderBlend16Frame(withBlend, kMatte16Odt),
-                 rgb(117, 137, 92), QStringLiteral("fc3f7b24d8539fef")},
             };
             for (const Pin& p : pins) {
                 const QString sha = sha8(p.img);
@@ -1193,9 +1190,24 @@ int runMatte16ParitySelftest()
                     why += ")";
                 }
             }
+            // Wave 41 (F47 resolved): MATTE16-only + ODT on matte-free blend
+            // frames and EXPORT16-only + ODT on matte frames both route through
+            // 16-bit + ODT tonemapping instead of skipping ODT.
+            const QImage matte16OdtImg = renderBlend16Frame(withBlend, kMatte16Odt);
+            const QImage hdr16OdtImg = renderBlend16Frame(withBlend, kHdr16Odt);
+            const int f47MatteOnlyDelta = maxPerChannelDelta(matte16OdtImg, hdr16OdtImg);
+            const QImage export16OdtMatteImg = renderBlend16Frame(matteTracks, kHdr16Odt, &mattes);
+            const QImage bothOdtMatteImg = renderBlend16Frame(matteTracks, kBothOdt, &mattes);
+            const int f47ExportOnlyDelta = maxPerChannelDelta(export16OdtMatteImg, bothOdtMatteImg);
+            std::printf("[matte16-parity] G10 (d-F47) MATTE16+ODT matte-free vs EXPORT16+ODT delta=%d; "
+                        "EXPORT16+ODT matte vs BOTH+ODT delta=%d\n",
+                        f47MatteOnlyDelta, f47ExportOnlyDelta);
+            if (f47MatteOnlyDelta != 0) why += " (d-f47-matte16-odt)";
+            if (f47ExportOnlyDelta != 0) why += " (d-f47-export16-odt)";
         }
 
-        // (e) pins: a matte-free frame with an adjustment layer stays 8 bit.
+        // (e) Wave 41 (F47 resolved): matte-free frames with adjustment clips
+        // compose on the 16-bit path with ODT tonemapping under HDR16 flags.
         {
             ClipInfo adjustment = solidClip10(QColor(0, 0, 0), 1.0);
             adjustment.shapes.clear();
@@ -1205,20 +1217,22 @@ int runMatte16ParitySelftest()
             adjBlend.push_back({adjustment});
             QVector<QVector<ClipInfo>> adjNoBlend = noBlend;
             adjNoBlend.push_back({adjustment});
-            const QString shaBlend = sha8(renderBlend16Frame(adjBlend, kHdr16));
-            const QImage odtImg = renderBlend16Frame(adjNoBlend, kBothOdt);
-            const QRgb odtPx = centrePx(odtImg);
-            const QString odtSha = sha8(odtImg);
-            const QString kAdjSha = QStringLiteral("fc3f7b24d8539fef");   // base exe, S0-7 (e)
-            const QString kAdjOdtSha = QStringLiteral("be9560a7da99b5a5");   // HEAD renderer (mutation build, rule 36)
-            std::printf("[matte16-parity] G10 (e) adjustment blend frame EXPORT16 sha=%s (base exe %s); "
-                        "adjustment frame EXPORT16+MATTE16+ODT %s sha=%s (base exe (123,153,125), "
-                        "HEAD renderer sha %s) [F47 latent, declared]\n",
-                        shaBlend.toStdString().c_str(), kAdjSha.toStdString().c_str(),
-                        rgbText(odtPx).c_str(), odtSha.toStdString().c_str(),
-                        kAdjOdtSha.toStdString().c_str());
-            if (shaBlend != kAdjSha) why += " (e)";
-            if (!(odtPx == rgb(123, 153, 125) && odtSha == kAdjOdtSha)) why += " (e-odt)";
+            const QImage adjBlendImg = renderBlend16Frame(adjBlend, kHdr16);
+            const QImage refBlendImg = renderBlend16Frame(withBlend, kHdr16);
+            const QImage adjOdtImg = renderBlend16Frame(adjNoBlend, kBothOdt);
+            const QImage refOdtImg = renderBlend16Frame(noBlend, kHdr16Odt);
+            const int adjBlendDelta = maxPerChannelDelta(adjBlendImg, refBlendImg);
+            const int adjOdtDelta = maxPerChannelDelta(adjOdtImg, refOdtImg);
+            std::printf("[matte16-parity] G10 (e-F47) adjustment blend EXPORT16 delta=%d "
+                        "(px %s vs %s); adjustment noBlend BOTH+ODT delta=%d (px %s vs %s)\n",
+                        adjBlendDelta,
+                        rgbText(centrePx(adjBlendImg)).c_str(),
+                        rgbText(centrePx(refBlendImg)).c_str(),
+                        adjOdtDelta,
+                        rgbText(centrePx(adjOdtImg)).c_str(),
+                        rgbText(centrePx(refOdtImg)).c_str());
+            if (adjBlendDelta > 1) why += " (e-f47-adj-blend)";
+            if (adjOdtDelta > 1) why += " (e-f47-adj-odt)";
         }
 
         check(10, "matte-free blend frame under VEDITOR_HDR_EXPORT16 composes at 16 bit: named pixel, "

@@ -3092,7 +3092,122 @@ QImage renderFrameFromTracks(const Timeline *timeline,
     // then SourceOver-composited at the clip's opacity exactly as before.
     QImage stacked;
     if (!hasTrackMatteLayer) {
-        if (!activeAdjustments.isEmpty()) {
+        const bool use16 = hdrexport16::enabledFromEnv()
+            || (hdrmatte16::enabledFromEnv() && clipodt::enabledFromEnv());
+        if (!activeAdjustments.isEmpty() && use16) {
+            // Wave 41 (F47): 16-bit HDR composite path for matte-free frames
+            // with adjustment clips. Preserves exact V1-wins + per-track
+            // adjustment z-order, IDT / linear-working + ODT tonemapping.
+            const QSize canvas(base.width(), base.height());
+            const bool odtEnabled = clipodt::enabledFromEnv();
+            const bool idtEnabled = clipidt::enabledFromEnv();
+            aces::ColorSpace v1OutputSpace = aces::ColorSpace::sRGB;
+            if (!odtEnabled && idtEnabled)
+                v1OutputSpace = clipcolor::acesSpaceFor(v1Clip.colorMeta);
+
+            QImage c64(canvas, QImage::Format_RGBA64_Premultiplied);
+            c64.fill(Qt::transparent);
+            bool hasContent = false;
+
+            auto composeOne16 = [&](QImage img, double opacity, BlendMode blendMode,
+                                    const decltype(v1Clip.colorMeta) &colorMeta) {
+                if (img.isNull() || opacity <= 0.001)
+                    return;
+                if (odtEnabled)
+                    img = clipcolor::toLinearWorking(img, colorMeta);
+                else if (idtEnabled)
+                    img = clipcolor::toUnifiedSpace(img, colorMeta, v1OutputSpace);
+
+                QVector<gpucomposite::LayerDesc> descs;
+                QVector<QImage> images;
+                if (hasContent) {
+                    gpucomposite::LayerDesc baseDesc;
+                    baseDesc.sourceTrack = 0;
+                    baseDesc.srcSize = canvas;
+                    baseDesc.visible = true;
+                    baseDesc.opacity = 1.0;
+                    baseDesc.matteType = gpucomposite::MatteType::None;
+                    baseDesc.blendModeOrdinal = static_cast<int>(BlendMode::Normal);
+                    descs.append(baseDesc);
+                    images.append(c64);
+                }
+                gpucomposite::LayerDesc topDesc;
+                topDesc.sourceTrack = descs.size();
+                topDesc.srcSize = canvas;
+                topDesc.visible = true;
+                topDesc.opacity = qBound(0.0, opacity, 1.0);
+                topDesc.matteType = gpucomposite::MatteType::None;
+                topDesc.blendModeOrdinal = static_cast<int>(blendMode);
+                descs.append(topDesc);
+                images.append(img);
+
+                trackmatte16::MatteColorCtx ctx;
+                c64 = trackmatte16::composeExport(descs, images, canvas, ctx);
+                hasContent = true;
+            };
+
+            auto paintOverlayTrack16 = [&](int trackIndex, bool specialBlend) {
+                for (const OverlayLayer &L : overlays) {
+                    if (L.trackIndex != trackIndex)
+                        continue;
+                    if ((L.blendMode != BlendMode::Normal) != specialBlend)
+                        continue;
+                    QImage placed = L.image;
+                    if (!L.layerStyle.isIdentity())
+                        placed = layerstyle::apply(placed, L.layerStyle);
+                    composeOne16(placed, L.opacity, L.blendMode, L.colorMeta);
+                }
+            };
+
+            auto hasAdjustmentAtTrack16 = [&](int trackIndex) -> bool {
+                for (const ActiveAdjustmentClip &adjustment : activeAdjustments) {
+                    if (adjustment.trackIndex == trackIndex)
+                        return true;
+                }
+                return false;
+            };
+
+            auto applyAdjustmentTrack16 = [&](int trackIndex) {
+                if (!hasContent || !hasAdjustmentAtTrack16(trackIndex))
+                    return;
+                QImage before8 = hdrcomposite::to8bit(c64)
+                                     .convertToFormat(QImage::Format_RGBA8888);
+                QImage after8 = applyAdjustmentClipsAtTrack(before8, trackIndex);
+                if (after8 != before8) {
+                    c64 = after8.convertToFormat(QImage::Format_RGBA64_Premultiplied);
+                }
+            };
+
+            for (int t = tracks.size() - 1; t >= 1; --t) {
+                paintOverlayTrack16(t, false);
+                applyAdjustmentTrack16(t);
+            }
+
+            if (v1Clip.isAdjustment) {
+                applyAdjustmentTrack16(0);
+            } else {
+                const double v1Opacity = qBound(0.0, v1EffectiveOpacity, 1.0);
+                if (v1Opacity > 0.001) {
+                    QImage v1Base = base;
+                    if (!v1Clip.layerStyle.isIdentity())
+                        v1Base = layerstyle::apply(v1Base, v1Clip.layerStyle);
+                    composeOne16(v1Base, v1Opacity, BlendMode::Normal, v1Clip.colorMeta);
+                }
+            }
+
+            for (int t = 1; t < tracks.size(); ++t)
+                paintOverlayTrack16(t, true);
+
+            if (odtEnabled && hasContent) {
+                c64 = clipodt::applyOdt16(
+                    c64,
+                    clipodt::OdtParams{
+                        clipcolor::acesSpaceFor(v1Clip.colorMeta), true
+                    });
+            }
+            stacked = hdrcomposite::to8bit(c64)
+                          .convertToFormat(QImage::Format_RGBA8888);
+        } else if (!activeAdjustments.isEmpty()) {
             QImage composed(base.size(), QImage::Format_ARGB32_Premultiplied);
             composed.fill(Qt::transparent);
             const QSize canvas(composed.width(), composed.height());
@@ -3186,7 +3301,6 @@ QImage renderFrameFromTracks(const Timeline *timeline,
             [](const OverlayLayer &layer) {
                 return layer.blendMode != BlendMode::Normal;
             });
-        const bool use16 = hdrexport16::enabledFromEnv();
         if (use16 && hasSpecialBlend) {
             // 16 bit blend: the same order as the 8 bit chain below (Normal
             // layers back to front with V1 last, then the blend layers
@@ -3398,7 +3512,8 @@ QImage renderFrameFromTracks(const Timeline *timeline,
             layerImages.append(layerImage);
         }
 
-        if (hdrmatte16::enabledFromEnv()) {
+        if (hdrmatte16::enabledFromEnv()
+            || (hdrexport16::enabledFromEnv() && clipodt::enabledFromEnv())) {
             const QSize canvas(base.width(), base.height());   // == outSize
             const bool odtEnabled = clipodt::enabledFromEnv();
             const bool idtEnabled = clipidt::enabledFromEnv();
