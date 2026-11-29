@@ -26,6 +26,8 @@
 #include "VfxFootageLibrary.h"  // VFX-C source-side black level + intensity
 #include "ShapeLayer.h"         // SHAPE-CLIP generated source-frame SSOT
 #include "Text3DLayer.h"        // US-1707 — clip 3D text on the layer source
+#include "NodeEvaluator.h"      // Wave 47 — per-clip NodeGraph SSOT evaluation
+#include "NodeGraph.h"
 #include "StabilizerWarp.h"     // US-2111 — V1 stabilizer shared with the preview
 #include <cstring>              // std::memcpy (decode row copy)
 #include "playback/TrackMatteCompose16.h"
@@ -2080,6 +2082,21 @@ QImage renderClipLayerSource(const Timeline *timeline,
             const double blurPx = creative::computeDofBlurRadiusPx(dist, ccfg.cameraDof);
             if (blurPx >= 0.5)
                 fx = creative::applyCameraDofBlur(fx, blurPx);
+        }
+    }
+    // Wave 47: per-clip procedural NodeGraph SSOT evaluation. Strict no-op when
+    // clip.nodeGraphJson is empty.
+    if (!clip.nodeGraphJson.isEmpty() && !fx.isNull()) {
+        NodeGraph graph;
+        graph.fromJson(clip.nodeGraphJson);
+        if (graph.outputNode() != nullptr) {
+            NodeEvaluator evaluator;
+            evaluator.setGraph(&graph);
+            evaluator.setOutputSize(fx.size());
+            evaluator.setSourceImage(fx);
+            const QImage evaluated = evaluator.render(localSec);
+            if (!evaluated.isNull())
+                fx = evaluated;
         }
     }
     // S7: the per-clip compositing mask (motion-tracker animated) on the

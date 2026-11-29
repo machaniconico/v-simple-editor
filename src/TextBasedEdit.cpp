@@ -141,4 +141,75 @@ QVector<WordSpan> textSpans(const QList<caption::Clip>& transcript,
     return spans;
 }
 
+namespace {
+
+QString normalizeTokenForFillerCheck(const QString& raw)
+{
+    QString out;
+    out.reserve(raw.size());
+    for (const QChar ch : raw.trimmed().toLower()) {
+        if (ch.isPunct() && ch != QChar(0x30FC)) // keep Japanese prolonged sound mark 'ー'
+            continue;
+        out.append(ch);
+    }
+    return out.simplified();
+}
+
+} // namespace
+
+QSet<int> detectFillerIndices(const QList<caption::Clip>& transcript,
+                              const QStringList& customFillers)
+{
+    static const QStringList kDefaultFillers = {
+        QStringLiteral("えー"),   QStringLiteral("えーと"), QStringLiteral("えっと"),
+        QStringLiteral("あの"),   QStringLiteral("あのー"), QStringLiteral("その"),
+        QStringLiteral("そのー"), QStringLiteral("まあ"),   QStringLiteral("うーん"),
+        QStringLiteral("なんか"),
+        QStringLiteral("um"),     QStringLiteral("uh"),     QStringLiteral("er"),
+        QStringLiteral("ah"),     QStringLiteral("hmm"),    QStringLiteral("you know"),
+        QStringLiteral("basically")
+    };
+
+    QSet<QString> fillerSet;
+    for (const QString& f : kDefaultFillers)
+        fillerSet.insert(normalizeTokenForFillerCheck(f));
+    for (const QString& f : customFillers) {
+        const QString norm = normalizeTokenForFillerCheck(f);
+        if (!norm.isEmpty())
+            fillerSet.insert(norm);
+    }
+
+    QSet<int> result;
+    for (int i = 0; i < transcript.size(); ++i) {
+        const QString norm = normalizeTokenForFillerCheck(transcript.at(i).text);
+        if (!norm.isEmpty() && fillerSet.contains(norm))
+            result.insert(i);
+    }
+    return result;
+}
+
+QVector<ReorderedSegment> buildReorderedEditPlan(const QList<caption::Clip>& transcript,
+                                                 const QVector<int>& newOrder,
+                                                 const QSet<int>& deletedIndices)
+{
+    QVector<ReorderedSegment> plan;
+    plan.reserve(newOrder.size());
+    QSet<int> seen;
+    qint64 cursor = 0;
+    for (int idx : newOrder) {
+        if (idx < 0 || idx >= transcript.size())
+            continue;
+        if (deletedIndices.contains(idx) || seen.contains(idx))
+            continue;
+        const caption::Clip& c = transcript.at(idx);
+        if (c.endMs <= c.startMs)
+            continue;
+        seen.insert(idx);
+        const qint64 dur = c.endMs - c.startMs;
+        plan.append(ReorderedSegment{ idx, c.startMs, c.endMs, cursor, cursor + dur });
+        cursor += dur;
+    }
+    return plan;
+}
+
 } // namespace textedit

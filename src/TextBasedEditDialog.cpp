@@ -50,6 +50,8 @@ TextBasedEditDialog::TextBasedEditDialog(QWidget* parent)
     m_searchEdit = new QLineEdit(this);
     m_searchEdit->setPlaceholderText(QStringLiteral("テキストの一部を入力するとヒット行を強調します"));
     searchRow->addWidget(m_searchEdit, 1);
+    m_fillerButton = new QPushButton(QStringLiteral("フィラー自動選択"), this);
+    searchRow->addWidget(m_fillerButton);
     layout->addLayout(searchRow);
 
     // トランスクリプト一覧 (各 clip = 1 行、チェックで削除対象)
@@ -69,6 +71,8 @@ TextBasedEditDialog::TextBasedEditDialog(QWidget* parent)
 
     connect(m_searchEdit, &QLineEdit::textChanged,
             this, &TextBasedEditDialog::onSearchTextChanged);
+    connect(m_fillerButton, &QPushButton::clicked,
+            this, &TextBasedEditDialog::onSelectFillers);
     connect(m_listWidget, &QListWidget::itemChanged,
             this, &TextBasedEditDialog::onItemChanged);
     connect(m_applyButton, &QPushButton::clicked,
@@ -93,6 +97,23 @@ void TextBasedEditDialog::setTranscript(const QList<caption::Clip>& transcript)
 QVector<textedit::TimeRange> TextBasedEditDialog::deletionRanges() const
 {
     return textedit::deletionRanges(m_transcript, m_deletedIndices);
+}
+
+void TextBasedEditDialog::onSelectFillers()
+{
+    const QSet<int> fillers = textedit::detectFillerIndices(m_transcript);
+    if (fillers.isEmpty())
+        return;
+    m_deletedIndices.unite(fillers);
+    m_suppressItemChanged = true;
+    for (int i = 0; i < m_listWidget->count(); ++i) {
+        if (QListWidgetItem* item = m_listWidget->item(i)) {
+            if (fillers.contains(i))
+                item->setCheckState(Qt::Checked);
+        }
+    }
+    m_suppressItemChanged = false;
+    updateSummary();
 }
 
 QString TextBasedEditDialog::rowLabel(int index, const caption::Clip& clip) const

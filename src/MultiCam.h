@@ -58,6 +58,7 @@ public:
 
     // Sync
     void setSyncOffset(int sourceIndex, double offset);
+    void setSourceDuration(int sourceIndex, double duration);
     multicam::AudioSyncReport autoSyncByAudio();
 
     // Cutting
@@ -138,3 +139,20 @@ struct MultiCamProject {
 
 // Forward declaration for callers that only need the dialog's pointer type.
 class MultiCamDialog;
+class Timeline;
+
+namespace multicam {
+
+// Wave 47: applies a MultiCamSession's cut list to a video track on `timeline`
+// as a single 1-step Undo operation (Ctrl+Z restores the previous track clips).
+// Returns the number of clips inserted, or 0 if there are no valid segments.
+int applySessionToTimeline(Timeline *timeline, const MultiCamSession &session,
+                           int targetVideoTrack = 0);
+
+// Wave 47: applies a MultiCamProject EDL to a video track on `timeline` as a
+// single 1-step Undo operation. `totalDurationSec` sets the end time of the
+// final angle segment. Returns the number of clips inserted.
+int applyProjectToTimeline(Timeline *timeline, const MultiCamProject &project,
+                           double totalDurationSec, int targetVideoTrack = 0);
+
+} // namespace multicam

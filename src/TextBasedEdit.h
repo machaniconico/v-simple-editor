@@ -68,4 +68,24 @@ QVector<WordSpan> textSpans(const QList<caption::Clip>& transcript,
 // 微小ギャップ結合のしきい値 (ms)。次の startMs - 現在の endMs がこれ以下なら結合。
 constexpr qint64 kMergeGapMs = 1;
 
+// Wave 47: 日本語・英語のフィラー語 (「えー」「あの」「um」「uh」等) に該当する
+// clip index 集合を返す。customFillers が指定されれば既定リストに追加して判定する。
+QSet<int> detectFillerIndices(const QList<caption::Clip>& transcript,
+                              const QStringList& customFillers = {});
+
+// Wave 47: 文字起こしクリップの並べ替え (Descript / Premiere テキストベース再構成) 結果。
+struct ReorderedSegment {
+    int    originalIndex = -1;
+    qint64 sourceStartMs = 0;
+    qint64 sourceEndMs   = 0;
+    qint64 newStartMs    = 0;
+    qint64 newEndMs      = 0;
+};
+
+// newOrder の順で clip を詰め直したタイムライン再構成プランを生成する。
+// deletedIndices に含まれる index / 範囲外 / 空区間は無視し、重複 index も最初のみ採用する。
+QVector<ReorderedSegment> buildReorderedEditPlan(const QList<caption::Clip>& transcript,
+                                                 const QVector<int>& newOrder,
+                                                 const QSet<int>& deletedIndices = {});
+
 } // namespace textedit
