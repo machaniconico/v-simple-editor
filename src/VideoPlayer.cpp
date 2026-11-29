@@ -7072,7 +7072,13 @@ void VideoPlayer::handlePlaybackTick()
     // (overlays.isEmpty -> displayFrame is bypassed entirely on the legacy
     // path because m_deferDisplayThisTick was false above).
     bool servedByNestedSequenceSsot = false;
-    if (advanced && willComposite && nestedSequenceActive && previewTimeline) {
+    // Wave 45 (US-2404 tick-1 crossing baked mode): re-evaluate whether the
+    // post-decode playhead is still inside an SSOT interval. When tick 1
+    // crosses out of an SSOT interval, fall through to the non-SSOT path
+    // immediately so compositeBakedMode clears on tick 1 instead of tick 2.
+    const bool nestedSequenceActiveNow = nestedSequenceActive
+        && nestedSequencePreviewActive(previewTimeline, m_timelinePositionUs);
+    if (advanced && willComposite && nestedSequenceActiveNow && previewTimeline) {
         waitForV2Prefetch("nested-sequence-ssot");
         QSize renderSize = m_projectOutputSize.isValid()
             ? m_projectOutputSize
@@ -7094,6 +7100,22 @@ void VideoPlayer::handlePlaybackTick()
                 servedByNestedSequenceSsot = true;
             }
         }
+    }
+    if (!servedByNestedSequenceSsot && advanced && nestedSequenceActive
+        && !nestedSequenceActiveNow
+        && !hasOverlayActive(findActiveEntriesAt(m_timelinePositionUs))
+        && !m_lastV1RawFrame.isNull()) {
+        // Exited SSOT into a plain V1-only frame on tick 1: release baked mode
+        // and present the deferred raw V1 frame immediately.
+        if (m_glPreview) {
+            setCompositeBakedModeForDisplay(false);
+            if (m_activeEntry >= 0 && m_activeEntry < m_sequence.size()) {
+                const auto &e = m_sequence[m_activeEntry];
+                m_glPreview->setVideoSourceTransform(e.videoScale, e.videoDx, e.videoDy);
+            }
+        }
+        displayFrame(m_lastV1RawFrame, false, m_timelinePositionUs, false);
+        servedByNestedSequenceSsot = true;
     }
     if (!servedByNestedSequenceSsot
         && advanced && willComposite && !m_lastV1RawFrame.isNull()) {

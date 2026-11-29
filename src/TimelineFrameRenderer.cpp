@@ -2054,13 +2054,16 @@ QImage renderClipLayerSource(const Timeline *timeline,
                     rampEofHold);
                 if (sampleRaw.isNull())
                     return QImage();
-                // US-2010: each past sample carries the brush at its own local
-                // time, before VFX / grade like the current frame (no roto).
-                return prepareClipSourceForEcho(
+                // US-2010 / Wave 45 (ECHO-PAST-FRAME-TEXT): each past sample
+                // carries the brush at its own local time, before VFX / grade,
+                // and renders the clip's 3D text at sampleLocalSec when present
+                // (strict no-op when text3DConfig is empty).
+                const QImage preparedSample = prepareClipSourceForEcho(
                     stabwarp::applyForExport(
                         applyClipBrushSource(sampleRaw, clip, sampleLocalSec, scopedClipId),
                         clip, trackIdx, sequenceDepth, sampleSourceSec),
                     clip, sampleLocalSec);
+                return applyClipText3D(preparedSample, clip, sampleLocalSec, scopedClipId);
             };
         fx = applyClipFxStackWithEchoFromSource(
             raw, clip, localSec, sourceSec, echoFrameProvider, rampMapping);
@@ -3824,7 +3827,10 @@ QImage renderClipSourceFrameForEcho(const Timeline *timeline,
         /*sampleFromLeftBoundary=*/false, timeline->parkedSidecarsBySequence());
     if (source.isNull())
         return QImage();
-    return prepare ? prepareClipSourceForEcho(source, clip, clipLocalSeconds) : source;
+    if (!prepare)
+        return source;
+    const QImage prepared = prepareClipSourceForEcho(source, clip, clipLocalSeconds);
+    return applyClipText3D(prepared, clip, clipLocalSeconds, clip.uid);
 }
 
 QImage prepareClipSourceForEcho(const QImage &source, const ClipInfo &clip,

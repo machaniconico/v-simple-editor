@@ -4817,7 +4817,8 @@ int runStabilizerExportSelftest()
                 const std::string playLabel =
                     std::string("(b) ") + x.name + " play out pin (S0-3 (d))";
                 const bool playSame = sameState(playLabel.c_str(), directPlay, playState, false);
-                const bool playOk = past && playAt >= x.boundaryUs && !playState.baked && playSame;
+                const bool playOk = past && playAt >= x.boundaryUs && !playState.baked
+                    && !tick1Baked && playSame;
                 d << " tick1Baked=" << tick1Baked << " past=" << past << " playAt=" << playAt
                   << " playOk=" << playOk;
                 ok19 = ok19 && playOk;
