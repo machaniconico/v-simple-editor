@@ -8,6 +8,9 @@
 
 double veditorComputeClipSourceTimeAtPlayhead(double playheadSec, double clipStartSec,
                                               double clipOutSec, const ClipInfo &clip);
+int veditorApplySpeedRampToLinkedAudioTracks(Timeline *timeline, int videoClipIdx,
+                                             const speedramp::SpeedRamp &ramp,
+                                             bool atempoEnabled);
 
 #include <QColor>
 #include <QCoreApplication>
@@ -340,6 +343,52 @@ int runRampPlaybackSyncSelftest()
                  .arg(gotVar, 0, 'f', 3).arg(expVar, 0, 'f', 3)
                  .arg(gotRev, 0, 'f', 3).arg(expRev, 0, 'f', 3)
                  .arg(gotPlain, 0, 'f', 3));
+    }
+
+    // ── G8: Wave 44 (F14) Linked audio ramp propagation without polluting unrelated A1 clip ──
+    {
+        Timeline tl;
+        ClipInfo v0;
+        v0.filePath = videoPath;
+        v0.duration = 2.0;
+        v0.outPoint = 2.0;
+        v0.linkGroup = 42;
+        if (!tl.videoTracks().isEmpty() && tl.videoTracks().first())
+            tl.videoTracks().first()->addClip(v0);
+
+        // A1[0] is unrelated BGM (different linkGroup=0, different file), A1[1] is linked audio (linkGroup=42)
+        ClipInfo bgm;
+        bgm.filePath = QStringLiteral("bgm_unrelated.wav");
+        bgm.duration = 1.0;
+        bgm.outPoint = 1.0;
+        bgm.linkGroup = 0;
+
+        ClipInfo linkedAudio;
+        linkedAudio.filePath = videoPath;
+        linkedAudio.duration = 2.0;
+        linkedAudio.outPoint = 2.0;
+        linkedAudio.linkGroup = 42;
+
+        if (!tl.audioTracks().isEmpty() && tl.audioTracks().first()) {
+            tl.audioTracks().first()->addClip(bgm);
+            tl.audioTracks().first()->addClip(linkedAudio);
+        }
+
+        speedramp::SpeedRamp r15;
+        r15.keyframes = {{0, 1.5}};
+        const int updated = veditorApplySpeedRampToLinkedAudioTracks(&tl, 0, r15, true);
+        const auto aClips = (!tl.audioTracks().isEmpty() && tl.audioTracks().first())
+            ? tl.audioTracks().first()->clips() : QVector<ClipInfo>{};
+        const bool ok = (updated == 1)
+            && (aClips.size() == 2)
+            && aClips[0].speedRamp.isIdentity() && !aClips[0].atempoEnabled
+            && !aClips[1].speedRamp.isIdentity() && aClips[1].atempoEnabled
+            && std::abs(aClips[1].speedRamp.speedAt(0) - 1.5) < 1e-9;
+        gate("G8", ok,
+             QStringLiteral("F14 linked audio ramp: updated=%1 bgmIdentity=%2 linkedSpeed=%3")
+                 .arg(updated)
+                 .arg(aClips.size() >= 1 ? aClips[0].speedRamp.isIdentity() : false)
+                 .arg(aClips.size() >= 2 ? aClips[1].speedRamp.speedAt(0) : -1.0, 0, 'f', 2));
     }
 
     std::cout << "ramp-playback-sync summary: " << passed << " PASS, " << failed << " FAIL, 0 SKIP\n";
