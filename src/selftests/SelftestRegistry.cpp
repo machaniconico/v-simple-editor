@@ -209,6 +209,7 @@ int runWave46CarryoverSelftest();
 int runWave47ProIntegrationSelftest();
 int runCameraRawSelftest();
 int runSurroundControllerSelftest();
+int runExternalPluginHostSelftest();
 int runLoudnessExportWireSelftest();
 int runLoudnessPersistSelftest();
 int runLoudnessSelftest();
@@ -1029,6 +1030,8 @@ const ArgvSelftestEntry kArgvSelftests[] = {
       "Wave 48 Camera RAW Non-Destructive Develop: linear EV/ISO/WB/highlight recovery, 16-bit RGBA64 preservation, sparse JSON, SSOT render & 1-step Undo (8 gates)" },
     { "surround-controller", "VEDITOR_SURROUND_CONTROLLER_SELFTEST", runSurroundControllerSelftest, false,
       "Wave 49 Spatial Audio 5.1ch Surround Panner (VBAP, ITU-R BS.775 downmix, 6ch WAV export) & HardwareController MIDI/HID router + MIDI Learn (8 gates)" },
+    { "external-plugin-host", "VEDITOR_EXTERNAL_PLUGIN_HOST_SELFTEST", runExternalPluginHostSelftest, false,
+      "Wave 50 External Plugin Host (OpenFX 1.4 C ABI & VST3 dynamic loader): PluginRegistry bridge, OFX lifecycle, VST3 DSP+bypass, bad-binary isolation & blacklist persistence (8 gates)" },
     { "gpu-composite-flag", "VEDITOR_GPU_COMPOSITE_FLAG_SELFTEST", runGpuCompositeFlagSelftest, false,
       "GPU合成フラグ解決(env OR settings)の純粋リゾルバ検証" },
     { "gpu-composite-math", "VEDITOR_GPU_COMPOSITE_MATH_SELFTEST", runGpuCompositeMathSelftest, false,
