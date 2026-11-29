@@ -36,6 +36,7 @@
 #include "playback/hdrexport16_flag.h"
 #include "playback/motionblur_flag.h"
 #include "playback/SnsFit.h"
+#include "playback/SsotDecodeCache.h"
 #include "playback/swsmatrix_flag.h"
 #include "color/ClipColor.h"    // HDR Stage1 — per-clip color metadata plumbing
 #include "color/ClipColorTransform.h"
@@ -417,257 +418,20 @@ QImage composeEcho(const QImage &base, const QVector<QImage> &echoes,
 
 namespace {
 
-// Mirror of Exporter::openInputFile (src/Exporter.cpp:74). Kept self-contained
-// here so this SSOT renderer never depends on Exporter internals (the task
-// forbids modifying Exporter.cpp). Opens `path`, finds the first video
-// stream, and constructs an opened decoder context. Caller owns teardown.
-bool openVideoInput(const QString &path, AVFormatContext **fmtCtx,
-                    AVCodecContext **decCtx, int *streamIndex)
-{
-    *fmtCtx = nullptr;
-    *decCtx = nullptr;
-    *streamIndex = -1;
-
-    if (avformat_open_input(fmtCtx, path.toUtf8().constData(), nullptr, nullptr) < 0)
-        return false;
-
-    if (avformat_find_stream_info(*fmtCtx, nullptr) < 0) {
-        avformat_close_input(fmtCtx);
-        return false;
-    }
-
-    for (unsigned i = 0; i < (*fmtCtx)->nb_streams; ++i) {
-        if ((*fmtCtx)->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
-            *streamIndex = static_cast<int>(i);
-            break;
-        }
-    }
-    if (*streamIndex < 0) {
-        avformat_close_input(fmtCtx);
-        return false;
-    }
-
-    auto *codecpar = (*fmtCtx)->streams[*streamIndex]->codecpar;
-    const AVCodec *codec = avcodec_find_decoder(codecpar->codec_id);
-    if (!codec) {
-        avformat_close_input(fmtCtx);
-        return false;
-    }
-
-    *decCtx = avcodec_alloc_context3(codec);
-    avcodec_parameters_to_context(*decCtx, codecpar);
-    if (avcodec_open2(*decCtx, codec, nullptr) < 0) {
-        avcodec_free_context(decCtx);
-        avformat_close_input(fmtCtx);
-        return false;
-    }
-    return true;
-}
-
-// Decode a single clip's frame at the requested SOURCE-second position and
-// return it as a NATIVE-resolution Format_RGBA8888 QImage (no scale to the
-// output canvas — the caller owns that step so the multi-track compositor can
-// scale every layer onto the shared output grid exactly like the preview's
-// canvas). This is the S2 libav decode path verbatim, factored out so every
-// video track reuses identical seek/decode/sws semantics. Returns a null
-// QImage on any failure (open / decode / sws) so the caller can skip the
-// layer gracefully — mirrors S2's "any failure -> null" contract.
+// Wave 38 (A7 SSOT Decode Acceleration):
+// Delegates to playback::SsotDecodeCache::instance() which preserves byte-exact
+// parity with the legacy one-shot open+seek+decode+sws path while reusing
+// FFmpeg decoder sessions / SwsContext / aligned scratch buffers, skipping
+// av_seek_frame on sequential forward advances and reverse GOP reads, and
+// serving repeated/in-interval requests from a byte-budgeted LRU frame cache.
+// Set VEDITOR_SSOT_DECODE_CACHE=0 to fall back to the one-shot path.
 QImage decodeClipFrameNative(const QString &filePath, double sourceSec,
                              bool usePreviousSourceFrame = false,
                              double sourceInSec = 0.0,
                              bool strictFlushPts = false)
 {
-    AVFormatContext *fmtCtx = nullptr;
-    AVCodecContext *decCtx = nullptr;
-    int videoIdx = -1;
-    if (!openVideoInput(filePath, &fmtCtx, &decCtx, &videoIdx))
-        return QImage();
-
-    // Seek a hair before the wanted source pts using the same BACKWARD seek
-    // Exporter uses for the clip in-point, then decode forward until a frame
-    // at-or-after sourceSec arrives.
-    const double seekSourceSec = usePreviousSourceFrame
-        ? qMax(0.0, sourceSec - 0.000001)
-        : sourceSec;
-    const int64_t seekTarget = static_cast<int64_t>(seekSourceSec * AV_TIME_BASE);
-    if (seekTarget > 0) {
-        av_seek_frame(fmtCtx, -1, seekTarget, AVSEEK_FLAG_BACKWARD);
-        avcodec_flush_buffers(decCtx);
-    }
-
-    AVStream *vStream = fmtCtx->streams[videoIdx];
-    AVPacket *packet = av_packet_alloc();
-    AVFrame *frame = av_frame_alloc();
-    AVFrame *previousFrame = usePreviousSourceFrame ? av_frame_alloc() : nullptr;
-    SwsContext *swsCtx = nullptr;
-    QImage result;
-
-    auto buildResult = [&](const AVFrame *src) {
-        QImage rgba(decCtx->width, decCtx->height, QImage::Format_RGBA8888);
-        swsCtx = sws_getContext(decCtx->width, decCtx->height, decCtx->pix_fmt,
-                                decCtx->width, decCtx->height, AV_PIX_FMT_RGBA,
-                                SWS_BILINEAR, nullptr, nullptr, nullptr);
-        if (!swsCtx)
-            return;
-        if (swscolor::matrixEnabledFromEnv()) {
-            const AVColorSpace cs = swscolor::resolveColorspace(
-                src->colorspace != AVCOL_SPC_UNSPECIFIED
-                    ? src->colorspace
-                    : decCtx->colorspace,
-                decCtx->width, decCtx->height);
-            const AVColorRange rng = swscolor::resolveRange(
-                src->color_range != AVCOL_RANGE_UNSPECIFIED
-                    ? src->color_range
-                    : decCtx->color_range);
-            int *currentInvTable = nullptr;
-            int *currentTable = nullptr;
-            int currentSrcRange = 0;
-            int currentDstRange = 0;
-            int brightness = 0;
-            int contrast = 0;
-            int saturation = 0;
-            if (sws_getColorspaceDetails(swsCtx, &currentInvTable,
-                                          &currentSrcRange, &currentTable,
-                                          &currentDstRange, &brightness,
-                                          &contrast, &saturation) >= 0) {
-                const int *srcCoeffs =
-                    sws_getCoefficients(swscolor::swsCoeffsId(cs));
-                const int *dstCoeffs = sws_getCoefficients(SWS_CS_DEFAULT);
-                if (srcCoeffs && dstCoeffs) {
-                    (void)sws_setColorspaceDetails(
-                        swsCtx, srcCoeffs, rng == AVCOL_RANGE_JPEG ? 1 : 0,
-                        dstCoeffs, 1, brightness, contrast, saturation);
-                }
-            }
-        }
-        // sws_scale's SIMD paths write in aligned chunks and can run past the
-        // end of an unpadded destination row — QImage::bits() has no padding,
-        // so scaling directly into it corrupts the heap for small frames
-        // (detonates later as STATUS_HEAP_CORRUPTION, e.g. 40x24 in the
-        // clip-lut selftest). Scale into a 64-byte-aligned padded buffer from
-        // av_image_alloc, then row-copy the visible bytes into the QImage.
-        uint8_t *tmpData[4] = { nullptr, nullptr, nullptr, nullptr };
-        int tmpStride[4] = { 0, 0, 0, 0 };
-        if (av_image_alloc(tmpData, tmpStride, decCtx->width, decCtx->height,
-                           AV_PIX_FMT_RGBA, 64) < 0)
-            return;
-        sws_scale(swsCtx, src->data, src->linesize, 0, decCtx->height,
-                  tmpData, tmpStride);
-        for (int y = 0; y < decCtx->height; ++y) {
-            std::memcpy(rgba.scanLine(y), tmpData[0] + y * tmpStride[0],
-                        static_cast<std::size_t>(decCtx->width) * 4);
-        }
-        av_freep(&tmpData[0]);
-        result = rgba;
-    };
-
-    bool decoded = false;
-    while (!decoded && av_read_frame(fmtCtx, packet) >= 0) {
-        if (packet->stream_index != videoIdx) {
-            av_packet_unref(packet);
-            continue;
-        }
-        if (avcodec_send_packet(decCtx, packet) < 0) {
-            av_packet_unref(packet);
-            continue;
-        }
-        av_packet_unref(packet);
-
-        while (avcodec_receive_frame(decCtx, frame) == 0) {
-            const double framePts =
-                static_cast<double>(frame->pts) * av_q2d(vStream->time_base);
-            if (previousFrame) {
-                // Reverse source positions denote the right-hand boundary of
-                // the wanted frame. Keep the last frame strictly before that
-                // boundary; at the trim in-point, use the first frame at-or-
-                // after it. This yields N-1..0 without duplicating N-1.
-                if (framePts + 1e-9 < sourceSec) {
-                    if (framePts + 1e-9 >= sourceInSec) {
-                        av_frame_unref(previousFrame);
-                        av_frame_ref(previousFrame, frame);
-                    }
-                    av_frame_unref(frame);
-                    continue;
-                }
-                if (previousFrame->data[0])
-                    buildResult(previousFrame);
-                else
-                    buildResult(frame);
-                av_frame_unref(frame);
-                decoded = !result.isNull();
-                break;
-            }
-            // Same gate Exporter applies: skip frames before the wanted
-            // source position; take the first frame at-or-after it.
-            if (framePts + 1e-6 < sourceSec) {
-                av_frame_unref(frame);
-                continue;
-            }
-            buildResult(frame);
-            av_frame_unref(frame);
-            decoded = true;
-            break;
-        }
-    }
-
-    // Flush: the wanted frame may still be buffered in the decoder if the
-    // file ended exactly at the requested timestamp.
-    if (!decoded) {
-        avcodec_send_packet(decCtx, nullptr);
-        while (avcodec_receive_frame(decCtx, frame) == 0) {
-            if (previousFrame) {
-                const double framePts =
-                    static_cast<double>(frame->pts)
-                    * av_q2d(vStream->time_base);
-                if (framePts + 1e-9 < sourceSec) {
-                    if (framePts + 1e-9 >= sourceInSec) {
-                        av_frame_unref(previousFrame);
-                        av_frame_ref(previousFrame, frame);
-                    }
-                    av_frame_unref(frame);
-                    continue;
-                }
-                if (previousFrame->data[0])
-                    buildResult(previousFrame);
-                else
-                    buildResult(frame);
-                av_frame_unref(frame);
-                decoded = !result.isNull();
-                break;
-            }
-            // Ramp EOF holds must search delayed output with the same PTS
-            // rule as the packet loop; otherwise an early flush frame masks EOF.
-            const double framePts = static_cast<double>(frame->pts)
-                * av_q2d(vStream->time_base);
-            if (strictFlushPts && framePts + 1e-6 < sourceSec) {
-                av_frame_unref(frame);
-                continue;
-            }
-            buildResult(frame);
-            av_frame_unref(frame);
-            decoded = true;
-            break;
-        }
-    }
-
-    // A reversed source position is a frame's right-hand boundary. At EOF no
-    // following frame exists to close the search, so present the retained
-    // predecessor. The opt-in keeps non-reversed rendering byte-identical.
-    if (!decoded && previousFrame && previousFrame->data[0]) {
-        buildResult(previousFrame);
-        decoded = !result.isNull();
-    }
-
-    if (swsCtx)
-        sws_freeContext(swsCtx);
-    if (previousFrame)
-        av_frame_free(&previousFrame);
-    av_frame_free(&frame);
-    av_packet_free(&packet);
-    avcodec_free_context(&decCtx);
-    avformat_close_input(&fmtCtx);
-
-    return result;
+    return playback::SsotDecodeCache::instance().decodeFrame(
+        filePath, sourceSec, usePreviousSourceFrame, sourceInSec, strictFlushPts);
 }
 
 // S4: grade a single clip's freshly-decoded NATIVE frame exactly the way the

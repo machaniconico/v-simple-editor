@@ -202,6 +202,7 @@ int runMultibandCompSelftest();
 int runSequenceSettingsSelftest();
 int runBladeMcpRippleSelftest();
 int runSpeedRampAudioSelftest();
+int runSsotDecodeCacheSelftest();
 int runLoudnessExportWireSelftest();
 int runLoudnessPersistSelftest();
 int runLoudnessSelftest();
@@ -1008,6 +1009,8 @@ const ArgvSelftestEntry kArgvSelftests[] = {
       "Wave 36 Blade Tool & MCP Ripple Editing: all-track rippleTrimBefore/AfterPlayhead (Ctrl+Shift+Q/W), rippleInsertClipAtTime (split+shift/gap/locked), MCP ripple_delete_range / blade_all_tracks / ripple_insert_clip (total 66 MCP tools) & 1-step Undo (8 gates)" },
     { "speed-ramp-audio", "VEDITOR_SPEED_RAMP_AUDIO_SELFTEST", runSpeedRampAudioSelftest, true,
       "Wave 37 Variable Speed-Ramp Audio Export & Preview Parity: 4-point Catmull-Rom cubic resampling, click/pitch timing on accel/decel ramps, source exhaustion cosine taper, MixPlan routing, end-to-end FFmpeg WAV export, timelineToSourceUs parity (8 gates)" },
+    { "ssot-decode-cache", "VEDITOR_SSOT_DECODE_CACHE_SELFTEST", runSsotDecodeCacheSelftest, true,
+      "Wave 38 A7 SSOT Decode Acceleration: persistent FFmpeg decoder session pool, sequential forward seek avoidance, reverse GOP AVFrame buffer, byte-budgeted LRU frame/interval cache, EOF/flush parity, file-change invalidation, thread-safety & renderFrameAt throughput (8 gates)" },
     { "gpu-composite-flag", "VEDITOR_GPU_COMPOSITE_FLAG_SELFTEST", runGpuCompositeFlagSelftest, false,
       "GPU合成フラグ解決(env OR settings)の純粋リゾルバ検証" },
     { "gpu-composite-math", "VEDITOR_GPU_COMPOSITE_MATH_SELFTEST", runGpuCompositeMathSelftest, false,
