@@ -23011,6 +23011,61 @@ void MainWindow::addAdjustmentLayerCmd()
         4000);
 }
 
+// Wave 44 (F14): apply speed ramp and atempo flag to the audio clips actually
+// linked to V1[videoClipIdx] (matching linkGroup > 0 across all audio tracks,
+// or same non-empty filePath at the same timeline start within 10 ms when
+// unlinked), rather than blindly overwriting A1[videoClipIdx].
+int veditorApplySpeedRampToLinkedAudioTracks(Timeline *timeline, int videoClipIdx,
+                                             const speedramp::SpeedRamp &ramp,
+                                             bool atempoEnabled)
+{
+    if (!timeline)
+        return 0;
+    const auto &vTracks = timeline->videoTracks();
+    if (vTracks.isEmpty() || !vTracks.first())
+        return 0;
+    const auto vClips = vTracks.first()->clips();
+    if (videoClipIdx < 0 || videoClipIdx >= vClips.size())
+        return 0;
+
+    double vStartSec = 0.0;
+    for (int i = 0; i < videoClipIdx; ++i)
+        vStartSec += vClips[i].leadInSec + vClips[i].effectiveDuration();
+    vStartSec += vClips[videoClipIdx].leadInSec;
+
+    const ClipInfo &vClip = vClips[videoClipIdx];
+    const int targetLinkGroup = vClip.linkGroup;
+    const QString targetPath = vClip.filePath;
+
+    int updated = 0;
+    for (TimelineTrack *aTrack : timeline->audioTracks()) {
+        if (!aTrack)
+            continue;
+        auto aClips = aTrack->clips();
+        bool changed = false;
+        double aCursor = 0.0;
+        for (int i = 0; i < aClips.size(); ++i) {
+            aCursor += aClips[i].leadInSec;
+            const bool linkedMatch = (targetLinkGroup > 0)
+                && (aClips[i].linkGroup == targetLinkGroup);
+            const bool pathTimeMatch = (targetLinkGroup <= 0)
+                && !targetPath.isEmpty()
+                && (aClips[i].filePath == targetPath)
+                && (std::abs(aCursor - vStartSec) <= 0.01);
+            if (linkedMatch || pathTimeMatch) {
+                aClips[i].speedRamp = ramp;
+                aClips[i].atempoEnabled = atempoEnabled;
+                changed = true;
+                ++updated;
+            }
+            aCursor += aClips[i].effectiveDuration();
+        }
+        if (changed)
+            aTrack->setClips(aClips);
+    }
+    return updated;
+}
+
 void MainWindow::openSpeedRampDialog()
 {
     if (!m_timeline || m_timeline->videoClips().isEmpty()) {
@@ -23083,15 +23138,7 @@ void MainWindow::openSpeedRampDialog()
             vTracks.first()->setClips(clips);
         }
     }
-    const auto &aTracks = m_timeline->audioTracks();
-    if (!aTracks.isEmpty() && aTracks.first()) {
-        auto clips = aTracks.first()->clips();
-        if (clipIdx >= 0 && clipIdx < clips.size()) {
-            clips[clipIdx].speedRamp = ramp;
-            clips[clipIdx].atempoEnabled = atempoEnabled;
-            aTracks.first()->setClips(clips);
-        }
-    }
+    (void)veditorApplySpeedRampToLinkedAudioTracks(m_timeline, clipIdx, ramp, atempoEnabled);
     // The ramp setter records the undo point; it goes last so atempo is in it.
     m_timeline->setSpeedRamp(clipIdx, ramp);
     m_timeline->refreshPlaybackSequence();
