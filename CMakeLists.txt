@@ -377,6 +377,9 @@ add_executable(${PROJECT_NAME} ${APP_EXECUTABLE_TYPE}
     src/HardwareController.cpp
     src/HardwareController.h
     src/selftests/surround_controller_selftest.cpp
+    src/ExternalPluginHost.cpp
+    src/ExternalPluginHost.h
+    src/selftests/external_plugin_host_selftest.cpp
     src/StreamingAuthHarness.h
     src/StreamingAuthHarness.cpp
     src/selftests/platform_loudness_selftest.cpp
