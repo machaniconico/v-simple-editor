@@ -225,14 +225,14 @@ int runRampPlaybackSyncSelftest()
         player.seek(0);
         pumpForMs(40);
 
-        const double startPos = player.currentPosition();
+        const double startPos = static_cast<double>(player.timelinePositionUs()) / 1e6;
         QElapsedTimer wall;
         wall.start();
         player.play();
         pumpForMs(900);
         player.pause();
         const double wallSec = wall.elapsed() / 1000.0;
-        const double endPos = player.currentPosition();
+        const double endPos = static_cast<double>(player.timelinePositionUs()) / 1e6;
         const double tlRatio = (endPos - startPos) / std::max(0.1, wallSec);
 
         // Historically S0-2 (b) measured 0.661-0.668 timeline-s per wall-s on 1.5x.
@@ -261,14 +261,14 @@ int runRampPlaybackSyncSelftest()
         player.seek(0);
         pumpForMs(40);
 
-        const double startPos = player.currentPosition();
+        const double startPos = static_cast<double>(player.timelinePositionUs()) / 1e6;
         QElapsedTimer wall;
         wall.start();
         player.play();
         pumpForMs(900);
         player.pause();
         const double wallSec = wall.elapsed() / 1000.0;
-        const double endPos = player.currentPosition();
+        const double endPos = static_cast<double>(player.timelinePositionUs()) / 1e6;
         const double tlRatio = (endPos - startPos) / std::max(0.1, wallSec);
 
         const bool ok = (tlRatio >= 0.75 && tlRatio <= 1.35);
