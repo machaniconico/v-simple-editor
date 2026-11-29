@@ -5769,8 +5769,13 @@ void VideoPlayer::updatePositionUi()
                 fileLocalToTimelineUs(m_activeEntry, m_currentPositionUs);
             const int64_t baseFrameUs = (m_frameDurationUs > 0)
                 ? m_frameDurationUs : (AV_TIME_BASE / 30);
+            const double clipSpeed = effectiveClipSourceSpeedAt(m_activeEntry, m_timelinePositionUs);
+            const int64_t tlFrameStepUs = qMax<int64_t>(
+                baseFrameUs,
+                static_cast<int64_t>(std::ceil(static_cast<double>(baseFrameUs)
+                                               / qMax(speedramp::SpeedRamp::kMinSpeed, clipSpeed))));
             const int64_t deltaUs = projected - m_timelinePositionUs;
-            const int64_t acceptUs = baseFrameUs * 2;
+            const int64_t acceptUs = tlFrameStepUs * 2;
             if ((deltaUs >= -acceptUs && deltaUs <= acceptUs)
                 || m_seekInProgress || m_pendingSeekMs >= 0) {
                 m_timelinePositionUs = projected;
