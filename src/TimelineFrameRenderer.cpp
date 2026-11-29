@@ -2669,6 +2669,7 @@ QImage renderFrameFromTracks(const Timeline *timeline,
         clipgeom::ClipTransform transform;
         LayerStyle layerStyle;
         bool nullObject = false;
+        bool is3DLayer = false;
         clipcolor::ColorMeta colorMeta;
     };
     struct OverlayLayer {
@@ -2765,6 +2766,7 @@ QImage renderFrameFromTracks(const Timeline *timeline,
                 layer3DPositionPx(cTransform, evalEnv.canvas), projectCamera);
             renderLayer.layer.material = c.material;
             renderLayer.nullObject = true;
+            renderLayer.is3DLayer = c.is3DLayer;
             renderLayer.layer.name = c.displayName;
             renderLayer.layer.visible = false;
             renderLayer.layer.opacity = 0.0;
@@ -2800,6 +2802,7 @@ QImage renderFrameFromTracks(const Timeline *timeline,
             layer3DPositionPx(cTransform, evalEnv.canvas), projectCamera);
         renderLayer.layer.layer3D = cLayer3D;
         renderLayer.layer.material = c.material;
+        renderLayer.is3DLayer = c.is3DLayer;
         // Scale the overlay source to the shared canvas grid first; the
         // compositor's videoScale then sizes the dst rect relative to the
         // canvas exactly as composeMultiTrackFrame does for L.rgb.
@@ -2908,8 +2911,28 @@ QImage renderFrameFromTracks(const Timeline *timeline,
                             stack.removeLast();
                             return false;
                         }
+                        clipgeom::ClipTransform parentXf = effectiveTransforms[parentIdx];
+                        // Wave 46 (CHILD-3D-FOLLOW): when the parent is a 3D layer/null
+                        // under a true-projection 3D camera, project its 3D world position
+                        // to normalized 2D canvas coordinates so children follow it.
+                        if (applyTimelineGlobals && projectCamera.trueProjection
+                            && renderLayers[parentIdx].is3DLayer
+                            && outSize.width() > 0 && outSize.height() > 0) {
+                            const Layer3DTransform &p3d = renderLayers[parentIdx].layer.layer3D;
+                            const QVector3D worldPx(
+                                static_cast<float>(parentXf.videoDx * outSize.width() + p3d.worldX),
+                                static_cast<float>(parentXf.videoDy * outSize.height() + p3d.worldY),
+                                static_cast<float>(p3d.positionZ));
+                            if (const auto projected =
+                                    camera3d::projectWorldPoint(worldPx, projectCamera, outSize)) {
+                                parentXf.videoDx =
+                                    (projected->x() - outSize.width() * 0.5) / outSize.width();
+                                parentXf.videoDy =
+                                    (projected->y() - outSize.height() * 0.5) / outSize.height();
+                            }
+                        }
                         effective = clipgeom::composeParented(
-                            rawTransforms[idx], effectiveTransforms[parentIdx], outSize);
+                            rawTransforms[idx], parentXf, outSize);
                     }
                     effectiveTransforms[idx] = effective;
                     resolved[idx] = 1;

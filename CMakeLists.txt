@@ -365,6 +365,7 @@ add_executable(${PROJECT_NAME} ${APP_EXECUTABLE_TYPE}
     src/selftests/ssot_decode_cache_selftest.cpp
     src/selftests/ramp_playback_sync_selftest.cpp
     src/selftests/streaming_auth_harness_selftest.cpp
+    src/selftests/wave46_carryover_selftest.cpp
     src/StreamingAuthHarness.h
     src/StreamingAuthHarness.cpp
     src/selftests/platform_loudness_selftest.cpp
