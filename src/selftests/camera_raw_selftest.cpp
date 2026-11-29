@@ -65,7 +65,7 @@ int runCameraRawSelftest()
         QImage img8(16, 16, QImage::Format_RGBA8888);
         img8.fill(QColor(120, 140, 160, 200));
         QImage img16(16, 16, QImage::Format_RGBA64);
-        img16.fill(QRgba64::fromRgba64(30000, 35000, 40000, 65535));
+        img16.fill(QColor::fromRgba64(30000, 35000, 40000, 65535));
 
         cameraraw::CameraRawParams def;
         cameraraw::CameraRawParams disabledWithEdits;
