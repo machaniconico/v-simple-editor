@@ -83,6 +83,15 @@ struct SpeedRamp {
     // form below); no bisection needed.
     qint64 sourceToTimelineUs(qint64 sourceRelativeUs) const;
 
+    // Wave 40 (A/V speed clamp SSOT): evaluate the composed speed curve
+    // `clamp(entrySpeed * speed(t), kMinSpeed, kMaxSpeed)` directly in
+    // unscaled clip-local timeline microseconds. Fast-paths to the legacy
+    // scaled formula when all composed speeds lie inside [kMinSpeed, kMaxSpeed].
+    SpeedRamp clampedEffectiveRamp(double entrySpeed) const;
+    qint64 clampedTimelineToSourceUs(qint64 localTimelineUs, double entrySpeed) const;
+    qint64 clampedSourceToTimelineUs(qint64 sourceRelativeUs, double entrySpeed) const;
+    double clampedEffectiveSpeedAt(qint64 localTimelineUs, double entrySpeed) const;
+
     // Total output (timeline) duration that a source clip of length
     // sourceDuration produces under this ramp. Equivalent to
     // sourceToTimelineUs(sourceDuration) + holds-trailing-speed.

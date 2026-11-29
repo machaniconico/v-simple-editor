@@ -2521,10 +2521,9 @@ int64_t VideoPlayer::entryLocalPositionUs(int entryIdx, int64_t timelineUs) cons
         const double localSec = e.clipIn + offsetIntoEntry * speed;
         return static_cast<int64_t>(localSec * AV_TIME_BASE);
     }
-    const qint64 scaledTlUs =
-        static_cast<qint64>(offsetIntoEntry * speed * AV_TIME_BASE);
+    const qint64 localTlUs = qRound64(offsetIntoEntry * AV_TIME_BASE);
     const qint64 srcOffsetUs =
-        m_speedRamps[entryIdx].timelineToSourceUs(scaledTlUs);
+        m_speedRamps[entryIdx].clampedTimelineToSourceUs(localTlUs, speed);
     const int64_t clipInUs = static_cast<int64_t>(e.clipIn * AV_TIME_BASE);
     // Wave 25 (B2): clamp ramped source position to [clipIn, clipOut], matching
     // ClipInfo::sourceSecondAtLocalTime / TimelineFrameRenderer export clamp.
@@ -2574,12 +2573,30 @@ int64_t VideoPlayer::fileLocalToTimelineUs(int entryIdx, int64_t fileLocalUs) co
     }
     const int64_t clipInUs = static_cast<int64_t>(e.clipIn * AV_TIME_BASE);
     const qint64 srcOffsetUs = qMax<qint64>(0, fileLocalUs - clipInUs);
-    const qint64 scaledTlUs =
-        m_speedRamps[entryIdx].sourceToTimelineUs(srcOffsetUs);
+    const qint64 localTlUs =
+        m_speedRamps[entryIdx].clampedSourceToTimelineUs(srcOffsetUs, speed);
     const double offsetIntoEntry =
-        qMax(0.0, static_cast<double>(scaledTlUs) / speed / AV_TIME_BASE);
+        qMax(0.0, static_cast<double>(localTlUs) / AV_TIME_BASE);
     const double timelineSec = e.timelineStart + offsetIntoEntry;
     return static_cast<int64_t>(timelineSec * AV_TIME_BASE);
+}
+
+double VideoPlayer::effectiveClipSourceSpeedAt(int entryIdx, int64_t timelineUs) const
+{
+    if (!sequenceActive() || entryIdx < 0 || entryIdx >= m_sequence.size())
+        return 1.0;
+    const auto &e = m_sequence[entryIdx];
+    const double uniSpeed = (e.speed > 0.0) ? e.speed : 1.0;
+    const bool haveRamp = (entryIdx < m_speedRamps.size())
+                       && !m_speedRamps[entryIdx].isIdentity();
+    if (!haveRamp) {
+        return qBound(speedramp::SpeedRamp::kMinSpeed,
+                      uniSpeed,
+                      speedramp::SpeedRamp::kMaxSpeed);
+    }
+    const double tSec = static_cast<double>(timelineUs) / AV_TIME_BASE;
+    const qint64 localTlUs = qRound64(qMax(0.0, tSec - e.timelineStart) * AV_TIME_BASE);
+    return m_speedRamps[entryIdx].clampedEffectiveSpeedAt(localTlUs, uniSpeed);
 }
 
 bool VideoPlayer::displayNestedSequenceFrameAt(const Timeline *timeline,
@@ -5412,9 +5429,17 @@ void VideoPlayer::scheduleNextFrame()
         return;
 
     const double absSpeed = qMax(0.25, std::abs(m_playbackSpeed));
+    // Wave 40 (S0-2 (b)): pace source-frame ticks by the active clip's
+    // instantaneous speed (uniform speed * SpeedRamp slope) so 1.5x/0.5x
+    // ramped clips advance the timeline at ~1.0x wall-clock time instead of
+    // stalling to 0.66x wall-time.
+    const double clipSpeed = (m_playbackSpeed >= 0.0 && sequenceActive()
+                              && m_activeEntry >= 0 && m_activeEntry < m_sequence.size())
+        ? effectiveClipSourceSpeedAt(m_activeEntry, m_timelinePositionUs)
+        : 1.0;
     const int64_t baseFrameUs = (m_frameDurationUs > 0) ? m_frameDurationUs : (AV_TIME_BASE / 30);
-    const int64_t frameIntervalUs = static_cast<int64_t>(baseFrameUs / absSpeed);
-    const int frameIntervalMs = qMax(1, static_cast<int>(frameIntervalUs / 1000));
+    const int64_t frameIntervalUs = static_cast<int64_t>(baseFrameUs / (absSpeed * clipSpeed));
+    const int frameIntervalMs = qBound(1, static_cast<int>(frameIntervalUs / 1000), 500);
     int intervalMs = frameIntervalMs;
 
     // Audio-paced scheduling: pace the next frame against the AudioMixer's
@@ -5744,8 +5769,13 @@ void VideoPlayer::updatePositionUi()
                 fileLocalToTimelineUs(m_activeEntry, m_currentPositionUs);
             const int64_t baseFrameUs = (m_frameDurationUs > 0)
                 ? m_frameDurationUs : (AV_TIME_BASE / 30);
+            const double clipSpeed = effectiveClipSourceSpeedAt(m_activeEntry, m_timelinePositionUs);
+            const int64_t tlFrameStepUs = qMax<int64_t>(
+                baseFrameUs,
+                static_cast<int64_t>(std::ceil(static_cast<double>(baseFrameUs)
+                                               / qMax(speedramp::SpeedRamp::kMinSpeed, clipSpeed))));
             const int64_t deltaUs = projected - m_timelinePositionUs;
-            const int64_t acceptUs = baseFrameUs * 2;
+            const int64_t acceptUs = tlFrameStepUs * 2;
             if ((deltaUs >= -acceptUs && deltaUs <= acceptUs)
                 || m_seekInProgress || m_pendingSeekMs >= 0) {
                 m_timelinePositionUs = projected;

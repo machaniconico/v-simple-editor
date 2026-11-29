@@ -1,11 +1,11 @@
 # doc_ref_check anchors (UTF-8): path:range<TAB>literal. The first TAB splits; the literal may contain spaces.
 # The key is the resolved reference (a basename is enough when it is unique); the literal must appear in the range (+- --slack).
 # A literal shorter than 6 chars or on more than 3 lines of the target is a WEAK_ANCHOR; one no reference uses is an UNUSED_ANCHOR.
-README.md:828	ブラシを持つクリップの RenderInPlace
-src/AudioExportMix.cpp:299	audioexport::sortedDedupedEnvelope(
-src/AudioExportMix.cpp:311	audio::clampClipGain(point.gain)
-src/AudioExportMix.cpp:325	audioexport::mergeDuckingEnvelope(
-src/AudioExportMix.cpp:482-490	const auto trackAudible = [&](int track)
+README.md:829	ブラシを持つクリップの RenderInPlace
+src/AudioExportMix.cpp:297	audioexport::sortedDedupedEnvelope(
+src/AudioExportMix.cpp:309	audio::clampClipGain(point.gain)
+src/AudioExportMix.cpp:323	audioexport::mergeDuckingEnvelope(
+src/AudioExportMix.cpp:480-488	const auto trackAudible = [&](int track)
 src/AudioExportMix.cpp:51	audio::clampClipGain(entry.volume)
 src/AudioMixer.cpp:934	double gain = audio::clampClipGain(clipGain);
 src/AudioMixerDock.cpp:198-203	m_timeline->toggleMuteTrack(i);
@@ -41,17 +41,17 @@ src/Text3DExtrusionDialog.cpp:438-440	result->setTimeOffsetSec(timeOffset.toDoub
 src/Text3DLayer.cpp:382	kPreviewProxyLongEdge) / static_cast<double>(longDim)
 src/Text3DLayer.cpp:390	if (threshold <= 0 || !layer.extrudeEnabled())
 src/Text3DLayer.cpp:394	std::max(frameSize.width(), frameSize.height()) > threshold
-src/Timeline.cpp:2002	bool splitClipByConsumedSource(
-src/Timeline.cpp:2041	piece.timeRemapCurve = timeremap::TimeRemapCurve{};
-src/Timeline.cpp:2050	clip.timeRemapCurve.sliced(fromSec, toSec, mn)
-src/Timeline.cpp:2200-2203	secondHalf.timeRemapCurve = timeremap::TimeRemapCurve{};
-src/Timeline.cpp:2208	secondHalf.leadIn = Transition{};
-src/Timeline.cpp:2281	secondHalf.dynamicTimeOffsetSec += cutLocalSec;
+src/Timeline.cpp:2001	bool splitClipByConsumedSource(
+src/Timeline.cpp:2040	piece.timeRemapCurve = timeremap::TimeRemapCurve{};
+src/Timeline.cpp:2049	clip.timeRemapCurve.sliced(fromSec, toSec, mn)
+src/Timeline.cpp:2199-2202	secondHalf.timeRemapCurve = timeremap::TimeRemapCurve{};
+src/Timeline.cpp:2207	secondHalf.leadIn = Transition{};
+src/Timeline.cpp:2280	secondHalf.dynamicTimeOffsetSec += cutLocalSec;
 src/TimelineFrameRenderer.cpp:1900	bool timelineBrushWantsSpecialPath(
 src/TimelineFrameRenderer.cpp:2362-2365	hit.decodable = clipgeom::isNullObjectFilePath(
 src/TimelineFrameRenderer.cpp:3343	V1 base painted last
-src/VideoPlayer.cpp:4502	tlrender::EchoFrameProvider echoFrameProvider;
-src/VideoPlayer.cpp:4589	return VideoEffectProcessor::applyEffectStack(
+src/VideoPlayer.cpp:4519	tlrender::EchoFrameProvider echoFrameProvider;
+src/VideoPlayer.cpp:4606	return VideoEffectProcessor::applyEffectStack(
 src/clipanim/ClipAnim.cpp:712	Layer3DTransform layer3DAt(
 src/clipanim/ClipAnim.cpp:739	clipLocalSeconds + clip.dynamicTimeOffsetSec
 src/mcp/McpEditorTools.cpp:3237-3247	windowGuard->prepareExportAudioMix(

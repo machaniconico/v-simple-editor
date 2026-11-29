@@ -193,6 +193,116 @@ qint64 SpeedRamp::outputDuration(qint64 sourceDuration) const
 
 namespace {
 
+bool composedSpeedsWithinBounds(const QVector<SpeedKeyframe> &kfs, double entrySpeed)
+{
+    if (kfs.isEmpty())
+        return entrySpeed >= SpeedRamp::kMinSpeed - 1e-12
+            && entrySpeed <= SpeedRamp::kMaxSpeed + 1e-12;
+    for (const auto &kf : kfs) {
+        const double eff = kf.speed * entrySpeed;
+        if (eff < SpeedRamp::kMinSpeed - 1e-12 || eff > SpeedRamp::kMaxSpeed + 1e-12)
+            return false;
+    }
+    return true;
+}
+
+} // namespace
+
+SpeedRamp SpeedRamp::clampedEffectiveRamp(double entrySpeed) const
+{
+    const double uniSpeed = (std::isfinite(entrySpeed) && entrySpeed > 0.0) ? entrySpeed : 1.0;
+    SpeedRamp eff;
+    if (keyframes.isEmpty()) {
+        eff.keyframes.append({0, clampSpeed(uniSpeed)});
+        return eff;
+    }
+
+    auto appendKf = [&](qint64 tUs, double s) {
+        const double cs = clampSpeed(s);
+        if (!eff.keyframes.isEmpty() && eff.keyframes.last().clipTimeUs == tUs) {
+            eff.keyframes.last().speed = cs;
+        } else {
+            eff.keyframes.append({tUs, cs});
+        }
+    };
+
+    for (int i = 0; i < keyframes.size(); ++i) {
+        const SpeedKeyframe &a = keyframes[i];
+        const qint64 tA = qRound64(static_cast<double>(a.clipTimeUs) / uniSpeed);
+        const double sA = a.speed * uniSpeed;
+        appendKf(tA, sA);
+
+        if (i + 1 < keyframes.size()) {
+            const SpeedKeyframe &b = keyframes[i + 1];
+            const qint64 tB = qRound64(static_cast<double>(b.clipTimeUs) / uniSpeed);
+            const double sB = b.speed * uniSpeed;
+            if (tB > tA && std::abs(sB - sA) > 1e-12) {
+                // Insert exact crossing points where the linear composed speed
+                // enters or leaves [kMinSpeed, kMaxSpeed].
+                double crossFracs[2];
+                int nCross = 0;
+                for (double bound : {kMinSpeed, kMaxSpeed}) {
+                    if ((sA < bound && sB > bound) || (sA > bound && sB < bound)) {
+                        const double frac = (bound - sA) / (sB - sA);
+                        if (frac > 1e-9 && frac < 1.0 - 1e-9)
+                            crossFracs[nCross++] = frac;
+                    }
+                }
+                if (nCross == 2 && crossFracs[0] > crossFracs[1])
+                    std::swap(crossFracs[0], crossFracs[1]);
+                for (int c = 0; c < nCross; ++c) {
+                    const qint64 tCross = tA + qRound64(crossFracs[c] * static_cast<double>(tB - tA));
+                    const double sCross = sA + crossFracs[c] * (sB - sA);
+                    if (tCross > tA && tCross < tB)
+                        appendKf(tCross, sCross);
+                }
+            }
+        }
+    }
+    return eff;
+}
+
+qint64 SpeedRamp::clampedTimelineToSourceUs(qint64 localTimelineUs, double entrySpeed) const
+{
+    if (localTimelineUs <= 0)
+        return 0;
+    const double uniSpeed = (std::isfinite(entrySpeed) && entrySpeed > 0.0) ? entrySpeed : 1.0;
+    if (isIdentity()) {
+        return qRound64(static_cast<double>(localTimelineUs) * clampSpeed(uniSpeed));
+    }
+    if (composedSpeedsWithinBounds(keyframes, uniSpeed)) {
+        const qint64 scaledUs = qRound64(static_cast<double>(localTimelineUs) * uniSpeed);
+        return timelineToSourceUs(scaledUs);
+    }
+    return clampedEffectiveRamp(uniSpeed).timelineToSourceUs(localTimelineUs);
+}
+
+qint64 SpeedRamp::clampedSourceToTimelineUs(qint64 sourceRelativeUs, double entrySpeed) const
+{
+    if (sourceRelativeUs <= 0)
+        return 0;
+    const double uniSpeed = (std::isfinite(entrySpeed) && entrySpeed > 0.0) ? entrySpeed : 1.0;
+    if (isIdentity()) {
+        return qRound64(static_cast<double>(sourceRelativeUs) / clampSpeed(uniSpeed));
+    }
+    if (composedSpeedsWithinBounds(keyframes, uniSpeed)) {
+        const qint64 scaledTlUs = sourceToTimelineUs(sourceRelativeUs);
+        return qRound64(static_cast<double>(scaledTlUs) / uniSpeed);
+    }
+    return clampedEffectiveRamp(uniSpeed).sourceToTimelineUs(sourceRelativeUs);
+}
+
+double SpeedRamp::clampedEffectiveSpeedAt(qint64 localTimelineUs, double entrySpeed) const
+{
+    const double uniSpeed = (std::isfinite(entrySpeed) && entrySpeed > 0.0) ? entrySpeed : 1.0;
+    if (isIdentity())
+        return clampSpeed(uniSpeed);
+    const qint64 scaledUs = qRound64(static_cast<double>(qMax<qint64>(0, localTimelineUs)) * uniSpeed);
+    return clampSpeed(speedAt(scaledUs) * uniSpeed);
+}
+
+namespace {
+
 // timelineToSourceUs in double-precision seconds (same segment rules: no
 // source advance before the first keyframe, last speed held after the last).
 double sourceSecondsAt(const QVector<SpeedKeyframe> &kfs, double tauSec)

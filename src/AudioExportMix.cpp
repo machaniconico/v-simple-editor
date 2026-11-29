@@ -181,11 +181,9 @@ double audioexport::variableRampSourceTimeSec(double timelineLocalSec, double en
 {
     if (!std::isfinite(timelineLocalSec) || timelineLocalSec <= 0.0)
         return 0.0;
-    const double effSpeed = qBound(speedramp::SpeedRamp::kMinSpeed,
-                                   (std::isfinite(entrySpeed) && entrySpeed > 0.0) ? entrySpeed : 1.0,
-                                   speedramp::SpeedRamp::kMaxSpeed);
-    const qint64 scaledUs = qRound64(timelineLocalSec * effSpeed * 1000000.0);
-    return static_cast<double>(ramp.timelineToSourceUs(scaledUs)) / 1000000.0;
+    const double uniSpeed = (std::isfinite(entrySpeed) && entrySpeed > 0.0) ? entrySpeed : 1.0;
+    const qint64 localUs = qRound64(timelineLocalSec * 1000000.0);
+    return static_cast<double>(ramp.clampedTimelineToSourceUs(localUs, uniSpeed)) / 1000000.0;
 }
 
 bool audioexport::resampleVariableSpeedRamp(const std::vector<float> &srcInterleaved,
