@@ -38,7 +38,8 @@ QPointF centroidOfRedPixels(const QImage &img)
     return QPointF(sumX / count, sumY / count);
 }
 
-ClipInfo makeSolidShape(const QColor &color, double duration, double scale = 1.0)
+ClipInfo makeSolidShape(const QColor &color, double duration, QSize canvas,
+                        double scale = 1.0, double opacity = 1.0)
 {
     ClipInfo c;
     c.inPoint = 0.0;
@@ -46,10 +47,11 @@ ClipInfo makeSolidShape(const QColor &color, double duration, double scale = 1.0
     c.duration = duration;
     c.speed = 1.0;
     c.videoScale = scale;
+    c.opacity = opacity;
     Shape sh;
     sh.type = ShapeType::Rectangle;
-    sh.position = QPointF(0.5, 0.5);
-    sh.properties.size = QSizeF(1.0, 1.0);
+    sh.position = QPointF(canvas.width() * 0.5, canvas.height() * 0.5);
+    sh.properties.size = QSizeF(canvas.width(), canvas.height());
     sh.fill.enabled = true;
     sh.fill.color = color;
     sh.stroke.enabled = false;
@@ -82,10 +84,11 @@ int runWave46CarryoverSelftest()
         Camera3DState cam;
         cam.trueProjection = true;
         cam.position = QVector3D(20.0f, -10.0f, 0.0f);
+        cam.target = QVector3D(20.0f, -10.0f, -100.0f);
         tl.setProjectCamera(cam);
 
-        // V1: dark blue background
-        tl.videoTracks()[0]->addClip(makeSolidShape(QColor(10, 20, 60), 2.0, 1.0));
+        // V1: transparent base (V1-wins stacking: keep V1 transparent so V3 child is visible)
+        tl.videoTracks()[0]->addClip(makeSolidShape(QColor(10, 20, 60), 2.0, canvas, 1.0, 0.0));
         // V2: 3D Null object at world (30, 15, 0)
         tl.addVideoTrack();
         ClipInfo null3d;
@@ -101,7 +104,7 @@ int runWave46CarryoverSelftest()
 
         // V3: small red square child parented to V2's 3D null
         tl.addVideoTrack();
-        ClipInfo child = makeSolidShape(QColor(240, 20, 20), 2.0, 0.25);
+        ClipInfo child = makeSolidShape(QColor(240, 20, 20), 2.0, canvas, 0.25, 1.0);
         tl.videoTracks()[2]->addClip(child);
 
         QHash<QString, QString> parents;
@@ -130,7 +133,7 @@ int runWave46CarryoverSelftest()
         Timeline tl;
         tl.setProjectOutputConfig(canvas.width(), canvas.height(), true, 30.0);
 
-        tl.videoTracks()[0]->addClip(makeSolidShape(QColor(10, 20, 60), 2.0, 1.0));
+        tl.videoTracks()[0]->addClip(makeSolidShape(QColor(10, 20, 60), 2.0, canvas, 1.0, 0.0));
         tl.addVideoTrack();
         ClipInfo null2d;
         null2d.filePath = clipgeom::nullObjectFilePath();
@@ -142,7 +145,7 @@ int runWave46CarryoverSelftest()
         tl.videoTracks()[1]->addClip(null2d);
 
         tl.addVideoTrack();
-        tl.videoTracks()[2]->addClip(makeSolidShape(QColor(240, 20, 20), 2.0, 0.25));
+        tl.videoTracks()[2]->addClip(makeSolidShape(QColor(240, 20, 20), 2.0, canvas, 0.25, 1.0));
 
         QHash<QString, QString> parents;
         parents.insert(trackMatteClipKey(2, 0), trackMatteClipKey(1, 0));
@@ -238,10 +241,11 @@ int runWave46CarryoverSelftest()
 
         Camera3DState cam;
         cam.trueProjection = true;
-        cam.position = QVector3D(-15.0f, 12.0f, -100.0f);
+        cam.position = QVector3D(-15.0f, 12.0f, 40.0f);
+        cam.target = QVector3D(-15.0f, 12.0f, -100.0f);
         tl.setProjectCamera(cam);
 
-        tl.videoTracks()[0]->addClip(makeSolidShape(QColor(10, 20, 60), 2.0, 1.0));
+        tl.videoTracks()[0]->addClip(makeSolidShape(QColor(10, 20, 60), 2.0, canvas, 1.0, 0.0));
         tl.addVideoTrack();
         ClipInfo null3d;
         null3d.filePath = clipgeom::nullObjectFilePath();
@@ -250,11 +254,11 @@ int runWave46CarryoverSelftest()
         null3d.is3DLayer = true;
         null3d.layer3D.worldX = -25.0;
         null3d.layer3D.worldY = 20.0;
-        null3d.layer3D.positionZ = 50.0;
+        null3d.layer3D.positionZ = -50.0;
         tl.videoTracks()[1]->addClip(null3d);
 
         tl.addVideoTrack();
-        tl.videoTracks()[2]->addClip(makeSolidShape(QColor(240, 20, 20), 2.0, 0.25));
+        tl.videoTracks()[2]->addClip(makeSolidShape(QColor(240, 20, 20), 2.0, canvas, 0.25, 1.0));
 
         QHash<QString, QString> parents;
         parents.insert(trackMatteClipKey(2, 0), trackMatteClipKey(1, 0));
@@ -263,7 +267,7 @@ int runWave46CarryoverSelftest()
         const QImage img = tlrender::renderFrameAt(&tl, 500'000, canvas);
         const QPointF gotCenter = centroidOfRedPixels(img);
         const auto expectedProj = camera3d::projectWorldPoint(
-            QVector3D(-25.0f, 20.0f, 50.0f), cam, canvas);
+            QVector3D(-25.0f, 20.0f, -50.0f), cam, canvas);
         const bool ok = !img.isNull()
             && expectedProj.has_value()
             && gotCenter.x() >= 0.0

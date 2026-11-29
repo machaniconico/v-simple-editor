@@ -2919,9 +2919,10 @@ QImage renderFrameFromTracks(const Timeline *timeline,
                             && renderLayers[parentIdx].is3DLayer
                             && outSize.width() > 0 && outSize.height() > 0) {
                             const Layer3DTransform &p3d = renderLayers[parentIdx].layer.layer3D;
-                            const QVector3D worldPx(static_cast<float>(p3d.worldX),
-                                                    static_cast<float>(p3d.worldY),
-                                                    static_cast<float>(p3d.positionZ));
+                            const QVector3D worldPx(
+                                static_cast<float>(parentXf.videoDx * outSize.width() + p3d.worldX),
+                                static_cast<float>(parentXf.videoDy * outSize.height() + p3d.worldY),
+                                static_cast<float>(p3d.positionZ));
                             if (const auto projected =
                                     camera3d::projectWorldPoint(worldPx, projectCamera, outSize)) {
                                 parentXf.videoDx =
