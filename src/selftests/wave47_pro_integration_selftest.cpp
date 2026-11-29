@@ -156,6 +156,7 @@ int runWave47ProIntegrationSelftest()
         ClipInfo orig = makeSolidRectClip(QColor(10, 10, 10), 5.0, canvas);
         orig.filePath = QStringLiteral("orig_clip.mp4");
         tl.videoTracks()[0]->addClip(orig);
+        tl.saveUndoState(QStringLiteral("Initial clip"));
 
         MultiCamSession session;
         session.addSource(QStringLiteral("camA.mp4"), QStringLiteral("Cam A"));
@@ -189,6 +190,7 @@ int runWave47ProIntegrationSelftest()
     {
         Timeline tl;
         tl.videoTracks()[0]->addClip(makeSolidRectClip(QColor(20, 20, 20), 4.0, canvas));
+        tl.saveUndoState(QStringLiteral("Initial clip"));
 
         MultiCamProject proj;
         proj.angles.append(MultiCamAngle{1, QStringLiteral("angle1.mp4"), 0, QStringLiteral("Cam 1")});

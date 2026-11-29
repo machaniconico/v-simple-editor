@@ -304,7 +304,6 @@ int applySessionToTimeline(Timeline *timeline, const MultiCamSession &session,
     if (clipsToInsert.isEmpty())
         return 0;
 
-    timeline->saveUndoState(QStringLiteral("マルチカムを適用"));
     while (timeline->videoTracks().size() <= targetVideoTrack)
         timeline->addVideoTrack();
     TimelineTrack *track = timeline->videoTracks().at(targetVideoTrack);
@@ -312,6 +311,7 @@ int applySessionToTimeline(Timeline *timeline, const MultiCamSession &session,
         track->removeClip(track->clipCount() - 1);
     for (const ClipInfo &clip : clipsToInsert)
         track->addClip(clip);
+    timeline->saveUndoState(QStringLiteral("マルチカムを適用"));
     return clipsToInsert.size();
 }
 
@@ -376,7 +376,6 @@ int applyProjectToTimeline(Timeline *timeline, const MultiCamProject &project,
     if (clipsToInsert.isEmpty())
         return 0;
 
-    timeline->saveUndoState(QStringLiteral("マルチカムを適用"));
     while (timeline->videoTracks().size() <= targetVideoTrack)
         timeline->addVideoTrack();
     TimelineTrack *track = timeline->videoTracks().at(targetVideoTrack);
@@ -384,6 +383,7 @@ int applyProjectToTimeline(Timeline *timeline, const MultiCamProject &project,
         track->removeClip(track->clipCount() - 1);
     for (const ClipInfo &clip : clipsToInsert)
         track->addClip(clip);
+    timeline->saveUndoState(QStringLiteral("マルチカムを適用"));
     return clipsToInsert.size();
 }
 
