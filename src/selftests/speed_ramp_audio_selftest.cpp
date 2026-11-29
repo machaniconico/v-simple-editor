@@ -5,16 +5,64 @@
 #include "../Timeline.h"
 #include "../libavcore/AudioExtract.h"
 
+#include <QFile>
 #include <QTemporaryDir>
+#include <QtEndian>
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <iostream>
 #include <vector>
 
 namespace {
 constexpr double kPi = 3.14159265358979323846;
 constexpr int kSr = 48000;
+
+bool readAnyWavStereo(const QString &path, std::vector<float> &out)
+{
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly)) return false;
+    const QByteArray bytes = f.readAll();
+    if (bytes.size() < 44 || std::memcmp(bytes.constData(), "RIFF", 4) != 0) return false;
+    int pos = 12;
+    quint16 audioFmt = 0, channels = 0, bits = 0;
+    const char *dataPtr = nullptr;
+    int dataLen = 0;
+    while (pos + 8 <= bytes.size()) {
+        const char *hdr = bytes.constData() + pos;
+        const quint32 sz = qFromLittleEndian<quint32>(reinterpret_cast<const uchar *>(hdr + 4));
+        pos += 8;
+        if (pos + static_cast<int>(sz) > bytes.size()) break;
+        if (std::memcmp(hdr, "fmt ", 4) == 0 && sz >= 16) {
+            audioFmt = qFromLittleEndian<quint16>(reinterpret_cast<const uchar *>(bytes.constData() + pos));
+            channels = qFromLittleEndian<quint16>(reinterpret_cast<const uchar *>(bytes.constData() + pos + 2));
+            bits     = qFromLittleEndian<quint16>(reinterpret_cast<const uchar *>(bytes.constData() + pos + 14));
+        } else if (std::memcmp(hdr, "data", 4) == 0) {
+            dataPtr = bytes.constData() + pos;
+            dataLen = static_cast<int>(sz);
+            break;
+        }
+        pos += static_cast<int>(sz) + (sz & 1u);
+    }
+    if (!dataPtr || dataLen <= 0 || channels != 2) return false;
+    if (audioFmt == 1 && bits == 16) {
+        const size_t n = static_cast<size_t>(dataLen) / 2;
+        out.resize(n);
+        for (size_t i = 0; i < n; ++i) {
+            const qint16 v = qFromLittleEndian<qint16>(reinterpret_cast<const uchar *>(dataPtr + i * 2));
+            out[i] = static_cast<float>(v) / 32768.0f;
+        }
+        return true;
+    }
+    if (audioFmt == 3 && bits == 32) {
+        const size_t n = static_cast<size_t>(dataLen) / 4;
+        out.resize(n);
+        std::memcpy(out.data(), dataPtr, n * sizeof(float));
+        return true;
+    }
+    return false;
+}
 
 std::vector<float> makeSineStereo(double freqHz, double durSec, double amp = 0.5)
 {
@@ -221,9 +269,7 @@ int runSpeedRampAudioSelftest()
         const audioexport::MixPlan plan = audioexport::buildMixPlan(&tl, &mixer, opts);
         const QString result = audioexport::executeMixPlan(plan, [] { return false; }, &err);
         std::vector<float> rendered;
-        int rSr = 0, rCh = 0;
-        const bool readOk = !result.isEmpty()
-            && libavcore::readWavFloatInterleaved(result, &rendered, &rSr, &rCh, &err);
+        const bool readOk = !result.isEmpty() && readAnyWavStereo(result, rendered);
         const double fEarly = readOk ? estimateFreqHz(rendered, 0.1, 0.4) : 0.0; // ~295 Hz
         const double fLate  = readOk ? estimateFreqHz(rendered, 1.5, 1.8) : 0.0; // ~765 Hz
         const bool ok = wavOk && readOk && fEarly > 200.0 && fEarly < 380.0 && fLate > 650.0 && fLate < 900.0;
