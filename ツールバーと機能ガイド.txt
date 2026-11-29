@@ -2166,7 +2166,7 @@
     は通りません。変わるのは、ブラシを持つクリップに Echo / ローリングシャッター補正を掛けた書き出しと一時停止中のプレビ
     ューだけで、ブラシの無いクリップは変わりません (render-fixture 15 ファイルと audio-fixture 23 ファイルが
     IDENTICAL)。コストは、1 フレームあたり applyClipBrushSource が (1 + 標本数) 回走り、1080p で 1 回あたり約 5 ms
-    です。3D テキストは Echo の過去サンプルに写りません。再生中の VideoPlayer の Echo (VideoPlayer.cpp:4502)
+    です。3D テキストは Echo の過去サンプルに写りません。再生中の VideoPlayer の Echo (VideoPlayer.cpp:4519)
     は対象外で、再生中のブラシは従来どおり GL オーバーレイの選択クリップだけです (special-composite 18 → 20
     gates、G19-G20。brush-export の G2 の Echo の脚は新しい挙動に合わせて期待を書き換え、gate 数 17 は不変)。
   ● 解消 (US-2011。プレビューだけの変更で、書き出しは変わりません): 一時停止中のブラシのプレビューは、再生ヘッドが選択ク
@@ -2216,7 +2216,7 @@
   ● 書き出し例外 (US-1901): クリップ音量の上限 (静的な volume とエンベロープ点) を、プレビューと同じ 4.0
     (+12 dB) に統一しました (audio::kMaxClipGain、PlaybackTypes.h:31)。従来のプレビューは 4.0 まででしたが、
     書き出しは 2.0 で頭打ちでした (書き出しの静的 volume は AudioExportMix.cpp:51、エンベロープ点は
-    AudioExportMix.cpp:311 が clampClipGain で上限を掛けます)。変わるのは、静的な volume またはエンベロー
+    AudioExportMix.cpp:309 が clampClipGain で上限を掛けます)。変わるのは、静的な volume またはエンベロー
     プ点が 2.0 を超えるクリップ (ノーマライズ +12 dB、ネスト 2x2、手編集) の書き出し音量だけで、プレビューと
     同じ最大 4 倍になります。すべて 2.0 以下のプロジェクトの書き出しは変わりません (render-fixture 15 ファイ
     ルと audio-fixture 23 ファイルが基点 5d7b69e と IDENTICAL。clip-sidecar G12)。クリップ音量のスライダー
@@ -2233,7 +2233,7 @@
     ます。従来はスパイクとして残りました)。既存点とダッキング点が 1 ms 以内で重なるときだけ 1 点にまとめ (ダ
     ッキング側は補間値ではなく自分の raw gain を使うので、再適用のたびに少しずつ沈むことはありません)、同じ
     出所の点 (authored の同時刻の段) はまとめずに保ちます。エンベロープの読み込みは安定ソートで、同時刻の点
-    の順序が保たれます。結合は mergeDuckingEnvelope (AudioExportMix.cpp:325) です。変わるのは適用した結果
+    の順序が保たれます。結合は mergeDuckingEnvelope (AudioExportMix.cpp:323) です。変わるのは適用した結果
     だけで、保存済みのプロジェクトと既存の書き出しは変わりません。auto-ducking suite は GateTally で報告する
     21 gate になりました (G17-G21)。
   ● 書き出し例外 (US-1903): render-in-place (焼き込み) のテキスト overlay の時刻を、クリップのタイムライン上
@@ -2335,7 +2335,7 @@
     表示) を置きます)。解除と revealDurationSec の組み合わせは拒否します。set_clip_brush だけでブラシが描画
     に使われます (mcp G204-G206)。
   ● 操作の結果が変わる (US-1912): クリップごとの動的な時間オフセット dynamicTimeOffsetSec (ClipInfo、Timeline.h:278) を
-    持ち、クリップの分割で右片に分割位置 L が足されます (Timeline.cpp:2281)。wiggle の位相と式の変数 time は、クリップ局
+    持ち、クリップの分割で右片に分割位置 L が足されます (Timeline.cpp:2280)。wiggle の位相と式の変数 time は、クリップ局
     所時刻にこのオフセットを足した時刻で評価されるので (applyDynamicOverlay、ClipAnim.cpp:739、1 か所)、分割の前後で位相
     と time が続きます (分割の全経路。もう一度分割すると 1.0 → 1.5 のように加算されます)。式の audioLevel() はクリップ局
     所時刻のままで、リンク音声のレベルはずれません。オフセットは 0 以外のときだけプロジェクトに "dynamicTimeOffsetSec"
@@ -2423,8 +2423,8 @@
     込み / 新しい解析写像とそのプロジェクトの既存 3D レイヤー / 音量エンベロープの 1 ms 以内の点 (US-1807 の欠陥修正))
     だけです。書き出しは従来、1 ms 以内に並ぶ音量エンベロープの点を最小ゲインの 1 点にまとめていましたが、プレビューが読
     む点をすべて残すようになり (同一時刻 (1e-6 秒以内) に重なる点だけは先頭と末尾を残します)、速いランプや段差は、点の近
-    くで分割した後も含めてプレビューと同じゲインで書き出されます (AudioExportMix.cpp:299 の sortedDedupedEnvelope。従
-    来のまとめ方は自動ダッキングの結合にだけ残っていました。その結合 (mergeDuckingEnvelope、AudioExportMix.cpp:325) は
+    くで分割した後も含めてプレビューと同じゲインで書き出されます (AudioExportMix.cpp:297 の sortedDedupedEnvelope。従
+    来のまとめ方は自動ダッキングの結合にだけ残っていました。その結合 (mergeDuckingEnvelope、AudioExportMix.cpp:323) は
     Wave 19 で書き直しました。「Wave 19 の変更」を参照)。render-fixture 15 フ
     ァイルと audio-fixture 23 ファイルは基点 f924c62 と IDENTICAL です (US-1820)。fixture には 1 ms 以内に並ぶエンベロー
     プの点がありません (render-fixture の audio.json は volumeEnvelope が空、audio-fixture はエンベロープを置きません)。
@@ -2454,24 +2454,24 @@
   ● 分割の新規則: クリップの分割で右片にも 3D テキストの設定とブラシのデータが残り (従来は左片だけ)、右片のクリップ局所
     時刻を持つ 4 種 (キーフレーム / string track、エフェクトの時間窓 startSec / endSec、音量エンベロープ
     volumeEnvelope、3D テキストのアニメ時刻 timeOffsetSec) を分割位置 L (タイムライン秒) だけずらすため、分割後も分割前
-    と同じ見た目・同じ音で再生されます (Timeline.cpp:2157 の TimelineTrack::splitClipAt の 1 か所)。キーフレームは負の時
+    と同じ見た目・同じ音で再生されます (Timeline.cpp:2156 の TimelineTrack::splitClipAt の 1 か所)。キーフレームは負の時
     刻の key を残し、エフェクトは endSec - L < 0 なら外し (== 0 は残す)、音量エンベロープは分割位置より前の点を捨て、分
     割位置から 1e-9 秒以内の点があればそれを時刻 0 の先頭点にし、無ければ分割位置の補間値 (プレビューと同じ
-    audio::evaluateVolumeEnvelope) を先頭点に挿入し (Timeline.cpp:2240-2263、kEnvelopeCutEps = 1e-9)、3D テキストは
+    audio::evaluateVolumeEnvelope) を先頭点に挿入し (Timeline.cpp:2239-2262、kEnvelopeCutEps = 1e-9)、3D テキストは
     text3DConfig の timeOffsetSec に L を足します (Text3DLayer.cpp:367 で描画時刻に足す。JSON の非有限値は 0)。
     timeOffsetSec は 3D テキストのダイアログで編集しても保たれ、ダイアログ内のプレビューは 0 から再生されます
     (Text3DExtrusionDialog.cpp:315 / :438-440、プレビューは :456 の buildLayer が timeOffsetSec を設定しない)。同じ規則
     が分割の全経路 (クリップ分割 / 全トラック分割 / 再生ヘッドで分割 / 三点編集
     の上書き / 範囲リップル削除 / フリーズフレーム) に効きます。フリーズフレームの右片では、ずらしたキーフレームが止まっ
     た映像の上で動き続けます。テキスト overlay はタイムライン秒で評価されるので元からずれず、本 Wave では触りません。対象外 (Wave 19 で対応): wiggle / 式 (Wave 18 では右片で位相と time が 0 から始まりました。Wave 19 から分割位置ぶんずれて続きます。「Wave 19 の変更」を参照。US-1912)。影響なし: スタビライザーと mask tracking
-    (ソース秒)。音声トラックのタイムリマップは分割で捨てられ (一様経路は Timeline.cpp:2200-2203、消費ソース経路は :2041
-    で消します)、映像のタイムリマップは右片の曲線を切った位置から作り直します (Wave 16 から。Timeline.cpp:2002 の
-    splitClipByConsumedSource、曲線の切り出しは :2050)。音声の fade は leadIn / trailOut のトランジションとして持つた
-    め、分割がそれをリセットします (従来どおり。Timeline.cpp:2208)。保存済みのプロジェクトは変わらず、新規の分割操作の結
+    (ソース秒)。音声トラックのタイムリマップは分割で捨てられ (一様経路は Timeline.cpp:2199-2202、消費ソース経路は :2040
+    で消します)、映像のタイムリマップは右片の曲線を切った位置から作り直します (Wave 16 から。Timeline.cpp:2001 の
+    splitClipByConsumedSource、曲線の切り出しは :2049)。音声の fade は leadIn / trailOut のトランジションとして持つた
+    め、分割がそれをリセットします (従来どおり。Timeline.cpp:2207)。保存済みのプロジェクトは変わらず、新規の分割操作の結
     果 (絵と音) だけが変わります (clip-sidecar G5。US-1807)。
   ● 解消 (Wave 19): 音量エンベロープの gain が 2 を超える点は、プレビュー (上限 4。AudioMixer.cpp:934) と書き出し
     (Wave 18 までは上限 2) で違い、分割の前後で書き出しの gain がずれることがありましたが、Wave 19 から書き出しも上限
-    4.0 で一致します (AudioExportMix.cpp:51 / :311。書き出し例外。US-1807 / US-1901)。● 3D レイヤーに射影前のワールド
+    4.0 で一致します (AudioExportMix.cpp:51 / :309。書き出し例外。US-1807 / US-1901)。● 3D レイヤーに射影前のワールド
     X / Y (キャンバス px、±10000) を足しました (モーションセクションの「ワールド X」
     「ワールド Y」、タイムラインのクリップモーション、グラフエディタの「モーション: ワールド X / Y」、エフェクトコントロ
     ール)。プロジェクトカメラ (真の透視投影) のときだけ効き (ツールチップ
@@ -2510,7 +2510,7 @@
     suite solve-points (8 gate)。gate 数が増えた suite: smart-render 28 → 29、camtrack-ui 10 → 12、render-in-place 11 →
     12、clip-sidecar 9 → 11、special-composite 13 → 16、brush-export 9 → 14、camsolve-probe 1 → 5、video-player-parent
     10 → 11、camera3d 11 → 15、light3d 19 → 20、keyframe-anim-parity 7 → 8、mcp 199 → 200。Registry は 279 本です。累積
-    レビュー (US-1820) は自動ダッキングのエンベロープ結合を共有関数 mergeDuckingEnvelope (AudioExportMix.cpp:325) に移し
+    レビュー (US-1820) は自動ダッキングのエンベロープ結合を共有関数 mergeDuckingEnvelope (AudioExportMix.cpp:323) に移し
     ました (出力同一。auto-ducking G16)。
   ● Wave 19 で対応 / Wave 20 以降へ送ったもの (Wave 18 が Wave 19 へ送った一覧。内訳は「Wave 19 の変更」の末尾 2
     項。Wave 20 へ送った物のうち、Wave 20 で対応したのは Echo の過去フレームへのブラシ、監査 C1 / H1-H4 で、Wave 21
@@ -2589,8 +2589,8 @@
     リップの式の audioLevel() は従来どおり 0 です。audioLevel() を含む式を持つクリップは、リンクグループの最初の音声だけ
     を、音声エンベロープの公開時に背景で先にデコードします (式を使わないプロジェクトでは新たなデコードは起きません。
     US-1710)。この先行デコードが走査するのはトップレベル (入れ子でない) の全映像トラック (V1, V2, ...) のクリップだけ
-    で、入れ子シーケンスの中のクリップは走査しません (Timeline.cpp:8210 は m_videoTracks を回します)。また先にデコードす
-    る音声ファイルは最大 16 本で (Timeline.cpp:8238、warmPaths.size() < 16)、それを超えるリンク音声は初回の使用時にデコ
+    で、入れ子シーケンスの中のクリップは走査しません (Timeline.cpp:8209 は m_videoTracks を回します)。また先にデコードす
+    る音声ファイルは最大 16 本で (Timeline.cpp:8237、warmPaths.size() < 16)、それを超えるリンク音声は初回の使用時にデコ
     ードされます。
   ● 書き出し例外 (欠陥修正): V1 だけにあるクリップ (上位トラックが空) の実効不透明度 (静的 / キーフレーム / 式) が1 未満
     のフレームの書き出しが、そのクリップを V2 に置いた場合と同じ半透明になります (従来は単一レイヤーの近道で不透明度が捨
@@ -2610,7 +2610,7 @@
     ツールの required は変わりません。set は undo 1 段。mcp selftest は G1..G199。US-1711)。
   ● プロジェクト比較 (project-diff) には 3D テキストとブラシの差分は出ません (Wave 18 でも未対応)。
   ● トラックの mute / solo は書き出しに乗ります (W13-EXPORT-TRACK-MUTE は調査の結果、対応不要として終了)。書き出しのミッ
-    クスは AudioExportMix.cpp:553 の entry.audioMuted と :553 の trackAudible の呼び出し (solo の規則は :482-490) で決
+    クスは AudioExportMix.cpp:551 の entry.audioMuted と :551 の trackAudible の呼び出し (solo の規則は :480-488) で決
     まり、ミキサ
     ーストリップの mute / solo ボタンは Timeline のトラックを直接動かす (AudioMixerDock.cpp:198-203) ので UI からの操作
     も乗ります (audio-fixture G19 / G20)。乗らないのは AudioMixer のトラック状態の muted で、呼び手は
@@ -2917,7 +2917,7 @@
     Exporter::doExport が applyEffectStack を直接呼ぶ旧書き出し経路との一致は、Wave 11 の roto の alpha (US-1004) と
     同じ扱いで、揃えていません。
     VideoPlayer がプレビューで applyEffectStack を直接呼ぶ経路 (調整レイヤーの適用 VideoPlayer.cpp:769 と、
-    プレビューの FX スタック VideoPlayer.cpp:4589) もキーヤー後の alpha の運搬は行わず、US-1004 と同じ扱いで
+    プレビューの FX スタック VideoPlayer.cpp:4606) もキーヤー後の alpha の運搬は行わず、US-1004 と同じ扱いで
     揃えていません。
   ● MainWindow が位置で持つサイドカーのうち 3 種 (3D テキストの設定、タイムリマップ、ライブブラシのアニメーション) と
     ブラシのアニメーションの項目は、roto と同じ張り替え (編集 1 回につき 1 回) に乗り、undo / redo の各段でも追従します
@@ -2928,7 +2928,7 @@
     からクリップ自身が持ち、サイドカーではありません (US-1504 / US-1505)。Wave 15 から、タイムリマップ / 3D テキスト /
     式 / wiggle はダイアログの確定 1 回が undo 点 1 つ (Ctrl+Z 1 回) になり、値ごと undo / redo に乗ります (US-1401)。ブ
     ラシは従来どおりです。 (Wave 17 で変更) ブラシの設定の確定も undo 点 1 つ (Ctrl+Z 1 回) です (US-1706。
-    Timeline.cpp:8161 の saveUndoState("ブラシを変更"))。uid の並びが同一のトラックの入れ替えと
+    Timeline.cpp:8160 の saveUndoState("ブラシを変更"))。uid の並びが同一のトラックの入れ替えと
     連続削除の制限は解消しました (読み込み時に映像トラックをまたぐ重複 uid を修復します。US-1405)。
     (Wave 18 で変更) 分割の右片にも 3D テキスト / ブラシが付き、右片の局所時刻は分割位置ぶんずらされます (US-1807。Wave
     18 の変更を参照)。
