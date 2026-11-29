@@ -2709,7 +2709,7 @@ bool VideoPlayer::seekToTimelineUs(int64_t timelineUs, bool precise)
             const int h = m_canvasHeight > 0 ? m_canvasHeight : 36;
             QImage black(w, h, QImage::Format_RGBA8888);
             black.fill(Qt::black);
-            m_glPreview->setFrame(black);
+            m_glPreview->displayFrame(black);
         }
     } else {
         ok = seekInternal(localUs, !nestedSequencePreview, precise,
