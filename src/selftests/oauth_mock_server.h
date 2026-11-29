@@ -47,6 +47,12 @@ public:
     // session 経由で受信した動画 byte 合計 (sessionUri をキーに集計)
     qint64 receivedBytesForSession(const QString& sessionUri) const;
 
+    // Wave 43 (Streaming Auth Harness): strict bearer/OAuth token enforcement
+    // for auth preflight endpoints (empty = accept any non-empty token).
+    void setExpectedAuthToken(const QString& token) { m_expectedAuthToken = token; }
+    int authProbeCount() const { return m_authProbeCount; }
+    int authRejectedCount() const { return m_authRejectedCount; }
+
 private slots:
     void onNewConnection();
     void onSocketReadyRead();
@@ -86,6 +92,8 @@ private:
     void routeXStatus(QTcpSocket* socket, const Request& req);              // GET /1.1/media/upload.json?command=STATUS&media_id=xxx
     // X Tweet API v2 mock route
     void routeXCreateTweet(QTcpSocket* socket, const Request& req);         // POST /2/tweets
+    // Wave 43: Read-only auth preflight routes (YouTube/Vimeo/Twitch/X/Instagram)
+    void routeAuthPreflight(QTcpSocket* socket, const Request& req);
 
     QTcpServer* m_server = nullptr;
     quint16 m_port = 0;
@@ -106,6 +114,9 @@ private:
     int m_xStatusCount = 0;
     int m_xTweetCount = 0;
     int m_sessionCounter = 0;  // sessionUri ID 採番
+    QString m_expectedAuthToken;
+    int m_authProbeCount = 0;
+    int m_authRejectedCount = 0;
 };
 
 } // namespace selftests
