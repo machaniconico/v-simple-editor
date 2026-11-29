@@ -2216,7 +2216,7 @@
   ● 書き出し例外 (US-1901): クリップ音量の上限 (静的な volume とエンベロープ点) を、プレビューと同じ 4.0
     (+12 dB) に統一しました (audio::kMaxClipGain、PlaybackTypes.h:31)。従来のプレビューは 4.0 まででしたが、
     書き出しは 2.0 で頭打ちでした (書き出しの静的 volume は AudioExportMix.cpp:51、エンベロープ点は
-    AudioExportMix.cpp:223 が clampClipGain で上限を掛けます)。変わるのは、静的な volume またはエンベロー
+    AudioExportMix.cpp:311 が clampClipGain で上限を掛けます)。変わるのは、静的な volume またはエンベロー
     プ点が 2.0 を超えるクリップ (ノーマライズ +12 dB、ネスト 2x2、手編集) の書き出し音量だけで、プレビューと
     同じ最大 4 倍になります。すべて 2.0 以下のプロジェクトの書き出しは変わりません (render-fixture 15 ファイ
     ルと audio-fixture 23 ファイルが基点 5d7b69e と IDENTICAL。clip-sidecar G12)。クリップ音量のスライダー
@@ -2233,7 +2233,7 @@
     ます。従来はスパイクとして残りました)。既存点とダッキング点が 1 ms 以内で重なるときだけ 1 点にまとめ (ダ
     ッキング側は補間値ではなく自分の raw gain を使うので、再適用のたびに少しずつ沈むことはありません)、同じ
     出所の点 (authored の同時刻の段) はまとめずに保ちます。エンベロープの読み込みは安定ソートで、同時刻の点
-    の順序が保たれます。結合は mergeDuckingEnvelope (AudioExportMix.cpp:237) です。変わるのは適用した結果
+    の順序が保たれます。結合は mergeDuckingEnvelope (AudioExportMix.cpp:325) です。変わるのは適用した結果
     だけで、保存済みのプロジェクトと既存の書き出しは変わりません。auto-ducking suite は GateTally で報告する
     21 gate になりました (G17-G21)。
   ● 書き出し例外 (US-1903): render-in-place (焼き込み) のテキスト overlay の時刻を、クリップのタイムライン上
@@ -2423,8 +2423,8 @@
     込み / 新しい解析写像とそのプロジェクトの既存 3D レイヤー / 音量エンベロープの 1 ms 以内の点 (US-1807 の欠陥修正))
     だけです。書き出しは従来、1 ms 以内に並ぶ音量エンベロープの点を最小ゲインの 1 点にまとめていましたが、プレビューが読
     む点をすべて残すようになり (同一時刻 (1e-6 秒以内) に重なる点だけは先頭と末尾を残します)、速いランプや段差は、点の近
-    くで分割した後も含めてプレビューと同じゲインで書き出されます (AudioExportMix.cpp:211 の sortedDedupedEnvelope。従
-    来のまとめ方は自動ダッキングの結合にだけ残っていました。その結合 (mergeDuckingEnvelope、AudioExportMix.cpp:237) は
+    くで分割した後も含めてプレビューと同じゲインで書き出されます (AudioExportMix.cpp:299 の sortedDedupedEnvelope。従
+    来のまとめ方は自動ダッキングの結合にだけ残っていました。その結合 (mergeDuckingEnvelope、AudioExportMix.cpp:325) は
     Wave 19 で書き直しました。「Wave 19 の変更」を参照)。render-fixture 15 フ
     ァイルと audio-fixture 23 ファイルは基点 f924c62 と IDENTICAL です (US-1820)。fixture には 1 ms 以内に並ぶエンベロー
     プの点がありません (render-fixture の audio.json は volumeEnvelope が空、audio-fixture はエンベロープを置きません)。
@@ -2471,7 +2471,7 @@
     果 (絵と音) だけが変わります (clip-sidecar G5。US-1807)。
   ● 解消 (Wave 19): 音量エンベロープの gain が 2 を超える点は、プレビュー (上限 4。AudioMixer.cpp:934) と書き出し
     (Wave 18 までは上限 2) で違い、分割の前後で書き出しの gain がずれることがありましたが、Wave 19 から書き出しも上限
-    4.0 で一致します (AudioExportMix.cpp:51 / :223。書き出し例外。US-1807 / US-1901)。● 3D レイヤーに射影前のワールド
+    4.0 で一致します (AudioExportMix.cpp:51 / :311。書き出し例外。US-1807 / US-1901)。● 3D レイヤーに射影前のワールド
     X / Y (キャンバス px、±10000) を足しました (モーションセクションの「ワールド X」
     「ワールド Y」、タイムラインのクリップモーション、グラフエディタの「モーション: ワールド X / Y」、エフェクトコントロ
     ール)。プロジェクトカメラ (真の透視投影) のときだけ効き (ツールチップ
@@ -2510,7 +2510,7 @@
     suite solve-points (8 gate)。gate 数が増えた suite: smart-render 28 → 29、camtrack-ui 10 → 12、render-in-place 11 →
     12、clip-sidecar 9 → 11、special-composite 13 → 16、brush-export 9 → 14、camsolve-probe 1 → 5、video-player-parent
     10 → 11、camera3d 11 → 15、light3d 19 → 20、keyframe-anim-parity 7 → 8、mcp 199 → 200。Registry は 279 本です。累積
-    レビュー (US-1820) は自動ダッキングのエンベロープ結合を共有関数 mergeDuckingEnvelope (AudioExportMix.cpp:237) に移し
+    レビュー (US-1820) は自動ダッキングのエンベロープ結合を共有関数 mergeDuckingEnvelope (AudioExportMix.cpp:325) に移し
     ました (出力同一。auto-ducking G16)。
   ● Wave 19 で対応 / Wave 20 以降へ送ったもの (Wave 18 が Wave 19 へ送った一覧。内訳は「Wave 19 の変更」の末尾 2
     項。Wave 20 へ送った物のうち、Wave 20 で対応したのは Echo の過去フレームへのブラシ、監査 C1 / H1-H4 で、Wave 21
@@ -2610,7 +2610,7 @@
     ツールの required は変わりません。set は undo 1 段。mcp selftest は G1..G199。US-1711)。
   ● プロジェクト比較 (project-diff) には 3D テキストとブラシの差分は出ません (Wave 18 でも未対応)。
   ● トラックの mute / solo は書き出しに乗ります (W13-EXPORT-TRACK-MUTE は調査の結果、対応不要として終了)。書き出しのミッ
-    クスは AudioExportMix.cpp:464 の entry.audioMuted と :464 の trackAudible の呼び出し (solo の規則は :393-401) で決
+    クスは AudioExportMix.cpp:553 の entry.audioMuted と :553 の trackAudible の呼び出し (solo の規則は :482-490) で決
     まり、ミキサ
     ーストリップの mute / solo ボタンは Timeline のトラックを直接動かす (AudioMixerDock.cpp:198-203) ので UI からの操作
     も乗ります (audio-fixture G19 / G20)。乗らないのは AudioMixer のトラック状態の muted で、呼び手は

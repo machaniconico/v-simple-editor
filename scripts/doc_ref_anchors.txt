@@ -1,11 +1,11 @@
 # doc_ref_check anchors (UTF-8): path:range<TAB>literal. The first TAB splits; the literal may contain spaces.
 # The key is the resolved reference (a basename is enough when it is unique); the literal must appear in the range (+- --slack).
 # A literal shorter than 6 chars or on more than 3 lines of the target is a WEAK_ANCHOR; one no reference uses is an UNUSED_ANCHOR.
-README.md:825	ブラシを持つクリップの RenderInPlace
-src/AudioExportMix.cpp:211	audioexport::sortedDedupedEnvelope(
-src/AudioExportMix.cpp:223	audio::clampClipGain(point.gain)
-src/AudioExportMix.cpp:237	audioexport::mergeDuckingEnvelope(
-src/AudioExportMix.cpp:393-401	const auto trackAudible = [&](int track)
+README.md:826	ブラシを持つクリップの RenderInPlace
+src/AudioExportMix.cpp:299	audioexport::sortedDedupedEnvelope(
+src/AudioExportMix.cpp:311	audio::clampClipGain(point.gain)
+src/AudioExportMix.cpp:325	audioexport::mergeDuckingEnvelope(
+src/AudioExportMix.cpp:482-490	const auto trackAudible = [&](int track)
 src/AudioExportMix.cpp:51	audio::clampClipGain(entry.volume)
 src/AudioMixer.cpp:934	double gain = audio::clampClipGain(clipGain);
 src/AudioMixerDock.cpp:198-203	m_timeline->toggleMuteTrack(i);
