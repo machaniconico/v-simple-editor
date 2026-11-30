@@ -1061,6 +1061,10 @@ QJsonDocument ProjectFile::buildProjectDocument(const ProjectData &data)
     // PRD-PHASE3-BROADCAST-CC: 放送CC (CEA-608/708) 永続化
     root["broadcastCaption"] = broadcastcc::toJson(data.broadcastCaption);
 
+    // Wave 52: 5.1ch サラウンドパン状態永続化 (既定時は省略して後方互換を維持)
+    if (!data.surroundState.isDefault())
+        root["surround"] = data.surroundState.toJson();
+
     return QJsonDocument(root);
 }
 
@@ -1530,6 +1534,9 @@ bool ProjectFile::readProjectBytes(const QByteArray &json, ProjectData &data, QS
     // PRD-PHASE3-BROADCAST-CC: 放送CC (CEA-608/708) 永続化
     // (キー欠落でも空 object → 空 doc 既定、旧 .veditor 後方互換)
     data.broadcastCaption = broadcastcc::fromJson(root.value("broadcastCaption").toObject());
+
+    // Wave 52: 5.1ch サラウンドパン状態永続化 (キー欠落時は既定)
+    data.surroundState = surround::SurroundProjectState::fromJson(root.value("surround").toObject());
 
     return true;
 }

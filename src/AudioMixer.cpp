@@ -1145,12 +1145,21 @@ qint64 MixerIODevice::readData(char *data, qint64 maxlen) {
         // export plan multiplies the same two factors (audioexport pan=).
         const double trackPan = (trackIdx >= 0 && trackIdx < m_mixer->m_trackStates.size())
             ? m_mixer->m_trackStates[trackIdx].pan : 0.0;
-        const bool panActive = e->entry.pan != 0.0 || trackPan != 0.0;
+        const auto trackSurround = (trackIdx >= 0 && trackIdx < m_mixer->m_trackStates.size())
+            ? m_mixer->m_trackStates[trackIdx].surroundPan : surround::SurroundPanParams{};
+        const bool surroundActive = !trackSurround.isDefault();
+        const bool panActive = e->entry.pan != 0.0 || trackPan != 0.0 || surroundActive;
         audiopan::BalanceGains panGains;
         if (panActive) {
             const auto clipGains = audiopan::balanceGains(e->entry.pan);
             const auto trackGains = audiopan::balanceGains(trackPan);
             panGains = {clipGains.left * trackGains.left, clipGains.right * trackGains.right};
+            if (surroundActive) {
+                const auto surGains = surround::computeStereoDownmixGains(
+                    trackSurround, m_mixer->m_surroundState.includeLfeInDownmix);
+                panGains.left *= surGains.first;
+                panGains.right *= surGains.second;
+            }
         }
         // A tap-only entry ramps 0 -> 0 like the drain above, so it adds nothing.
         if (gain <= 0.0) e->prevGain = 0.0;
@@ -2422,6 +2431,46 @@ double AudioMixer::trackPan(int trackIdx) const
     if (trackIdx < 0 || trackIdx >= kMaxAudioTracks) return 0.0;
     if (trackIdx >= m_trackStates.size()) return 0.0;
     return m_trackStates[trackIdx].pan;
+}
+
+void AudioMixer::setTrackSurroundPan(int trackIdx, const surround::SurroundPanParams &params)
+{
+    QMutexLocker lock(&m_controlMutex);
+    if (trackIdx < 0 || trackIdx >= kMaxAudioTracks) return;
+    if (m_trackStates.size() < trackIdx + 1)
+        m_trackStates.resize(trackIdx + 1);
+    m_trackStates[trackIdx].surroundPan = params;
+    m_surroundState.setTrackParams(trackIdx, params);
+}
+
+surround::SurroundPanParams AudioMixer::trackSurroundPan(int trackIdx) const
+{
+    QMutexLocker lock(&m_controlMutex);
+    if (trackIdx < 0 || trackIdx >= m_trackStates.size())
+        return surround::SurroundPanParams{};
+    return m_trackStates[trackIdx].surroundPan;
+}
+
+void AudioMixer::setSurroundState(const surround::SurroundProjectState &state)
+{
+    QMutexLocker lock(&m_controlMutex);
+    m_surroundState = state;
+    for (int i = 0; i < m_trackStates.size(); ++i)
+        m_trackStates[i].surroundPan = surround::SurroundPanParams{};
+    for (auto it = state.trackParams.cbegin(); it != state.trackParams.cend(); ++it) {
+        const int idx = it.key();
+        if (idx < 0 || idx >= kMaxAudioTracks)
+            continue;
+        if (m_trackStates.size() < idx + 1)
+            m_trackStates.resize(idx + 1);
+        m_trackStates[idx].surroundPan = it.value();
+    }
+}
+
+surround::SurroundProjectState AudioMixer::surroundState() const
+{
+    QMutexLocker lock(&m_controlMutex);
+    return m_surroundState;
 }
 
 double AudioMixer::trackGain(int trackIdx) const

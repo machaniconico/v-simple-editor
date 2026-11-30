@@ -364,10 +364,12 @@ public:
     int selectedVideoTrackIndex() const { return m_selectedVideoTrackIndex; }
     int selectedVideoClipIndexTracked() const { return m_selectedVideoClipIndexTracked; }
 
-    // Wave 51: Pro NLE GUI integration accessors (Camera RAW / 5.1ch / MIDI-HID / OFX-VST3)
+    // Wave 51/52: Pro NLE GUI integration accessors (Camera RAW / 5.1ch / MIDI-HID / OFX-VST3)
     bool applyCameraRawParamsToSelectedClip(const cameraraw::CameraRawParams &params);
-    surround::SurroundPanParams surroundPanParams() const { return m_surroundPanParams; }
-    void setSurroundPanParams(const surround::SurroundPanParams &p) { m_surroundPanParams = p; }
+    surround::SurroundPanParams surroundPanParams() const { return m_surroundState.paramsForTrack(0); }
+    void setSurroundPanParams(const surround::SurroundPanParams &p);
+    surround::SurroundProjectState surroundProjectState() const { return m_surroundState; }
+    void setSurroundProjectState(const surround::SurroundProjectState &state);
     hwctrl::HardwareControllerRouter *hardwareControllerRouter() { return &m_hwController; }
     extplugin::ExternalPluginHost *externalPluginHost() { return &m_externalPluginHost; }
 
@@ -1434,10 +1436,9 @@ private:
     void onNodeGraphChanged();
     void onNodeSelected(int id);
 
-    // Wave 51: Pro NLE engine state owned by MainWindow
+    // Wave 51/52: Pro NLE engine state owned by MainWindow
     void setupHardwareController();
-    surround::SurroundPanParams m_surroundPanParams;
-    bool m_surroundDownmixIncludeLfe = false;
+    surround::SurroundProjectState m_surroundState;
     hwctrl::HardwareControllerRouter m_hwController;
     extplugin::ExternalPluginHost m_externalPluginHost;
 };

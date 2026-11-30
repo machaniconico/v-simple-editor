@@ -1179,7 +1179,7 @@
         (既存ツールの required は変わりません。set は undo 1 段。mcp selftest は G1..G199。US-1711)。
      ・プロジェクト比較 (project-diff) には 3D テキストとブラシの差分は出ません (Wave 18 でも未対応)。
      ・トラックの mute / solo は書き出しに乗ります (W13-EXPORT-TRACK-MUTE は調査の結果、対応不要として終了)。書き出しの
-       ミックスは AudioExportMix.cpp:551 の entry.audioMuted と :551 の trackAudible の呼び出し (solo の規則は
+       ミックスは AudioExportMix.cpp:552 の entry.audioMuted と :552 の trackAudible の呼び出し (solo の規則は
        :480-488) で決まり、
        ミキサーストリップの mute / solo ボタンは Timeline のトラックを直接動かす (AudioMixerDock.cpp:198-203) ので UI か
        らの操作も乗ります (audio-fixture G19 / G20)。乗らないのはAudioMixer のトラック状態の muted で、呼び手は
@@ -1969,7 +1969,7 @@
     同じ最大 4 倍になります。すべて 2.0 以下のプロジェクトの書き出しは変わりません (render-fixture 15 ファイ
     ルと audio-fixture 23 ファイルが基点 5d7b69e と IDENTICAL。clip-sidecar G12)。クリップ音量のスライダー
     (AudioClipEditor の「音量」) は 0〜400 %、スピンは 0〜4、MainWindow の「Set Clip Volume」ダイアログ
-    (MainWindow.cpp:13418) は 400 % まで、MCP の set_clip_property の volume は 0..4 (4 を超えると「volume
+    (MainWindow.cpp:13424) は 400 % まで、MCP の set_clip_property の volume は 0..4 (4 を超えると「volume
     out of range [0, 4]」で拒否) で、プレビュー / 書き出し / MCP / 音量ダイアログがすべて 4.0 で一致します。
   ❍ 操作の結果が変わる (US-1900、書き出し例外ではない): 自動ダッキングを適用 (再適用を含む) したとき、クリッ
     プが持っている既存のエンベロープ点がダッキング曲線で下げられ、ダッキングの格子の外にある既存点も、
@@ -2076,7 +2076,7 @@
     所時刻にこのオフセットを足した時刻で評価されるので (applyDynamicOverlay、ClipAnim.cpp:739、1 か所)、分割の前後で位相
     と time が続きます (分割の全経路。もう一度分割すると 1.0 → 1.5 のように加算されます)。式の audioLevel() はクリップ局
     所時刻のままで、リンク音声のレベルはずれません。オフセットは 0 以外のときだけプロジェクトに "dynamicTimeOffsetSec"
-    として保存され (ProjectFile.cpp:1706)、コピー / 複製と render-in-place の差し替えクリップに引き継がれます (isolated
+    として保存され (ProjectFile.cpp:1713)、コピー / 複製と render-in-place の差し替えクリップに引き継がれます (isolated
     は 0)。続かないもの: 式の duration 系 (ctx.duration は右片自身の長さ) は分割で続きません。ExpressionBindingDialog の
     プレビューも、Wave 20 (US-2008) からこのオフセットを標本の時刻に足します (分割した右片でもレンダリングと同じ time で
     評価します。clip-sidecar G16)。スタビライザーの局所時刻は Wave 20 / Wave 22 / Wave 23 のいずれでも扱っておらず、Wave
@@ -2178,8 +2178,8 @@
        は極端です。本 Wave は幾何を設定された f に対して正しくするだけで、fov の妥当性を確認する UI はありませんでした (Wave 19 で入りました。下の「Wave 19 の変更」の UI。US-1907)。Wave 18 の時点で、カメラモーションダイアログの fov スピンは [10, 170] (Wave 19 から [1, 100000])、位置 / 注視点のスピンは ±9999 にクランプされるため(CameraMotionDialog.cpp:213-219)、範囲外の fov のカメラや、大きな S で位置が ±9999 を超えるカメラをダイアログで開
        いて書き戻すとクランプされます。焦点距離が 0 以下、または S が非有限か 0 以下の解析は適用されず、カメラと undo は変
        わりません (ステータスバーに「3D カメラ解析を適用できませんでした（焦点距離またはスケールが不正です）」。
-       MainWindow.cpp:17994-18002)。有効な姿勢が無い解析も適用されず、カメラと undo は変わりませんが、この場合はステータ
-       スバーに何も表示されません (MainWindow.cpp:17974-17977。通常は解析ダイアログ側で止まり、適用に進みません)。
+       MainWindow.cpp:18000-18008)。有効な姿勢が無い解析も適用されず、カメラと undo は変わりませんが、この場合はステータ
+       スバーに何も表示されません (MainWindow.cpp:17980-17983。通常は解析ダイアログ側で止まり、適用に進みません)。
      ・Wave 18 で書き出しの結果が変わるのは、この 4 項目 (ブラシ付きクリップのスマートレンダー (バイトのみ) / ブラシの焼
        き込み / 新しい解析写像とそのプロジェクトの既存 3D レイヤー / 音量エンベロープの 1 ms 以内の点 (US-1807 の欠陥修
        正)) だけです。書き出しは従来、1 ms 以内に並ぶ音量エンベロープの点を最小ゲインの 1 点にまとめていましたが、プレビ
@@ -2255,7 +2255,7 @@
      ・3D ヌルの作成: 点群を表示中にプレビューの十字 (8 px 以内、最も近い点) を左クリックすると、その解析点のワールド X
        / Y と位置 Z を持つ非表示の 3D ヌルオブジェクト (opacity 0、visible false) を新しい映像トラックに、解析の時間範囲
        (`solveMapping` の startSec / sampleCount / fps。古い解析ではキーフレームから推定) で作ります
-       (MainWindow.cpp:17080 の createNullAtSolvePoint、undo 1 段「解析点にヌルオブジェクトを作成」)。座標が ±10000 を超
+       (MainWindow.cpp:17086 の createNullAtSolvePoint、undo 1 段「解析点にヌルオブジェクトを作成」)。座標が ±10000 を超
        える点は拒否してステータスバーに表示します。ヌルに親子付けした子はヌルの 3D 射影位置には追従しません (親子付けは
        2D の当たり判定で整列するため。Wave 25 候補) (solve-points G7-G8。US-1818)。
      ・修正: RenderInPlace の焼き込みの一時タイムラインがプロジェクトの fps を使うようになり (RenderInPlace.cpp:454)、素
@@ -2804,7 +2804,7 @@
                   Wave 10: roto を持つクリップは codec にかかわらずアルファ付き ProRes 4444 (.mov) で焼き込まれ、元クリ
                   ップの roto は外れる (Ctrl+Z で戻る。Wave 12 からは「元のクリップに戻す」でも戻る。3.10e (6))。
                   Wave 18: ブラシを持つクリップも codec にかかわらず ProRes 4444 (.mov) で焼き込まれ、差し替えクリップに
-                  ブラシは残らない (「元のクリップに戻す」/ Ctrl+Z で戻る。RenderInPlace.cpp:474-477、README.md:839。
+                  ブラシは残らない (「元のクリップに戻す」/ Ctrl+Z で戻る。RenderInPlace.cpp:474-477、README.md:840。
                   US-1803)。
      LLM:   「V1 の 1 番目のクリップを焼き込んで差し替えて」→ render_in_place
      呼び出し例:      render_in_place {"kind":"video","trackIndex":0,"clipIndex":0,"codec":"h264","handlesSec":0}

@@ -257,4 +257,123 @@ bool writeWav51(const QString &wavPath, const float *interleaved51, int numFrame
     return true;
 }
 
+bool SurroundProjectState::isDefault() const
+{
+    if (includeLfeInDownmix || exportSurround51)
+        return false;
+    for (auto it = trackParams.cbegin(); it != trackParams.cend(); ++it) {
+        if (!it.value().isDefault())
+            return false;
+    }
+    return true;
+}
+
+bool SurroundProjectState::operator==(const SurroundProjectState &o) const
+{
+    if (includeLfeInDownmix != o.includeLfeInDownmix || exportSurround51 != o.exportSurround51)
+        return false;
+    QMap<int, SurroundPanParams> a, b;
+    for (auto it = trackParams.cbegin(); it != trackParams.cend(); ++it) {
+        if (!it.value().isDefault())
+            a.insert(it.key(), it.value());
+    }
+    for (auto it = o.trackParams.cbegin(); it != o.trackParams.cend(); ++it) {
+        if (!it.value().isDefault())
+            b.insert(it.key(), it.value());
+    }
+    return a == b;
+}
+
+SurroundPanParams SurroundProjectState::paramsForTrack(int trackIdx) const
+{
+    return trackParams.value(trackIdx, SurroundPanParams{});
+}
+
+void SurroundProjectState::setTrackParams(int trackIdx, const SurroundPanParams &params)
+{
+    if (trackIdx < 0)
+        return;
+    if (params.isDefault()) {
+        trackParams.remove(trackIdx);
+    } else {
+        trackParams.insert(trackIdx, params);
+    }
+}
+
+QJsonObject SurroundProjectState::toJson() const
+{
+    QJsonObject obj;
+    if (includeLfeInDownmix)
+        obj[QStringLiteral("includeLfeInDownmix")] = true;
+    if (exportSurround51)
+        obj[QStringLiteral("exportSurround51")] = true;
+    QJsonObject tracksObj;
+    for (auto it = trackParams.cbegin(); it != trackParams.cend(); ++it) {
+        if (!it.value().isDefault())
+            tracksObj[QString::number(it.key())] = it.value().toJson();
+    }
+    if (!tracksObj.isEmpty())
+        obj[QStringLiteral("tracks")] = tracksObj;
+    return obj;
+}
+
+SurroundProjectState SurroundProjectState::fromJson(const QJsonObject &obj)
+{
+    SurroundProjectState st;
+    st.includeLfeInDownmix = obj.value(QStringLiteral("includeLfeInDownmix")).toBool(false);
+    st.exportSurround51 = obj.value(QStringLiteral("exportSurround51")).toBool(false);
+    const QJsonObject tracksObj = obj.value(QStringLiteral("tracks")).toObject();
+    for (auto it = tracksObj.constBegin(); it != tracksObj.constEnd(); ++it) {
+        bool ok = false;
+        const int idx = it.key().toInt(&ok);
+        if (ok && idx >= 0 && it.value().isObject()) {
+            const SurroundPanParams p = SurroundPanParams::fromJson(it.value().toObject());
+            if (!p.isDefault())
+                st.trackParams.insert(idx, p);
+        }
+    }
+    return st;
+}
+
+std::pair<double, double> computeStereoDownmixGains(const SurroundPanParams &params,
+                                                    bool includeLfe)
+{
+    if (params.isDefault())
+        return {1.0, 1.0};
+    const auto g = computeVbapGains(params);
+    const double lfeCoef = includeLfe ? 0.5 : 0.0;
+    const double l = g[FL] + kInvSqrt2 * g[FC] + kInvSqrt2 * g[BL] + lfeCoef * g[LFE];
+    const double r = g[FR] + kInvSqrt2 * g[FC] + kInvSqrt2 * g[BR] + lfeCoef * g[LFE];
+    return {l, r};
+}
+
+bool renderMultiTrack51Wav(const QString &wavPath,
+                           const QVector<std::pair<int, std::vector<float>>> &trackStereoBuffers,
+                           const SurroundProjectState &state,
+                           int sampleRate,
+                           QString *errorOut)
+{
+    int maxFrames = 0;
+    for (const auto &tb : trackStereoBuffers) {
+        const int frames = static_cast<int>(tb.second.size() / 2);
+        if (frames > maxFrames)
+            maxFrames = frames;
+    }
+    if (maxFrames <= 0) {
+        if (errorOut)
+            *errorOut = QStringLiteral("No stereo audio frames to mix into 5.1ch WAV");
+        return false;
+    }
+
+    std::vector<float> mixed51(static_cast<size_t>(maxFrames) * kChannelCount, 0.0f);
+    for (const auto &tb : trackStereoBuffers) {
+        const int frames = static_cast<int>(tb.second.size() / 2);
+        if (frames <= 0)
+            continue;
+        const SurroundPanParams p = state.paramsForTrack(tb.first);
+        panStereoTo51(tb.second.data(), mixed51.data(), frames, p, /*accumulate=*/true);
+    }
+    return writeWav51(wavPath, mixed51.data(), maxFrames, sampleRate, errorOut);
+}
+
 } // namespace surround

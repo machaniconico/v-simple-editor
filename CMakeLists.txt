@@ -387,6 +387,7 @@ add_executable(${PROJECT_NAME} ${APP_EXECUTABLE_TYPE}
     src/ExternalPluginHostDialog.h
     src/selftests/external_plugin_host_selftest.cpp
     src/selftests/wave51_gui_integration_selftest.cpp
+    src/selftests/wave52_surround_production_selftest.cpp
     src/StreamingAuthHarness.h
     src/StreamingAuthHarness.cpp
     src/selftests/platform_loudness_selftest.cpp
