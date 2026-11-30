@@ -13,6 +13,19 @@
 
 namespace {
 
+QJsonObject invokeTool(mcp::McpToolRegistry &reg, const QString &name,
+                       const QJsonObject &args, QString *errOut)
+{
+    bool found = false;
+    QString errStr;
+    const QJsonObject out = invokeTool(reg, name, args, &found, &errStr);
+    if (!found && errStr.isEmpty())
+        errStr = QStringLiteral("tool not found");
+    if (errOut)
+        *errOut = errStr;
+    return out;
+}
+
 bool gate1AllWave70ToolsRegistered(mcp::McpToolRegistry &reg)
 {
     const QStringList names = reg.toolNames();
@@ -39,7 +52,7 @@ bool gate1AllWave70ToolsRegistered(mcp::McpToolRegistry &reg)
 bool gate2GetGpuPipelineInfo(mcp::McpToolRegistry &reg)
 {
     QString err;
-    const QJsonObject res = reg.callTool(QStringLiteral("get_gpu_pipeline_info"), {}, &err);
+    const QJsonObject res = invokeTool(reg, QStringLiteral("get_gpu_pipeline_info"), {}, &err);
     if (!err.isEmpty() || !res.value(QStringLiteral("ok")).toBool()
         || !res.value(QStringLiteral("initialized")).toBool()
         || res.value(QStringLiteral("adapterName")).toString().isEmpty()) {
@@ -64,13 +77,13 @@ bool gate3DngCacheStatusAndClear(mcp::McpToolRegistry &reg, const QString &tmpDi
         return false;
 
     QString err;
-    const QJsonObject st1 = reg.callTool(QStringLiteral("get_dng_cache_status"), {}, &err);
+    const QJsonObject st1 = invokeTool(reg, QStringLiteral("get_dng_cache_status"), {}, &err);
     if (!err.isEmpty() || st1.value(QStringLiteral("entries")).toInt() != 1) {
         qWarning() << "[wave70] G3 fail: expected 1 cache entry, got" << st1;
         return false;
     }
 
-    const QJsonObject st2 = reg.callTool(QStringLiteral("get_dng_cache_status"),
+    const QJsonObject st2 = invokeTool(reg, QStringLiteral("get_dng_cache_status"),
                                          QJsonObject{{QStringLiteral("clear"), true}}, &err);
     if (!err.isEmpty() || !st2.value(QStringLiteral("cleared")).toBool()
         || st2.value(QStringLiteral("entries")).toInt() != 0) {
@@ -84,7 +97,7 @@ bool gate3DngCacheStatusAndClear(mcp::McpToolRegistry &reg, const QString &tmpDi
 bool gate4AuditShortcutsPresetsClean(mcp::McpToolRegistry &reg)
 {
     QString err;
-    const QJsonObject res = reg.callTool(QStringLiteral("audit_shortcuts"), {}, &err);
+    const QJsonObject res = invokeTool(reg, QStringLiteral("audit_shortcuts"), {}, &err);
     if (!err.isEmpty() || !res.value(QStringLiteral("ok")).toBool()
         || res.value(QStringLiteral("presetConflictTotal")).toInt(-1) != 0) {
         qWarning() << "[wave70] G4 fail: audit_shortcuts err=" << err << res;
@@ -98,7 +111,7 @@ bool gate4AuditShortcutsPresetsClean(mcp::McpToolRegistry &reg)
 bool gate5MeasureSurroundPreviewDefault(mcp::McpToolRegistry &reg)
 {
     QString err;
-    const QJsonObject res = reg.callTool(QStringLiteral("measure_surround_preview"),
+    const QJsonObject res = invokeTool(reg, QStringLiteral("measure_surround_preview"),
                                          QJsonObject{{QStringLiteral("trackIndex"), 0},
                                                      {QStringLiteral("amplitude"), 0.5}}, &err);
     const QJsonArray peaks = res.value(QStringLiteral("peakLinear")).toArray();
@@ -117,7 +130,7 @@ bool gate5MeasureSurroundPreviewDefault(mcp::McpToolRegistry &reg)
 bool gate6MeasureSurroundPreviewClipFlag(mcp::McpToolRegistry &reg)
 {
     QString err;
-    const QJsonObject res = reg.callTool(QStringLiteral("measure_surround_preview"),
+    const QJsonObject res = invokeTool(reg, QStringLiteral("measure_surround_preview"),
                                          QJsonObject{{QStringLiteral("trackIndex"), 0},
                                                      {QStringLiteral("amplitude"), 1.8}}, &err);
     if (!err.isEmpty() || !res.value(QStringLiteral("clipping")).toBool()) {
@@ -132,7 +145,7 @@ bool gate7SurroundPanReflectedInPreview(mcp::McpToolRegistry &reg)
 {
     QString err;
     // Pan track 0 hard rear-left + LFE via Wave 63 tool
-    reg.callTool(QStringLiteral("set_track_surround_pan"),
+    invokeTool(reg, QStringLiteral("set_track_surround_pan"),
                  QJsonObject{{QStringLiteral("trackIndex"), 0},
                              {QStringLiteral("panX"), -1.0},
                              {QStringLiteral("panY"), -1.0},
@@ -142,7 +155,7 @@ bool gate7SurroundPanReflectedInPreview(mcp::McpToolRegistry &reg)
         return false;
     }
 
-    const QJsonObject res = reg.callTool(QStringLiteral("measure_surround_preview"),
+    const QJsonObject res = invokeTool(reg, QStringLiteral("measure_surround_preview"),
                                          QJsonObject{{QStringLiteral("trackIndex"), 0},
                                                      {QStringLiteral("amplitude"), 0.5}}, &err);
     const QJsonArray peaks = res.value(QStringLiteral("peakLinear")).toArray();
@@ -159,7 +172,7 @@ bool gate7SurroundPanReflectedInPreview(mcp::McpToolRegistry &reg)
 bool gate8CleanReset(mcp::McpToolRegistry &reg)
 {
     QString err;
-    reg.callTool(QStringLiteral("set_track_surround_pan"),
+    invokeTool(reg, QStringLiteral("set_track_surround_pan"),
                  QJsonObject{{QStringLiteral("trackIndex"), 0},
                              {QStringLiteral("panX"), 0.0},
                              {QStringLiteral("panY"), 1.0},
