@@ -90,9 +90,9 @@ int runWave51GuiIntegrationSelftest()
         if (tl && !tl->videoTracks().isEmpty()) {
             ClipInfo clip;
             clip.filePath = QStringLiteral("dummy_raw.dng");
-            clip.startTime = 0.0;
+            clip.inPoint = 0.0;
+            clip.outPoint = 2.0;
             clip.duration = 2.0;
-            clip.sourceDuration = 2.0;
             tl->videoTracks().first()->addClip(clip);
             tl->videoTracks().first()->setSelectedClip(0);
             tl->saveUndoState(QStringLiteral("Initial"));
@@ -211,14 +211,16 @@ int runWave51GuiIntegrationSelftest()
     {
         QTemporaryDir tmp;
         QFile badOfx(tmp.filePath(QStringLiteral("corrupt_test.ofx")));
-        badOfx.open(QIODevice::WriteOnly);
-        badOfx.write("not a valid binary");
-        badOfx.close();
+        if (badOfx.open(QIODevice::WriteOnly)) {
+            badOfx.write("not a valid binary");
+            badOfx.close();
+        }
 
         QFile badVst(tmp.filePath(QStringLiteral("corrupt_test.vst3")));
-        badVst.open(QIODevice::WriteOnly);
-        badVst.write("not a valid vst3");
-        badVst.close();
+        if (badVst.open(QIODevice::WriteOnly)) {
+            badVst.write("not a valid vst3");
+            badVst.close();
+        }
 
         auto *host = mw.externalPluginHost();
         host->clearBlacklist();
