@@ -217,6 +217,7 @@ int runWave54ExternalPluginChainsSelftest();
 int runWave55ExportHidParitySelftest();
 int runWave56GpuShaderPipelineSelftest();
 int runWave57OfxFullHostSelftest();
+int runWave58Vst3ComHostSelftest();
 int runLoudnessExportWireSelftest();
 int runLoudnessPersistSelftest();
 int runLoudnessSelftest();
@@ -1053,6 +1054,8 @@ const ArgvSelftestEntry kArgvSelftests[] = {
       "Wave 56 Direct3D 11 HLSL GPU Shader Pipeline: Camera RAW + LGG + 3D LUT Texture3D trilinear + Blend modes + VRAM zero-copy chain + 4K throughput benchmark (8 gates)" },
     { "wave57-ofx-full-host", "VEDITOR_WAVE57_OFX_FULL_HOST_SELFTEST", runWave57OfxFullHostSelftest, false,
       "Wave 57 OpenFX 1.4 Full-Suite Host: OfxPropertySuiteV1, OfxParameterSuiteV1 (varargs), OfxImageEffectSuiteV1, OfxMemorySuiteV1, OfxMultiThreadSuiteV1 & full OFX lifecycle + PluginRegistry adapter (8 gates)" },
+    { "wave58-vst3-com-host", "VEDITOR_WAVE58_VST3_COM_HOST_SELFTEST", runWave58Vst3ComHostSelftest, true,
+      "Wave 58 VST3 COM ABI Host & HWND Plugin GUI Embedding: FUnknown/IPluginFactory/IComponent/IAudioProcessor/IEditController/IPlugView, stereo float32 DSP + bypass, HWND Vst3EditorDialog embedding & zero COM leaks (8 gates)" },
     { "gpu-composite-flag", "VEDITOR_GPU_COMPOSITE_FLAG_SELFTEST", runGpuCompositeFlagSelftest, false,
       "GPU合成フラグ解決(env OR settings)の純粋リゾルバ検証" },
     { "gpu-composite-math", "VEDITOR_GPU_COMPOSITE_MATH_SELFTEST", runGpuCompositeMathSelftest, false,
