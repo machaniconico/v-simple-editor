@@ -220,6 +220,7 @@ int runWave57OfxFullHostSelftest();
 int runWave58Vst3ComHostSelftest();
 int runWave59BayerDngStressSelftest();
 int runWave60GpuFxProductionSelftest();
+int runWave61DngTimelineRenderSelftest();
 int runLoudnessExportWireSelftest();
 int runLoudnessPersistSelftest();
 int runLoudnessSelftest();
@@ -1062,6 +1063,8 @@ const ArgvSelftestEntry kArgvSelftests[] = {
       "Wave 59 16-bit Bayer DNG Native Debayer (Malvar-He-Cutler) & 4K Stress/Fuzz Resilience: 4 CFA patterns, 12-bit norm, DNG round-trip, CameraRawDevelop 16-bit, fuzz guards, 4K debayer & 30-frame 4K GPU memory stability (8 gates)" },
     { "wave60-gpu-fx-production", "VEDITOR_WAVE60_GPU_FX_PRODUCTION_SELFTEST", runWave60GpuFxProductionSelftest, true,
       "Wave 60 GPU FX Shaders (2-pass Gaussian Blur, Unsharp Sharpen, Radial Vignette) & TimelineFrameRenderer VEDITOR_GPU_SHADER_PIPE=1 Camera RAW production parity (8 gates)" },
+    { "wave61-dng-timeline-render", "VEDITOR_WAVE61_DNG_TIMELINE_RENDER_SELFTEST", runWave61DngTimelineRenderSelftest, true,
+      "Wave 61 Native 16-bit Bayer DNG Timeline Auto-Develop: decodeClipFrameNative LRU 16-bit debayer, CameraRawDevelop E2E, cache invalidation on file update & corrupt DNG safety (8 gates)" },
     { "gpu-composite-flag", "VEDITOR_GPU_COMPOSITE_FLAG_SELFTEST", runGpuCompositeFlagSelftest, false,
       "GPU合成フラグ解決(env OR settings)の純粋リゾルバ検証" },
     { "gpu-composite-math", "VEDITOR_GPU_COMPOSITE_MATH_SELFTEST", runGpuCompositeMathSelftest, false,

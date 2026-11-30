@@ -1,6 +1,7 @@
 #include "TimelineFrameRenderer.h"
 #include "ExternalPluginChain.h"
 #include "gpu/GpuShaderPipeline.h"
+#include "color/BayerDngDecoder.h"
 #include "CreativeEffects.h"
 #include "ExternalGenerator.h"
 #include "PuppetEngine.h"
@@ -434,6 +435,12 @@ QImage decodeClipFrameNative(const QString &filePath, double sourceSec,
                              double sourceInSec = 0.0,
                              bool strictFlushPts = false)
 {
+    // Wave 61: Native 16-bit Bayer DNG auto-debayer (Format_RGBA64) with LRU cache.
+    if (bayerdng::isDngExtension(filePath)) {
+        const QImage dng16 = bayerdng::decodeDngCached16(filePath);
+        if (!dng16.isNull())
+            return dng16;
+    }
     return playback::SsotDecodeCache::instance().decodeFrame(
         filePath, sourceSec, usePreviousSourceFrame, sourceInSec, strictFlushPts);
 }
