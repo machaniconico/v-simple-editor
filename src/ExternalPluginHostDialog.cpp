@@ -1,5 +1,7 @@
 #include "ExternalPluginHostDialog.h"
 #include "ExternalPluginChain.h"
+#include "plugins/OfxFullHost.h"
+#include "plugins/Vst3ComHost.h"
 
 #include <QDialogButtonBox>
 #include <QFileDialog>
@@ -57,6 +59,26 @@ ExternalPluginHostDialog::ExternalPluginHostDialog(extplugin::ExternalPluginHost
     chainRow->addWidget(clearChainBtn);
     root->addLayout(chainRow);
 
+    // Wave 62: Full OpenFX 1.4 Suite & System VST3 COM / HWND Editor bar
+    auto *proBox = new QGroupBox(QStringLiteral("商用 ABI ホスト (OpenFX 1.4 フル Suite / VST3 COM + HWND GUI)"), this);
+    auto *proLayout = new QVBoxLayout(proBox);
+    auto *proBtnRow = new QHBoxLayout();
+    auto *scanSysVst3Btn = new QPushButton(QStringLiteral("システム VST3 自動検出"), this);
+    scanSysVst3Btn->setObjectName(QStringLiteral("extplugin_scan_sys_vst3_btn"));
+    auto *openVst3GuiBtn = new QPushButton(QStringLiteral("選択 VST3 エディタを開く (HWND)"), this);
+    openVst3GuiBtn->setObjectName(QStringLiteral("extplugin_open_vst3_gui_btn"));
+    auto *loadOfxFullBtn = new QPushButton(QStringLiteral("OFX 1.4 フル Suite 読込..."), this);
+    loadOfxFullBtn->setObjectName(QStringLiteral("extplugin_load_ofx_full_btn"));
+    proBtnRow->addWidget(scanSysVst3Btn);
+    proBtnRow->addWidget(openVst3GuiBtn);
+    proBtnRow->addWidget(loadOfxFullBtn);
+    proLayout->addLayout(proBtnRow);
+    m_systemVst3List = new QListWidget(this);
+    m_systemVst3List->setObjectName(QStringLiteral("extplugin_system_vst3_list"));
+    m_systemVst3List->setMaximumHeight(90);
+    proLayout->addWidget(m_systemVst3List);
+    root->addWidget(proBox);
+
     // Discovered plugins table
     auto *pluginsBox = new QGroupBox(QStringLiteral("検出済みプラグイン"), this);
     auto *pluginsLayout = new QVBoxLayout(pluginsBox);
@@ -102,6 +124,9 @@ ExternalPluginHostDialog::ExternalPluginHostDialog(extplugin::ExternalPluginHost
     connect(scanBtn, &QPushButton::clicked, this, &ExternalPluginHostDialog::onScanClicked);
     connect(assignBtn, &QPushButton::clicked, this, &ExternalPluginHostDialog::onAssignSelectedPlugin);
     connect(clearChainBtn, &QPushButton::clicked, this, &ExternalPluginHostDialog::onClearAllChains);
+    connect(scanSysVst3Btn, &QPushButton::clicked, this, &ExternalPluginHostDialog::onScanSystemVst3);
+    connect(openVst3GuiBtn, &QPushButton::clicked, this, &ExternalPluginHostDialog::onOpenSelectedVst3Gui);
+    connect(loadOfxFullBtn, &QPushButton::clicked, this, &ExternalPluginHostDialog::onLoadOfxFullBundleClicked);
     connect(clearBlBtn, &QPushButton::clicked, this, &ExternalPluginHostDialog::onClearBlacklist);
     connect(saveBlBtn, &QPushButton::clicked, this, &ExternalPluginHostDialog::onSaveBlacklist);
     connect(loadBlBtn, &QPushButton::clicked, this, &ExternalPluginHostDialog::onLoadBlacklist);
@@ -260,6 +285,87 @@ void ExternalPluginHostDialog::onClearAllChains()
 {
     extplugin::ExternalPluginChainManager::instance().setState(extplugin::ExternalPluginProjectState{});
     refreshUi();
+}
+
+int ExternalPluginHostDialog::scanSystemVst3()
+{
+    const QStringList bundles = vst3com::discoverSystemVst3Bundles();
+    if (m_systemVst3List) {
+        m_systemVst3List->clear();
+        m_systemVst3List->addItems(bundles);
+    }
+    return bundles.size();
+}
+
+int ExternalPluginHostDialog::systemVst3RowCount() const
+{
+    return m_systemVst3List ? m_systemVst3List->count() : 0;
+}
+
+int ExternalPluginHostDialog::loadOfxFullBundle(const QString &binaryPath, QString *errorOut)
+{
+    if (binaryPath.trimmed().isEmpty())
+        return 0;
+    const auto loaded = ofxfull::loadOfxFullBundleBinary(binaryPath.trimmed(), true, errorOut);
+    refreshUi();
+    return loaded.size();
+}
+
+bool ExternalPluginHostDialog::openVst3EditorDialog(vst3com::Vst3ComPluginHost *comHost,
+                                                    bool modal, QString *errorOut)
+{
+    if (!comHost || !comHost->isLoaded()) {
+        if (errorOut) *errorOut = QStringLiteral("VST3 COM host is not loaded");
+        return false;
+    }
+    vst3com::Vst3EditorDialog dlg(comHost, this);
+    if (!dlg.attachView(errorOut))
+        return false;
+    if (modal) {
+        dlg.exec();
+    } else {
+        dlg.detachView();
+    }
+    return true;
+}
+
+void ExternalPluginHostDialog::onScanSystemVst3()
+{
+    scanSystemVst3();
+}
+
+void ExternalPluginHostDialog::onOpenSelectedVst3Gui()
+{
+    if (!m_systemVst3List || !m_systemVst3List->currentItem())
+        return;
+    const QString path = m_systemVst3List->currentItem()->text();
+    vst3com::Vst3ComPluginHost comHost;
+    QString err;
+    if (!comHost.loadModule(path, 0, &err)) {
+        QMessageBox::warning(this, QStringLiteral("VST3 ロード失敗"), err);
+        return;
+    }
+    comHost.setupAndActivate(48000.0, 512);
+    if (!openVst3EditorDialog(&comHost, true, &err)) {
+        QMessageBox::warning(this, QStringLiteral("VST3 エディタ表示失敗"), err);
+    }
+}
+
+void ExternalPluginHostDialog::onLoadOfxFullBundleClicked()
+{
+    const QString path = QFileDialog::getOpenFileName(
+        this,
+        QStringLiteral("OpenFX 1.4 プラグインを選択"),
+        QString(),
+        QStringLiteral("OpenFX (*.ofx *.dll);;All Files (*)"));
+    if (path.isEmpty())
+        return;
+    QString err;
+    const int n = loadOfxFullBundle(path, &err);
+    if (n <= 0) {
+        QMessageBox::warning(this, QStringLiteral("OpenFX 1.4 読込失敗"),
+                             err.isEmpty() ? QStringLiteral("プラグインが見つかりませんでした。") : err);
+    }
 }
 
 void ExternalPluginHostDialog::onBrowseDir()

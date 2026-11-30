@@ -3,6 +3,10 @@
 #include <QDialog>
 #include "ExternalPluginHost.h"
 
+namespace vst3com {
+class Vst3ComPluginHost;
+}
+
 class QLabel;
 class QLineEdit;
 class QListWidget;
@@ -31,6 +35,13 @@ public:
                            const QVector<double> &params = {});
     int activeChainCount() const;
 
+    // Wave 62: Full OpenFX 1.4 Suite & VST3 COM + HWND GUI integration
+    int scanSystemVst3();
+    int systemVst3RowCount() const;
+    int loadOfxFullBundle(const QString &binaryPath, QString *errorOut = nullptr);
+    bool openVst3EditorDialog(vst3com::Vst3ComPluginHost *comHost, bool modal = false,
+                              QString *errorOut = nullptr);
+
     void refreshUi();
 
 private slots:
@@ -41,6 +52,9 @@ private slots:
     void onLoadBlacklist();
     void onAssignSelectedPlugin();
     void onClearAllChains();
+    void onScanSystemVst3();
+    void onOpenSelectedVst3Gui();
+    void onLoadOfxFullBundleClicked();
 
 private:
     extplugin::ExternalPluginHost *m_host = nullptr;
@@ -48,5 +62,6 @@ private:
     QLabel *m_summaryLabel = nullptr;
     QLabel *m_chainStatusLabel = nullptr;
     QTableWidget *m_pluginsTable = nullptr;
+    QListWidget *m_systemVst3List = nullptr;
     QListWidget *m_blacklistList = nullptr;
 };
