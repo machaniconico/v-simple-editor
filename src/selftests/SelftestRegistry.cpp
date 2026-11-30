@@ -228,6 +228,7 @@ int runWave65Undo4kAuditSelftest();
 int runWave66GpuLutProductionSelftest();
 int runWave67SurroundMeterLimiterSelftest();
 int runWave68ShortcutConflictAuditSelftest();
+int runWave69ShortcutDialogUiSelftest();
 int runLoudnessExportWireSelftest();
 int runLoudnessPersistSelftest();
 int runLoudnessSelftest();
@@ -1086,6 +1087,8 @@ const ArgvSelftestEntry kArgvSelftests[] = {
       "Wave 67 5.1ch Surround Peak/RMS Meter & Linked Peak Limiter: measure51Buffer, previewTrack51Meter, spatial-preserving applyLinkedLimiter51, renderLimitedMultiTrack51Wav & SurroundPannerDialog live meter/export (8 gates)" },
     { "wave68-shortcut-conflict-audit", "VEDITOR_WAVE68_SHORTCUT_CONFLICT_AUDIT_SELFTEST", runWave68ShortcutConflictAuditSelftest, true,
       "Wave 68 Shortcut Conflict Detector, Preset Audit & JSON Keymap I/O: zero-conflict check across all 4 NLE presets, atomic conflict resolution, live QWidget action tree audit & malformed JSON guard (8 gates)" },
+    { "wave69-shortcut-dialog-ui", "VEDITOR_WAVE69_SHORTCUT_DIALOG_UI_SELFTEST", runWave69ShortcutDialogUiSelftest, true,
+      "Wave 69 ShortcutCustomizeDialog Conflict Banner, Row Highlighting & JSON Keymap File Export/Import UI (8 gates)" },
     { "gpu-composite-flag", "VEDITOR_GPU_COMPOSITE_FLAG_SELFTEST", runGpuCompositeFlagSelftest, false,
       "GPU合成フラグ解決(env OR settings)の純粋リゾルバ検証" },
     { "gpu-composite-math", "VEDITOR_GPU_COMPOSITE_MATH_SELFTEST", runGpuCompositeMathSelftest, false,
