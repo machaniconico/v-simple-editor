@@ -96,12 +96,12 @@ float linearToSrgb(float c) {
 }
 
 float softKneeHighlight(float x, float recovery) {
-    if (recovery <= 1e-6 || x <= 0.7)
+    if (recovery <= 1e-6 || x <= 0.65)
         return x;
-    float excess = x - 0.7;
-    float knee = 1.0 + recovery * 3.0;
-    float compressed = 0.7 + (0.3 * excess) / (excess * knee + 0.3);
-    return lerp(x, compressed, recovery);
+    float excess = x - 0.65;
+    float strength = 1.0 + recovery * 3.5;
+    float compressed = excess / (1.0 + excess * strength);
+    return 0.65 + lerp(excess, compressed, recovery);
 }
 
 [numthreads(16, 16, 1)]
@@ -121,8 +121,9 @@ void main(uint3 tid : SV_DispatchThreadID) {
         lin.b = softKneeHighlight(lin.b, highlightRecovery);
 
         if (abs(shadowLift) > 1e-6) {
-            float3 w = pow(saturate(1.0 - lin), 2.0);
-            lin = max(lin + shadowLift * 0.15 * w, 0.0);
+            float liftAmt = clamp(shadowLift, -1.0, 1.0) * 0.12;
+            float3 w = exp(-lin * 4.5);
+            lin = max(lin + liftAmt * w, 0.0);
         }
         if (abs(contrast) > 1e-6) {
             float slope = 1.0 + contrast;
@@ -198,11 +199,21 @@ void main(uint3 tid : SV_DispatchThreadID) {
 
 void computeWbMultipliers(double tempK, double tint, float &wbR, float &wbG, float &wbB)
 {
-    const double t = std::clamp(tempK, 2000.0, 12000.0);
-    const double norm = (t - 5600.0) / 5600.0;
-    wbR = static_cast<float>(std::clamp(1.0 + norm * 0.35, 0.5, 2.0));
-    wbB = static_cast<float>(std::clamp(1.0 - norm * 0.35, 0.5, 2.0));
-    wbG = static_cast<float>(std::clamp(1.0 - (tint / 100.0) * 0.25, 0.5, 2.0));
+    const double clampedK = std::clamp(tempK, 2000.0, 12000.0);
+    const double delta = (clampedK - 5600.0) / 4400.0;
+    double gR = std::pow(2.0, delta * 0.45);
+    double gB = std::pow(2.0, -delta * 0.45);
+    const double tintNorm = std::clamp(tint, -100.0, 100.0) / 100.0;
+    double gG = std::pow(2.0, -tintNorm * 0.35);
+    const double luma = 0.2126 * gR + 0.7152 * gG + 0.0722 * gB;
+    if (luma > 1e-6) {
+        gR /= luma;
+        gG /= luma;
+        gB /= luma;
+    }
+    wbR = static_cast<float>(gR);
+    wbG = static_cast<float>(gG);
+    wbB = static_cast<float>(gB);
 }
 
 bool compileComputeShader(ID3D11Device *dev, const char *hlsl, ComPtr<ID3D11ComputeShader> &outShader, QString *errorOut)
