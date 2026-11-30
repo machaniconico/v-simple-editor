@@ -3,6 +3,7 @@
 #include <QDialog>
 #include <array>
 #include "SurroundPanner.h"
+#include "SurroundMeterLimiter.h"
 
 class QCheckBox;
 class QComboBox;
@@ -34,6 +35,15 @@ public:
     // Generates a short 440Hz test sine panned with current params and writes 5.1ch WAV.
     bool exportTestWav51(const QString &wavPath, QString *errorOut = nullptr) const;
 
+    // Wave 67: Live 5.1ch Peak/RMS metering readout & linked-limited multi-track WAV export.
+    void feedLiveMeterReading(const surround::SurroundMeterReading &reading);
+    surround::SurroundMeterReading lastMeterReading() const { return m_lastMeter; }
+    bool exportMultiTrackWav51(const QString &wavPath,
+                               const QVector<std::pair<int, std::vector<float>>> &trackStereoBuffers,
+                               int sampleRate = 48000,
+                               surround::SurroundMeterReading *meterOut = nullptr,
+                               QString *errorOut = nullptr) const;
+
 signals:
     void paramsChanged(const surround::SurroundPanParams &params);
 
@@ -62,4 +72,6 @@ private:
     std::array<QProgressBar *, surround::kChannelCount> m_gainBars{};
     std::array<QLabel *, surround::kChannelCount> m_gainLabels{};
     QLabel *m_powerLabel = nullptr;
+    QLabel *m_meterReadoutLabel = nullptr;
+    surround::SurroundMeterReading m_lastMeter;
 };
