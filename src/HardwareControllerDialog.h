@@ -42,12 +42,14 @@ private slots:
     void onLoadProfile();
     void onRescanDevices();
     void onToggleMidiConnect();
+    void onToggleHidListen();
 
 private:
     hwctrl::HardwareControllerRouter *m_router = nullptr;
     hwctrl::NativeControllerBridge *m_bridge = nullptr;
     QComboBox *m_midiDeviceCombo = nullptr;
     QPushButton *m_midiConnectBtn = nullptr;
+    QPushButton *m_hidListenBtn = nullptr;
     QLabel *m_nativeStatusLabel = nullptr;
     QComboBox *m_presetCombo = nullptr;
     QLabel *m_profileInfoLabel = nullptr;

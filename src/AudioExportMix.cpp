@@ -1,4 +1,5 @@
 #include "AudioExportMix.h"
+#include "ExternalPluginChain.h"
 #include "ExportDialog.h"
 #include "RenderQueue.h"
 #include "Timeline.h"
@@ -472,7 +473,9 @@ audioexport::MixPlan audioexport::buildMixPlan(Timeline *timeline, AudioMixer *m
             plan.useTrackFx = plan.useTrackFx || chain.eqEnabled || chain.compEnabled
                 || chain.reverbEnabled || chain.nrEnabled || chain.deesser.enabled
                 || chain.multibandComp.enabled
-                || (plan.legacyEqEnabled.value(track) && !plan.legacyEqConfigs.value(track).isDefault());
+                || (plan.legacyEqEnabled.value(track) && !plan.legacyEqConfigs.value(track).isDefault())
+                || !plan.surroundState.paramsForTrack(track).isDefault()
+                || extplugin::ExternalPluginChainManager::instance().hasVst3ForTrack(track);
         }
     }
     // Track solo (same rule as the live mixer's trackAudible): with any audio track
@@ -784,6 +787,16 @@ QString audioexport::executeMixPlan(const MixPlan &plan, const std::function<boo
             processTrackEntries(buffers, plan.trackChains.value(track),
                 plan.legacyEqCoeffs.value(track), plan.legacyEqEnabled.value(track, false),
                 plan.legacyEqConfigs.value(track).preamp);
+            // Wave 55: per-track external VST3 FX cascade (matches live AudioMixer SSOT).
+            if (extplugin::ExternalPluginChainManager::instance().hasVst3ForTrack(track)) {
+                for (auto &buf : buffers) {
+                    const int frames = static_cast<int>(buf.samples.size() / AudioMixer::kChannels);
+                    if (frames > 0) {
+                        extplugin::ExternalPluginChainManager::instance().processVst3TrackInterleaved(
+                            track, buf.samples.data(), frames, AudioMixer::kSampleRateHz);
+                    }
+                }
+            }
             // Give a resampled entry its timeline length back (silence after the source), so
             // a last ramped entry does not end the mix early (atrim cannot lengthen it).
             for (int k = 0; k < it.value().size(); ++k) {
@@ -814,11 +827,20 @@ QString audioexport::executeMixPlan(const MixPlan &plan, const std::function<boo
             const auto clipPan = audiopan::balanceGains(entry.pan);
             const double trackPan = plan.trackPans.value(entry.sourceTrack, 0.0);
             const auto trackPanGains = audiopan::balanceGains(trackPan);
-            const audiopan::BalanceGains pan{clipPan.left * trackPanGains.left,
-                                             clipPan.right * trackPanGains.right};
+            audiopan::BalanceGains pan{clipPan.left * trackPanGains.left,
+                                       clipPan.right * trackPanGains.right};
+            // Wave 55: per-track 5.1ch surround BS.775 stereo downmix parity with AudioMixer.
+            const auto surParams = plan.surroundState.paramsForTrack(entry.sourceTrack);
+            const bool surroundActive = !surParams.isDefault();
+            if (surroundActive) {
+                const auto surGains = surround::computeStereoDownmixGains(
+                    surParams, plan.surroundState.includeLfeInDownmix);
+                pan.left *= surGains.first;
+                pan.right *= surGains.second;
+            }
             const audiobus::RouteGains route = plan.routeGains.value(entry.sourceTrack);
             const double gain = plan.trackGains.value(entry.sourceTrack, 1.0) * route.post + route.pre;
-            if (gain != 1.0 || entry.pan != 0.0 || trackPan != 0.0) {
+            if (gain != 1.0 || entry.pan != 0.0 || trackPan != 0.0 || surroundActive) {
                 post.insert(QStringLiteral("[%1:a]").arg(i).size(),
                     QStringLiteral("pan=stereo|c0=%1*c0|c1=%2*c1,")
                         .arg(ffmpegNumber(gain * pan.left), ffmpegNumber(gain * pan.right)));

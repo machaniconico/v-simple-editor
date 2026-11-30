@@ -2390,7 +2390,7 @@ int runFcpxmlImportSelftest()
     // a relative src and a \\?\C:\ long path stay local.
     {
         const QString g42Real = dir.filePath(QStringLiteral("g42-real.mov"));
-        { QFile f(g42Real); f.open(QIODevice::WriteOnly); f.write("x"); }
+        { QFile f(g42Real); if (f.open(QIODevice::WriteOnly)) f.write("x"); }
         auto g42Read = [&](const QString &src, const QString &fcpxmlDir, qint64 *ms = nullptr) {
             QElapsedTimer t;
             t.start();
