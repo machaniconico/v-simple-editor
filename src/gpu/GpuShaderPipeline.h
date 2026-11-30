@@ -28,6 +28,15 @@ struct GpuGradeParams {
     bool isDefault() const;
 };
 
+struct GpuFxParams {
+    float blurRadius = 0.0f;       // 0..20 px (2-pass separable Gaussian blur H->V)
+    float sharpenAmount = 0.0f;    // 0..3.0 (unsharp mask strength)
+    float vignetteStrength = 0.0f; // 0..1.0 (radial corner darkening)
+    float vignetteRadius = 0.75f;  // 0.2..1.5
+
+    bool isDefault() const;
+};
+
 // Direct3D 11 HLSL Compute Shader pipeline (Camera RAW + LGG + 3D LUT + Blend Composite)
 // with VRAM-resident zero-copy chaining and automatic D3D11 WARP fallback on headless CI.
 class GpuShaderPipeline
@@ -64,9 +73,17 @@ public:
                             GpuBlendMode mode, float opacity,
                             double *gpuMsOut = nullptr, QString *errorOut = nullptr);
 
+    // Wave 60: 2-pass separable Gaussian Blur + Unsharp Mask Sharpen + Radial Vignette on GPU.
+    QImage processFx(const QImage &src, const GpuFxParams &fx,
+                     double *gpuMsOut = nullptr, QString *errorOut = nullptr);
+
 private:
     struct Impl;
     std::unique_ptr<Impl> m_impl;
 };
+
+// Shared thread-safe GPU pipeline instance & opt-in env flag (`VEDITOR_GPU_SHADER_PIPE=1`).
+bool gpuShaderPipeEnabledFromEnv();
+QImage tryGpuDevelopCameraRaw(const QImage &src, const cameraraw::CameraRawParams &params);
 
 } // namespace gpupipe

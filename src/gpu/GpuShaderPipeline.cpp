@@ -1,6 +1,8 @@
 #include "GpuShaderPipeline.h"
 
 #include <QElapsedTimer>
+#include <QMutex>
+#include <QMutexLocker>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -28,6 +30,11 @@ bool GpuGradeParams::isDefault() const
         if (std::abs(gain[c] - 1.0f) > 1e-6f) return false;
     }
     return lutIntensity <= 1e-6f;
+}
+
+bool GpuFxParams::isDefault() const
+{
+    return blurRadius <= 1e-4f && sharpenAmount <= 1e-4f && vignetteStrength <= 1e-4f;
 }
 
 #ifdef Q_OS_WIN
@@ -59,6 +66,25 @@ struct alignas(16) BlendCB {
     uint32_t height;
     uint32_t blendMode;
     float opacity;
+};
+
+struct alignas(16) Blur1DCB {
+    uint32_t width;
+    uint32_t height;
+    uint32_t horizontal;
+    int32_t radius;
+    float sigma;
+    float pad[3];
+};
+
+struct alignas(16) FxPostCB {
+    uint32_t width;
+    uint32_t height;
+    float sharpenAmount;
+    float vignetteStrength;
+    float vignetteRadius;
+    uint32_t useBlurAsBase;
+    float pad[2];
 };
 
 constexpr const char *kGradeComputeHlsl = R"(
@@ -197,6 +223,87 @@ void main(uint3 tid : SV_DispatchThreadID) {
 }
 )";
 
+constexpr const char *kBlur1DComputeHlsl = R"(
+cbuffer Blur1DCB : register(b0) {
+    uint width;
+    uint height;
+    uint horizontal;
+    int radius;
+    float sigma;
+    float3 pad;
+};
+
+Texture2D<float4> srcTex : register(t0);
+RWTexture2D<unorm float4> dstTex : register(u0);
+
+[numthreads(16, 16, 1)]
+void main(uint3 tid : SV_DispatchThreadID) {
+    if (tid.x >= width || tid.y >= height)
+        return;
+
+    int r = clamp(radius, 0, 20);
+    if (r <= 0) {
+        dstTex[tid.xy] = srcTex.Load(int3(tid.xy, 0));
+        return;
+    }
+
+    float invTwoSig2 = 1.0 / max(2.0 * sigma * sigma, 1e-4);
+    float4 accum = float4(0.0, 0.0, 0.0, 0.0);
+    float wSum = 0.0;
+    for (int k = -r; k <= r; ++k) {
+        float w = exp(-(float(k * k)) * invTwoSig2);
+        int sx = horizontal != 0 ? clamp(int(tid.x) + k, 0, int(width) - 1) : int(tid.x);
+        int sy = horizontal != 0 ? int(tid.y) : clamp(int(tid.y) + k, 0, int(height) - 1);
+        accum += srcTex.Load(int3(sx, sy, 0)) * w;
+        wSum += w;
+    }
+    dstTex[tid.xy] = saturate(accum / max(wSum, 1e-6));
+}
+)";
+
+constexpr const char *kFxPostComputeHlsl = R"(
+cbuffer FxPostCB : register(b0) {
+    uint width;
+    uint height;
+    float sharpenAmount;
+    float vignetteStrength;
+    float vignetteRadius;
+    uint useBlurAsBase;
+    float2 pad;
+};
+
+Texture2D<float4> origTex : register(t0);
+Texture2D<float4> blurTex : register(t1);
+RWTexture2D<unorm float4> dstTex : register(u0);
+
+[numthreads(16, 16, 1)]
+void main(uint3 tid : SV_DispatchThreadID) {
+    if (tid.x >= width || tid.y >= height)
+        return;
+
+    float4 orig = origTex.Load(int3(tid.xy, 0));
+    float4 blurred = blurTex.Load(int3(tid.xy, 0));
+    float3 rgb = (useBlurAsBase != 0) ? blurred.rgb : orig.rgb;
+
+    if (sharpenAmount > 1e-4 && useBlurAsBase == 0) {
+        rgb = saturate(orig.rgb + sharpenAmount * (orig.rgb - blurred.rgb));
+    }
+
+    if (vignetteStrength > 1e-4) {
+        float2 uv = (float2(tid.xy) + 0.5) / float2(max(width, 1u), max(height, 1u));
+        float2 d = (uv - 0.5) * 2.0; // [-1, 1]
+        float dist = length(d);
+        float inner = clamp(vignetteRadius * 0.5, 0.05, 1.0);
+        float outer = max(vignetteRadius * 1.45, inner + 0.1);
+        float t = saturate((dist - inner) / (outer - inner));
+        float falloff = t * t * (3.0 - 2.0 * t); // smoothstep
+        rgb *= (1.0 - saturate(vignetteStrength) * falloff);
+    }
+
+    dstTex[tid.xy] = float4(saturate(rgb), orig.a);
+}
+)";
+
 void computeWbMultipliers(double tempK, double tint, float &wbR, float &wbG, float &wbB)
 {
     const double clampedK = std::clamp(tempK, 2000.0, 12000.0);
@@ -257,8 +364,12 @@ struct GpuShaderPipeline::Impl {
     ComPtr<ID3D11DeviceContext> context;
     ComPtr<ID3D11ComputeShader> gradeCS;
     ComPtr<ID3D11ComputeShader> blendCS;
+    ComPtr<ID3D11ComputeShader> blur1DCS;
+    ComPtr<ID3D11ComputeShader> fxPostCS;
     ComPtr<ID3D11Buffer> gradeCB;
     ComPtr<ID3D11Buffer> blendCB;
+    ComPtr<ID3D11Buffer> blur1DCB;
+    ComPtr<ID3D11Buffer> fxPostCB;
     ComPtr<ID3D11SamplerState> lutSampler;
     ComPtr<ID3D11Texture3D> lutTex;
     ComPtr<ID3D11ShaderResourceView> lutSrv;
@@ -462,6 +573,10 @@ bool GpuShaderPipeline::initialize(bool allowWarpFallback, QString *errorOut)
         return false;
     if (!compileComputeShader(m_impl->device.Get(), kBlendComputeHlsl, m_impl->blendCS, errorOut))
         return false;
+    if (!compileComputeShader(m_impl->device.Get(), kBlur1DComputeHlsl, m_impl->blur1DCS, errorOut))
+        return false;
+    if (!compileComputeShader(m_impl->device.Get(), kFxPostComputeHlsl, m_impl->fxPostCS, errorOut))
+        return false;
 
     D3D11_BUFFER_DESC cbDesc{};
     cbDesc.ByteWidth = sizeof(GradeCB);
@@ -472,6 +587,14 @@ bool GpuShaderPipeline::initialize(bool allowWarpFallback, QString *errorOut)
 
     cbDesc.ByteWidth = sizeof(BlendCB);
     if (FAILED(m_impl->device->CreateBuffer(&cbDesc, nullptr, m_impl->blendCB.GetAddressOf())))
+        return false;
+
+    cbDesc.ByteWidth = sizeof(Blur1DCB);
+    if (FAILED(m_impl->device->CreateBuffer(&cbDesc, nullptr, m_impl->blur1DCB.GetAddressOf())))
+        return false;
+
+    cbDesc.ByteWidth = sizeof(FxPostCB);
+    if (FAILED(m_impl->device->CreateBuffer(&cbDesc, nullptr, m_impl->fxPostCB.GetAddressOf())))
         return false;
 
     D3D11_SAMPLER_DESC sampDesc{};
@@ -677,6 +800,131 @@ QImage GpuShaderPipeline::runZeroCopyChain(const QImage &base, const QImage &top
     Q_UNUSED(baseGrade); Q_UNUSED(mode); Q_UNUSED(opacity); Q_UNUSED(gpuMsOut); Q_UNUSED(errorOut);
     return {};
 #endif
+}
+
+QImage GpuShaderPipeline::processFx(const QImage &src, const GpuFxParams &fx,
+                                    double *gpuMsOut, QString *errorOut)
+{
+    if (src.isNull())
+        return {};
+    if (fx.isDefault()) {
+        if (gpuMsOut) *gpuMsOut = 0.0;
+        return src;
+    }
+    if (!m_impl->initialized) {
+        if (errorOut) *errorOut = QStringLiteral("GpuShaderPipeline not initialized");
+        return {};
+    }
+#ifdef Q_OS_WIN
+    const QImage rgba = (src.format() == QImage::Format_RGBA8888)
+        ? src : src.convertToFormat(QImage::Format_RGBA8888);
+    const int w = rgba.width();
+    const int h = rgba.height();
+
+    QElapsedTimer timer;
+    timer.start();
+
+    ComPtr<ID3D11Texture2D> srcTex, midHTex, blurTex, dstTex;
+    ComPtr<ID3D11ShaderResourceView> srcSrv, midHSrv, blurSrv;
+    ComPtr<ID3D11UnorderedAccessView> midHUav, blurUav, dstUav;
+    if (!m_impl->createTexture2D(rgba, srcTex, srcSrv)
+        || !m_impl->createOutputTexture2D(w, h, midHTex, midHUav, &midHSrv)
+        || !m_impl->createOutputTexture2D(w, h, blurTex, blurUav, &blurSrv)
+        || !m_impl->createOutputTexture2D(w, h, dstTex, dstUav)) {
+        if (errorOut) *errorOut = QStringLiteral("Failed to allocate GPU FX textures");
+        return {};
+    }
+
+    const bool wantBlur = (fx.blurRadius > 1e-4f);
+    const bool wantSharpen = (!wantBlur && fx.sharpenAmount > 1e-4f);
+    const int radius = wantBlur
+        ? std::clamp(static_cast<int>(std::ceil(fx.blurRadius)), 1, 20)
+        : (wantSharpen ? 2 : 0);
+    const float sigma = wantBlur ? std::max(0.5f, fx.blurRadius * 0.5f) : 1.0f;
+
+    auto dispatchBlur1D = [&](ID3D11ShaderResourceView *inSrv,
+                              ID3D11UnorderedAccessView *outUav,
+                              bool horiz) {
+        Blur1DCB cb{};
+        cb.width = static_cast<uint32_t>(w);
+        cb.height = static_cast<uint32_t>(h);
+        cb.horizontal = horiz ? 1u : 0u;
+        cb.radius = radius;
+        cb.sigma = sigma;
+        m_impl->context->UpdateSubresource(m_impl->blur1DCB.Get(), 0, nullptr, &cb, 0, 0);
+        ID3D11Buffer *cbs[1] = {m_impl->blur1DCB.Get()};
+        ID3D11ShaderResourceView *srvs[1] = {inSrv};
+        ID3D11UnorderedAccessView *uavs[1] = {outUav};
+        m_impl->context->CSSetShader(m_impl->blur1DCS.Get(), nullptr, 0);
+        m_impl->context->CSSetConstantBuffers(0, 1, cbs);
+        m_impl->context->CSSetShaderResources(0, 1, srvs);
+        m_impl->context->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
+        m_impl->context->Dispatch(static_cast<UINT>((w + 15) / 16), static_cast<UINT>((h + 15) / 16), 1);
+        ID3D11ShaderResourceView *nullSrvs[1] = {nullptr};
+        ID3D11UnorderedAccessView *nullUavs[1] = {nullptr};
+        m_impl->context->CSSetShaderResources(0, 1, nullSrvs);
+        m_impl->context->CSSetUnorderedAccessViews(0, 1, nullUavs, nullptr);
+    };
+
+    if (radius > 0) {
+        dispatchBlur1D(srcSrv.Get(), midHUav.Get(), true);
+        dispatchBlur1D(midHSrv.Get(), blurUav.Get(), false);
+    }
+
+    FxPostCB postCb{};
+    postCb.width = static_cast<uint32_t>(w);
+    postCb.height = static_cast<uint32_t>(h);
+    postCb.sharpenAmount = wantSharpen ? fx.sharpenAmount : 0.0f;
+    postCb.vignetteStrength = std::clamp(fx.vignetteStrength, 0.0f, 1.0f);
+    postCb.vignetteRadius = std::clamp(fx.vignetteRadius, 0.2f, 1.5f);
+    postCb.useBlurAsBase = wantBlur ? 1u : 0u;
+
+    m_impl->context->UpdateSubresource(m_impl->fxPostCB.Get(), 0, nullptr, &postCb, 0, 0);
+    ID3D11Buffer *cbs[1] = {m_impl->fxPostCB.Get()};
+    ID3D11ShaderResourceView *srvs[2] = {srcSrv.Get(), (radius > 0) ? blurSrv.Get() : srcSrv.Get()};
+    ID3D11UnorderedAccessView *uavs[1] = {dstUav.Get()};
+    m_impl->context->CSSetShader(m_impl->fxPostCS.Get(), nullptr, 0);
+    m_impl->context->CSSetConstantBuffers(0, 1, cbs);
+    m_impl->context->CSSetShaderResources(0, 2, srvs);
+    m_impl->context->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
+    m_impl->context->Dispatch(static_cast<UINT>((w + 15) / 16), static_cast<UINT>((h + 15) / 16), 1);
+
+    ID3D11ShaderResourceView *nullSrvs[2] = {nullptr, nullptr};
+    ID3D11UnorderedAccessView *nullUavs[1] = {nullptr};
+    m_impl->context->CSSetShaderResources(0, 2, nullSrvs);
+    m_impl->context->CSSetUnorderedAccessViews(0, 1, nullUavs, nullptr);
+
+    QImage out = m_impl->readbackTexture2D(dstTex.Get(), w, h);
+    if (gpuMsOut)
+        *gpuMsOut = static_cast<double>(timer.nsecsElapsed()) / 1e6;
+    return out;
+#else
+    Q_UNUSED(gpuMsOut); Q_UNUSED(errorOut);
+    return src;
+#endif
+}
+
+bool gpuShaderPipeEnabledFromEnv()
+{
+    const QByteArray v = qgetenv("VEDITOR_GPU_SHADER_PIPE").trimmed().toLower();
+    return v == "1" || v == "true" || v == "on";
+}
+
+QImage tryGpuDevelopCameraRaw(const QImage &src, const cameraraw::CameraRawParams &params)
+{
+    if (src.isNull() || params.isDefault())
+        return src;
+    // Preserve 16-bit RGBA64 precision on CPU path; GPU path accelerates 8-bit SDR frames.
+    if (src.format() == QImage::Format_RGBA64 || src.format() == QImage::Format_RGBA64_Premultiplied)
+        return {};
+    static QMutex s_gpuMutex;
+    static GpuShaderPipeline s_gpu;
+    QMutexLocker lock(&s_gpuMutex);
+    if (!s_gpu.isInitialized() && !s_gpu.initialize(true))
+        return {};
+    GpuGradeParams gp;
+    gp.raw = params;
+    return s_gpu.processGrade(src, gp);
 }
 
 } // namespace gpupipe
