@@ -226,4 +226,42 @@ Loudness51Report normalize51ToTargetLufs(float *interleaved51, int numFrames,
     return rep;
 }
 
+bool renderNormalizedMultiTrack51Wav(const QString &wavPath,
+                                     const QVector<std::pair<int, std::vector<float>>> &trackStereoBuffers,
+                                     const SurroundProjectState &state,
+                                     double targetLufs,
+                                     int sampleRate,
+                                     float ceilingLinear,
+                                     Loudness51Report *reportOut,
+                                     QString *errorOut)
+{
+    int maxFrames = 0;
+    for (const auto &tb : trackStereoBuffers) {
+        const int frames = static_cast<int>(tb.second.size() / 2);
+        if (frames > maxFrames)
+            maxFrames = frames;
+    }
+    if (maxFrames <= 0) {
+        if (errorOut)
+            *errorOut = QStringLiteral("No stereo audio frames to mix into 5.1ch WAV");
+        return false;
+    }
+
+    std::vector<float> mixed51(static_cast<size_t>(maxFrames) * kChannelCount, 0.0f);
+    for (const auto &tb : trackStereoBuffers) {
+        const int frames = static_cast<int>(tb.second.size() / 2);
+        if (frames <= 0)
+            continue;
+        const SurroundPanParams p = state.paramsForTrack(tb.first);
+        panStereoTo51(tb.second.data(), mixed51.data(), frames, p, /*accumulate=*/true);
+    }
+
+    const Loudness51Report rep = normalize51ToTargetLufs(
+        mixed51.data(), maxFrames, targetLufs, sampleRate, ceilingLinear);
+    if (reportOut)
+        *reportOut = rep;
+
+    return writeWav51(wavPath, mixed51.data(), maxFrames, sampleRate, errorOut);
+}
+
 } // namespace surround
