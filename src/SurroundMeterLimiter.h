@@ -56,4 +56,15 @@ Loudness51Report normalize51ToTargetLufs(float *interleaved51, int numFrames,
                                          int sampleRate = 48000,
                                          float ceilingLinear = 0.891251f /* -1.0 dBTP */);
 
+// Wave 82: Mixes multi-track stereo buffers into 5.1ch, normalizes to target BS.1770-4 LUFS
+// with -1.0 dBTP linked peak limiting, optionally returns report, and writes a 5.1ch WAV file.
+bool renderNormalizedMultiTrack51Wav(const QString &wavPath,
+                                     const QVector<std::pair<int, std::vector<float>>> &trackStereoBuffers,
+                                     const SurroundProjectState &state,
+                                     double targetLufs = -24.0,
+                                     int sampleRate = 48000,
+                                     float ceilingLinear = 0.891251f,
+                                     Loudness51Report *reportOut = nullptr,
+                                     QString *errorOut = nullptr);
+
 } // namespace surround

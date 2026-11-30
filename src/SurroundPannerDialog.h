@@ -44,6 +44,14 @@ public:
                                surround::SurroundMeterReading *meterOut = nullptr,
                                QString *errorOut = nullptr) const;
 
+    // Wave 82: BS.1770-4 LUFS loudness normalization export controls & live readout.
+    bool lufsNormalizeEnabled() const;
+    void setLufsNormalizeEnabled(bool enabled);
+    double targetLufs() const;
+    void setTargetLufs(double lufs);
+    void updateLufsReadout(const surround::Loudness51Report &report);
+    surround::Loudness51Report lastLoudnessReport() const { return m_lastLoudness; }
+
 signals:
     void paramsChanged(const surround::SurroundPanParams &params);
 
@@ -73,5 +81,9 @@ private:
     std::array<QLabel *, surround::kChannelCount> m_gainLabels{};
     QLabel *m_powerLabel = nullptr;
     QLabel *m_meterReadoutLabel = nullptr;
+    QCheckBox *m_lufsNormCheck = nullptr;
+    QComboBox *m_lufsTargetCombo = nullptr;
+    QLabel *m_lufsReadoutLabel = nullptr;
     surround::SurroundMeterReading m_lastMeter;
+    mutable surround::Loudness51Report m_lastLoudness;
 };

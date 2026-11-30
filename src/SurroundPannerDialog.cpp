@@ -200,7 +200,26 @@ SurroundPannerDialog::SurroundPannerDialog(QWidget *parent)
     m_meterReadoutLabel = new QLabel(QStringLiteral("Peak: -96.0 dBFS | OK"), this);
     m_meterReadoutLabel->setObjectName(QStringLiteral("surround_meter_readout_label"));
     meterGrid->addWidget(m_meterReadoutLabel, surround::kChannelCount + 1, 0, 1, 3);
+    m_lufsReadoutLabel = new QLabel(QStringLiteral("LUFS: --.- | Gain: +0.0 dB | Limiter: OFF"), this);
+    m_lufsReadoutLabel->setObjectName(QStringLiteral("surround_lufs_readout_label"));
+    meterGrid->addWidget(m_lufsReadoutLabel, surround::kChannelCount + 2, 0, 1, 3);
     root->addWidget(meterBox);
+
+    auto *lufsRow = new QHBoxLayout();
+    m_lufsNormCheck = new QCheckBox(QStringLiteral("BS.1770-4 LUFS 正規化 (-1.0 dBTP)"), this);
+    m_lufsNormCheck->setObjectName(QStringLiteral("surround_lufs_norm_check"));
+    m_lufsNormCheck->setChecked(false);
+    m_lufsTargetCombo = new QComboBox(this);
+    m_lufsTargetCombo->setObjectName(QStringLiteral("surround_lufs_target_combo"));
+    m_lufsTargetCombo->addItem(QStringLiteral("-24.0 LUFS (放送 / EBU R128 / ARIB)"), -24.0);
+    m_lufsTargetCombo->addItem(QStringLiteral("-14.0 LUFS (YouTube / 配信)"), -14.0);
+    m_lufsTargetCombo->addItem(QStringLiteral("-16.0 LUFS (Podcast / Web)"), -16.0);
+    m_lufsTargetCombo->setEnabled(false);
+    lufsRow->addWidget(m_lufsNormCheck);
+    lufsRow->addWidget(m_lufsTargetCombo);
+    lufsRow->addStretch();
+    root->addLayout(lufsRow);
+    connect(m_lufsNormCheck, &QCheckBox::toggled, m_lufsTargetCombo, &QComboBox::setEnabled);
 
     auto *actionRow = new QHBoxLayout();
     auto *exportWavBtn = new QPushButton(QStringLiteral("5.1ch テスト WAV 書き出し..."), this);
@@ -315,6 +334,52 @@ void SurroundPannerDialog::setIncludeLfeInDownmix(bool include)
         m_downmixLfeCheck->setChecked(include);
 }
 
+bool SurroundPannerDialog::lufsNormalizeEnabled() const
+{
+    return m_lufsNormCheck && m_lufsNormCheck->isChecked();
+}
+
+void SurroundPannerDialog::setLufsNormalizeEnabled(bool enabled)
+{
+    if (m_lufsNormCheck)
+        m_lufsNormCheck->setChecked(enabled);
+}
+
+double SurroundPannerDialog::targetLufs() const
+{
+    if (!m_lufsTargetCombo || m_lufsTargetCombo->currentIndex() < 0)
+        return -24.0;
+    return m_lufsTargetCombo->currentData().toDouble();
+}
+
+void SurroundPannerDialog::setTargetLufs(double lufs)
+{
+    if (!m_lufsTargetCombo)
+        return;
+    for (int i = 0; i < m_lufsTargetCombo->count(); ++i) {
+        if (std::abs(m_lufsTargetCombo->itemData(i).toDouble() - lufs) < 0.05) {
+            m_lufsTargetCombo->setCurrentIndex(i);
+            return;
+        }
+    }
+    m_lufsTargetCombo->addItem(QStringLiteral("%1 LUFS (Custom)").arg(lufs, 0, 'f', 1), lufs);
+    m_lufsTargetCombo->setCurrentIndex(m_lufsTargetCombo->count() - 1);
+}
+
+void SurroundPannerDialog::updateLufsReadout(const surround::Loudness51Report &report)
+{
+    m_lastLoudness = report;
+    if (m_lufsReadoutLabel) {
+        const QString sign = (report.gainAppliedDb >= 0.0) ? QStringLiteral("+") : QString();
+        m_lufsReadoutLabel->setText(
+            QStringLiteral("LUFS: %1 | Gain: %2%3 dB | Limiter: %4")
+                .arg(report.integratedLufs, 0, 'f', 1)
+                .arg(sign)
+                .arg(report.gainAppliedDb, 0, 'f', 1)
+                .arg(report.limiterEngaged ? QStringLiteral("ON") : QStringLiteral("OFF")));
+    }
+}
+
 bool SurroundPannerDialog::exportTestWav51(const QString &wavPath, QString *errorOut) const
 {
     constexpr int kSampleRate = 48000;
@@ -325,6 +390,10 @@ bool SurroundPannerDialog::exportTestWav51(const QString &wavPath, QString *erro
 
     std::vector<float> out51(kFrames * surround::kChannelCount, 0.0f);
     surround::panMonoTo51(mono.data(), out51.data(), kFrames, params(), false);
+    if (lufsNormalizeEnabled()) {
+        const auto rep = surround::normalize51ToTargetLufs(out51.data(), kFrames, targetLufs(), kSampleRate);
+        const_cast<SurroundPannerDialog *>(this)->updateLufsReadout(rep);
+    }
     return surround::writeWav51(wavPath, out51.data(), kFrames, kSampleRate, errorOut);
 }
 
@@ -352,6 +421,17 @@ bool SurroundPannerDialog::exportMultiTrackWav51(
     surround::SurroundMeterReading *meterOut,
     QString *errorOut) const
 {
+    if (lufsNormalizeEnabled()) {
+        surround::Loudness51Report rep;
+        const bool ok = surround::renderNormalizedMultiTrack51Wav(
+            wavPath, trackStereoBuffers, projectState(), targetLufs(), sampleRate, 0.891251f, &rep, errorOut);
+        if (ok) {
+            const_cast<SurroundPannerDialog *>(this)->updateLufsReadout(rep);
+            if (meterOut)
+                *meterOut = rep.meter;
+        }
+        return ok;
+    }
     return surround::renderLimitedMultiTrack51Wav(
         wavPath, trackStereoBuffers, projectState(), sampleRate, 0.988553f, meterOut, errorOut);
 }
