@@ -236,6 +236,7 @@ int runWave73CameraRawPanelAsShotSelftest();
 int runWave74ProjectHealthAuditSelftest();
 int runWave75GpuFusedRawLutSelftest();
 int runWave76ProjectHealthDialogSelftest();
+int runWave77SurroundBs1770LufsSelftest();
 int runLoudnessExportWireSelftest();
 int runLoudnessPersistSelftest();
 int runLoudnessSelftest();
@@ -1110,6 +1111,8 @@ const ArgvSelftestEntry kArgvSelftests[] = {
       "Wave 75 Single-Pass Fused GPU CameraRAW + 3D LUT Execution & 4K Benchmark: tryGpuDevelopAndLut3D parity, alpha preservation, RGBA64 fallback & TimelineFrameRenderer fused fast-path (8 gates)" },
     { "wave76-project-health-dialog", "VEDITOR_WAVE76_PROJECT_HEALTH_DIALOG_SELFTEST", runWave76ProjectHealthDialogSelftest, true,
       "Wave 76 ProjectHealthDialog GUI & JSON Report Export: summary banner, ERROR/WARN/INFO table rendering, re-audit refresh & JSON export (8 gates)" },
+    { "wave77-surround-bs1770-lufs", "VEDITOR_WAVE77_SURROUND_BS1770_LUFS_SELFTEST", runWave77SurroundBs1770LufsSelftest, false,
+      "Wave 77 5.1ch ITU-R BS.1770-4 K-Weighted LUFS Loudness & Target-LUFS Normalization (+1.5dB surround weight, LFE exclusion, -1dBTP linked limiter) (8 gates)" },
     { "gpu-composite-flag", "VEDITOR_GPU_COMPOSITE_FLAG_SELFTEST", runGpuCompositeFlagSelftest, false,
       "GPU合成フラグ解決(env OR settings)の純粋リゾルバ検証" },
     { "gpu-composite-math", "VEDITOR_GPU_COMPOSITE_MATH_SELFTEST", runGpuCompositeMathSelftest, false,
