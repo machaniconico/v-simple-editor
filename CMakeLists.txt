@@ -378,6 +378,8 @@ add_executable(${PROJECT_NAME} ${APP_EXECUTABLE_TYPE}
     src/SurroundMeterLimiter.h
     src/ProjectHealthAuditor.cpp
     src/ProjectHealthAuditor.h
+    src/ProjectHealthDialog.cpp
+    src/ProjectHealthDialog.h
     src/HardwareController.cpp
     src/HardwareController.h
     src/selftests/surround_controller_selftest.cpp
@@ -427,6 +429,7 @@ add_executable(${PROJECT_NAME} ${APP_EXECUTABLE_TYPE}
     src/selftests/wave73_camera_raw_panel_asshot_selftest.cpp
     src/selftests/wave74_project_health_audit_selftest.cpp
     src/selftests/wave75_gpu_fused_raw_lut_selftest.cpp
+    src/selftests/wave76_project_health_dialog_selftest.cpp
     src/StreamingAuthHarness.h
     src/StreamingAuthHarness.cpp
     src/selftests/platform_loudness_selftest.cpp
