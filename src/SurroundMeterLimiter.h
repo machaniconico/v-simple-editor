@@ -40,4 +40,20 @@ bool renderLimitedMultiTrack51Wav(const QString &wavPath,
                                   SurroundMeterReading *meterOut = nullptr,
                                   QString *errorOut = nullptr);
 
+// Wave 77: ITU-R BS.1770-4 5.1ch K-weighted Integrated Loudness (LUFS) & Normalization.
+// Channel weights: FL=FR=FC=1.0, BL=BR=1.4125 (+1.5 dB), LFE=0.0 (excluded per spec).
+struct Loudness51Report {
+    double integratedLufs = -70.0;
+    double gainAppliedDb = 0.0;
+    bool limiterEngaged = false;
+    SurroundMeterReading meter;
+};
+
+double measure51LoudnessLufs(const float *interleaved51, int numFrames, int sampleRate = 48000);
+
+Loudness51Report normalize51ToTargetLufs(float *interleaved51, int numFrames,
+                                         double targetLufs = -24.0,
+                                         int sampleRate = 48000,
+                                         float ceilingLinear = 0.891251f /* -1.0 dBTP */);
+
 } // namespace surround

@@ -126,4 +126,104 @@ bool renderLimitedMultiTrack51Wav(const QString &wavPath,
     return writeWav51(wavPath, mixed51.data(), maxFrames, sampleRate, errorOut);
 }
 
+namespace {
+
+struct BiquadState {
+    double z1 = 0.0;
+    double z2 = 0.0;
+    double process(double x, double b0, double b1, double b2, double a1, double a2)
+    {
+        const double y = b0 * x + z1;
+        z1 = b1 * x - a1 * y + z2;
+        z2 = b2 * x - a2 * y;
+        return y;
+    }
+};
+
+} // namespace
+
+double measure51LoudnessLufs(const float *interleaved51, int numFrames, int sampleRate)
+{
+    (void)sampleRate; // ITU-R BS.1770-4 standard 48 kHz K-weighting coefficients
+    if (!interleaved51 || numFrames <= 0)
+        return -70.0;
+
+    // Stage 1: Pre-filter (high-shelf, 48 kHz)
+    constexpr double s1_b0 =  1.53512485958697;
+    constexpr double s1_b1 = -2.69169618940638;
+    constexpr double s1_b2 =  1.19839281085285;
+    constexpr double s1_a1 = -1.69065929318241;
+    constexpr double s1_a2 =  0.73248077421585;
+
+    // Stage 2: RLB high-pass filter (48 kHz)
+    constexpr double s2_b0 =  1.0;
+    constexpr double s2_b1 = -2.0;
+    constexpr double s2_b2 =  1.0;
+    constexpr double s2_a1 = -1.99004745483398;
+    constexpr double s2_a2 =  0.99007225036621;
+
+    // BS.1770-4 5.1ch weights: FL=FR=FC=1.0, LFE=0.0, BL=BR=10^(+1.5/10) ≈ 1.4125375
+    constexpr std::array<double, kChannelCount> kWeights = {
+        1.0, 1.0, 1.0, 0.0, 1.412537544622754, 1.412537544622754
+    };
+
+    std::array<BiquadState, kChannelCount> st1{};
+    std::array<BiquadState, kChannelCount> st2{};
+    std::array<double, kChannelCount> sumSq{};
+
+    for (int i = 0; i < numFrames; ++i) {
+        const float *frame = interleaved51 + static_cast<size_t>(i) * kChannelCount;
+        for (int ch = 0; ch < kChannelCount; ++ch) {
+            if (kWeights[ch] <= 0.0)
+                continue;
+            const double x = std::isfinite(frame[ch]) ? static_cast<double>(frame[ch]) : 0.0;
+            const double y1 = st1[ch].process(x, s1_b0, s1_b1, s1_b2, s1_a1, s1_a2);
+            const double y2 = st2[ch].process(y1, s2_b0, s2_b1, s2_b2, s2_a1, s2_a2);
+            sumSq[ch] += y2 * y2;
+        }
+    }
+
+    double weightedPower = 0.0;
+    for (int ch = 0; ch < kChannelCount; ++ch) {
+        if (kWeights[ch] <= 0.0)
+            continue;
+        weightedPower += kWeights[ch] * (sumSq[ch] / static_cast<double>(numFrames));
+    }
+    if (!std::isfinite(weightedPower) || weightedPower <= 1e-10)
+        return -70.0;
+
+    return std::max(-70.0, -0.691 + 10.0 * std::log10(weightedPower));
+}
+
+Loudness51Report normalize51ToTargetLufs(float *interleaved51, int numFrames,
+                                         double targetLufs, int sampleRate,
+                                         float ceilingLinear)
+{
+    Loudness51Report rep;
+    if (!interleaved51 || numFrames <= 0)
+        return rep;
+
+    const double clampedTarget = std::isfinite(targetLufs) ? std::clamp(targetLufs, -50.0, -6.0) : -24.0;
+    const double curLufs = measure51LoudnessLufs(interleaved51, numFrames, sampleRate);
+    if (curLufs <= -69.5) {
+        // Silence: do not amplify noise floor
+        rep.integratedLufs = curLufs;
+        rep.meter = measure51Buffer(interleaved51, numFrames);
+        return rep;
+    }
+
+    const double gainDb = std::clamp(clampedTarget - curLufs, -36.0, 36.0);
+    const float gainLin = static_cast<float>(std::pow(10.0, gainDb / 20.0));
+    const size_t total = static_cast<size_t>(numFrames) * kChannelCount;
+    for (size_t i = 0; i < total; ++i) {
+        interleaved51[i] = std::isfinite(interleaved51[i]) ? (interleaved51[i] * gainLin) : 0.0f;
+    }
+
+    rep.gainAppliedDb = gainDb;
+    rep.limiterEngaged = applyLinkedLimiter51(interleaved51, numFrames, ceilingLinear);
+    rep.integratedLufs = measure51LoudnessLufs(interleaved51, numFrames, sampleRate);
+    rep.meter = measure51Buffer(interleaved51, numFrames);
+    return rep;
+}
+
 } // namespace surround
