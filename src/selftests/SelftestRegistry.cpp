@@ -1060,7 +1060,7 @@ const ArgvSelftestEntry kArgvSelftests[] = {
       "Wave 58 VST3 COM ABI Host & HWND Plugin GUI Embedding: FUnknown/IPluginFactory/IComponent/IAudioProcessor/IEditController/IPlugView, stereo float32 DSP + bypass, HWND Vst3EditorDialog embedding & zero COM leaks (8 gates)" },
     { "wave59-bayer-dng-stress", "VEDITOR_WAVE59_BAYER_DNG_STRESS_SELFTEST", runWave59BayerDngStressSelftest, false,
       "Wave 59 16-bit Bayer DNG Native Debayer (Malvar-He-Cutler) & 4K Stress/Fuzz Resilience: 4 CFA patterns, 12-bit norm, DNG round-trip, CameraRawDevelop 16-bit, fuzz guards, 4K debayer & 30-frame 4K GPU memory stability (8 gates)" },
-    { "wave60-gpu-fx-production", "VEDITOR_WAVE60_GPU_FX_PRODUCTION_SELFTEST", runWave60GpuFxProductionSelftest, false,
+    { "wave60-gpu-fx-production", "VEDITOR_WAVE60_GPU_FX_PRODUCTION_SELFTEST", runWave60GpuFxProductionSelftest, true,
       "Wave 60 GPU FX Shaders (2-pass Gaussian Blur, Unsharp Sharpen, Radial Vignette) & TimelineFrameRenderer VEDITOR_GPU_SHADER_PIPE=1 Camera RAW production parity (8 gates)" },
     { "gpu-composite-flag", "VEDITOR_GPU_COMPOSITE_FLAG_SELFTEST", runGpuCompositeFlagSelftest, false,
       "GPU合成フラグ解決(env OR settings)の純粋リゾルバ検証" },
