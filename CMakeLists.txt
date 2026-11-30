@@ -404,6 +404,9 @@ add_executable(${PROJECT_NAME} ${APP_EXECUTABLE_TYPE}
     src/plugins/Vst3ComHost.cpp
     src/plugins/Vst3ComHost.h
     src/selftests/wave58_vst3_com_host_selftest.cpp
+    src/color/BayerDngDecoder.cpp
+    src/color/BayerDngDecoder.h
+    src/selftests/wave59_bayer_dng_stress_selftest.cpp
     src/StreamingAuthHarness.h
     src/StreamingAuthHarness.cpp
     src/selftests/platform_loudness_selftest.cpp
