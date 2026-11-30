@@ -231,6 +231,7 @@ int runWave68ShortcutConflictAuditSelftest();
 int runWave69ShortcutDialogUiSelftest();
 int runWave70McpDiagnosticsToolsSelftest();
 int runWave71DngAsShotBitdepthSelftest();
+int runWave72MainWindowShortcutZeroConflictSelftest();
 int runLoudnessExportWireSelftest();
 int runLoudnessPersistSelftest();
 int runLoudnessSelftest();
@@ -1095,6 +1096,8 @@ const ArgvSelftestEntry kArgvSelftests[] = {
       "Wave 70 MCP Diagnostics & Pro Automation Tools (76 total): get_gpu_pipeline_info, get_dng_cache_status, audit_shortcuts & measure_surround_preview (8 gates)" },
     { "wave71-dng-asshot-bitdepth", "VEDITOR_WAVE71_DNG_ASSHOT_BITDEPTH_SELFTEST", runWave71DngAsShotBitdepthSelftest, false,
       "Wave 71 CinemaDNG 10/12/14/16-bit Packed Decoding & TIFF Tag 50728 AsShotNeutral Auto-WB Calibration (8 gates)" },
+    { "wave72-mainwindow-shortcut-zero-conflict", "VEDITOR_WAVE72_MAINWINDOW_SHORTCUT_ZERO_CONFLICT_SELFTEST", runWave72MainWindowShortcutZeroConflictSelftest, true,
+      "Wave 72 MainWindow Live Zero-Conflict Shortcut Regression Gate: resolves Ctrl+D & M collisions, asserts 0 live MainWindow conflicts via audit_shortcuts & verifies AsShotNeutral Undo (8 gates)" },
     { "gpu-composite-flag", "VEDITOR_GPU_COMPOSITE_FLAG_SELFTEST", runGpuCompositeFlagSelftest, false,
       "GPU合成フラグ解決(env OR settings)の純粋リゾルバ検証" },
     { "gpu-composite-math", "VEDITOR_GPU_COMPOSITE_MATH_SELFTEST", runGpuCompositeMathSelftest, false,

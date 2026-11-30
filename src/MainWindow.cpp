@@ -5336,7 +5336,7 @@ void MainWindow::setupMenuBar()
     editMenu->addSeparator();
 
     auto *applyDefaultTransAct = editMenu->addAction("規定トランジションを適用(&D)");
-    applyDefaultTransAct->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_D));
+    applyDefaultTransAct->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_D));
     connect(applyDefaultTransAct, &QAction::triggered, this, &MainWindow::applyDefaultTransition);
 
     auto *editDefaultTransAct = editMenu->addAction("規定トランジション設定...");
@@ -6145,7 +6145,7 @@ void MainWindow::setupMenuBar()
     audioMenu->addSeparator();
 
     auto *muteAction = audioMenu->addAction("ミュート切替 (A1)");
-    muteAction->setShortcut(QKeySequence(Qt::Key_M));
+    muteAction->setShortcut(QKeySequence(Qt::ALT | Qt::Key_M));
     connect(muteAction, &QAction::triggered, this, &MainWindow::toggleMute);
     m_menuHelpEntries.append({muteAction,
         QStringLiteral("オーディオトラック A1 の音を一時的に消す／戻すを切り替えます。")});

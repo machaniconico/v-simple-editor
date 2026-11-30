@@ -421,6 +421,7 @@ add_executable(${PROJECT_NAME} ${APP_EXECUTABLE_TYPE}
     src/selftests/wave69_shortcut_dialog_ui_selftest.cpp
     src/selftests/wave70_mcp_diagnostics_tools_selftest.cpp
     src/selftests/wave71_dng_asshot_bitdepth_selftest.cpp
+    src/selftests/wave72_mainwindow_shortcut_zero_conflict_selftest.cpp
     src/StreamingAuthHarness.h
     src/StreamingAuthHarness.cpp
     src/selftests/platform_loudness_selftest.cpp
