@@ -37,7 +37,7 @@ struct OfxParamStruct {
 
 struct OfxParamSetStruct {
     extplugin::OfxPropertySetStruct props;
-    QVector<std::unique_ptr<OfxParamStruct>> params;
+    std::vector<std::unique_ptr<OfxParamStruct>> params;
     QHash<QString, OfxParamStruct *> byName;
 };
 
@@ -50,7 +50,7 @@ struct OfxImageClipStruct {
 struct OfxImageEffectStruct {
     extplugin::OfxPropertySetStruct props;
     OfxParamSetStruct paramSet;
-    QVector<std::unique_ptr<OfxImageClipStruct>> clips;
+    std::vector<std::unique_ptr<OfxImageClipStruct>> clips;
     QHash<QString, OfxImageClipStruct *> clipsByName;
 };
 
@@ -255,7 +255,7 @@ OfxStatus paramDefine(OfxParamSetHandle set, const char *paramType, const char *
     propSetString(&p->props, kOfxPropLabel, 0, name);
     propSetString(&p->props, kOfxPropType, 0, paramType);
     OfxParamStruct *raw = p.get();
-    set->params.append(std::move(p));
+    set->params.push_back(std::move(p));
     set->byName.insert(key, raw);
     if (propertySet) *propertySet = &raw->props;
     return kOfxStatOK;
@@ -417,7 +417,7 @@ OfxStatus ieClipDefine(OfxImageEffectHandle ie, const char *name, OfxPropertySet
     c->name = key;
     propSetString(&c->props, kOfxPropName, 0, name);
     OfxImageClipStruct *raw = c.get();
-    ie->clips.append(std::move(c));
+    ie->clips.push_back(std::move(c));
     ie->clipsByName.insert(key, raw);
     if (propertySet) *propertySet = &raw->props;
     return kOfxStatOK;
@@ -718,7 +718,7 @@ QImage OfxFullEffectPluginAdapter::process(const QImage &input, const QVector<do
     QMutexLocker lock(&m_inst->renderMutex);
 
     // Sync positional params into OfxParamSetStruct
-    for (int i = 0; i < params.size() && i < m_inst->effect.paramSet.params.size(); ++i) {
+    for (int i = 0; i < params.size() && i < static_cast<int>(m_inst->effect.paramSet.params.size()); ++i) {
         auto *p = m_inst->effect.paramSet.params[i].get();
         if (p->type == QLatin1String(kOfxParamTypeDouble)) {
             p->dvals[0] = params[i];
