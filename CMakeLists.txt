@@ -401,6 +401,9 @@ add_executable(${PROJECT_NAME} ${APP_EXECUTABLE_TYPE}
     src/plugins/OfxFullHost.cpp
     src/plugins/OfxFullHost.h
     src/selftests/wave57_ofx_full_host_selftest.cpp
+    src/plugins/Vst3ComHost.cpp
+    src/plugins/Vst3ComHost.h
+    src/selftests/wave58_vst3_com_host_selftest.cpp
     src/StreamingAuthHarness.h
     src/StreamingAuthHarness.cpp
     src/selftests/platform_loudness_selftest.cpp
