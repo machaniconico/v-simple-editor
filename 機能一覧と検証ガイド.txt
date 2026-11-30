@@ -2804,7 +2804,7 @@
                   Wave 10: roto を持つクリップは codec にかかわらずアルファ付き ProRes 4444 (.mov) で焼き込まれ、元クリ
                   ップの roto は外れる (Ctrl+Z で戻る。Wave 12 からは「元のクリップに戻す」でも戻る。3.10e (6))。
                   Wave 18: ブラシを持つクリップも codec にかかわらず ProRes 4444 (.mov) で焼き込まれ、差し替えクリップに
-                  ブラシは残らない (「元のクリップに戻す」/ Ctrl+Z で戻る。RenderInPlace.cpp:474-477、README.md:850。
+                  ブラシは残らない (「元のクリップに戻す」/ Ctrl+Z で戻る。RenderInPlace.cpp:474-477、README.md:851。
                   US-1803)。
      LLM:   「V1 の 1 番目のクリップを焼き込んで差し替えて」→ render_in_place
      呼び出し例:      render_in_place {"kind":"video","trackIndex":0,"clipIndex":0,"codec":"h264","handlesSec":0}
@@ -3923,8 +3923,8 @@
      ・[W10-LOUDWAV / 既存。Wave 10 で解消 (3.10c (10))] 自動ラウドネスの測定用 WAV は RenderQueue の一時ファイル登録を通らず直接削除されるため、削除に失敗しても
        再試行されず、ファイルが残ることがある。
      ・MCP の audioMixPath は Wave 10 で RenderQueue::addTempFile / setIntermediateProjectFile 経由になった
-       (McpEditorTools.cpp:3237-3247。audioMixPath は :3247、addTempFile は :3246、setIntermediateProjectFile は
-       :3247)。
+       (McpEditorTools.cpp:3239-3249。audioMixPath は :3249、addTempFile は :3246、setIntermediateProjectFile は
+       :3249)。
      ・[US-808 / Wave 10 で訂正] この項目 (start が 0 でない素材で右端を伸ばせる範囲が短くなる) は誤りだった。3.10c (9) 参照。
      ・[既存。Wave 10 の US-912 で原因を特定して修正 (3.10c (8))] mixer-dock selftest は起動直後に 1.7% の確率でハングする (完走した回を採用する)。
      ・Wave 8 までの制限事項 (3.10 冒頭) は上記で変わったもの以外そのまま据え置き。

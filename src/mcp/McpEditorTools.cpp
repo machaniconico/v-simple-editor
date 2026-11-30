@@ -1,4 +1,6 @@
 #include "McpEditorTools.h"
+#include "../ExternalPluginChain.h"
+#include "../color/CameraRawDevelop.h"
 #include "../EdlImport.h"
 #include "../ExtrudedMesh.h"
 #include "../FcpxmlImport.h"
@@ -6357,6 +6359,206 @@ void McpEditorTools::registerWriteTools()
         [this]() { return timeline(); },
         [this](const QString &n, ToolHandler h) { return guardedWrite(n, std::move(h)); },
         [this]() { syncSelectionAfterEdit(); });
+
+    // Wave 63: Pro NLE MCP tools (6 tools: Camera RAW, 5.1ch Surround, External OFX/VST3 Chains)
+    auto registerWave63ProTools = [](MainWindow *win, McpToolRegistry *reg,
+                                     const std::function<Timeline *()> &getTl,
+                                     const std::function<ToolHandler(const QString &, ToolHandler)> &wrap) {
+        // 1. get_clip_camera_raw
+        reg->registerTool({
+            QStringLiteral("get_clip_camera_raw"),
+            QStringLiteral("指定ビデオクリップの Camera RAW 非破壊現像パラメータを取得する。"),
+            schemaWithRequired(QJsonObject{
+                {QStringLiteral("trackIndex"), QJsonObject{{QStringLiteral("type"), QStringLiteral("integer")}, {QStringLiteral("minimum"), 0}, {QStringLiteral("default"), 0}}},
+                {QStringLiteral("clipIndex"), QJsonObject{{QStringLiteral("type"), QStringLiteral("integer")}, {QStringLiteral("minimum"), 0}, {QStringLiteral("default"), 0}}}
+            }, {}),
+            [getTl](const QJsonObject &args, QString *err) -> QJsonObject {
+                int trackIdx = 0, clipIdx = 0;
+                if (!nonNegativeInteger(args, QStringLiteral("trackIndex"), 0, &trackIdx, err)
+                    || !nonNegativeInteger(args, QStringLiteral("clipIndex"), 0, &clipIdx, err))
+                    return {};
+                Timeline *tl = getTl();
+                if (!tl || trackIdx >= tl->videoTracks().size()
+                    || !tl->videoTracks()[trackIdx]
+                    || clipIdx >= tl->videoTracks()[trackIdx]->clipCount())
+                    return setError(err, QStringLiteral("video clip out of range")), QJsonObject();
+                const auto &p = tl->videoTracks()[trackIdx]->clips().at(clipIdx).cameraRaw;
+                return QJsonObject{
+                    {QStringLiteral("ok"), true},
+                    {QStringLiteral("trackIndex"), trackIdx},
+                    {QStringLiteral("clipIndex"), clipIdx},
+                    {QStringLiteral("cameraRaw"), p.toJson()}
+                };
+            }
+        });
+
+        // 2. set_clip_camera_raw
+        reg->registerTool({
+            QStringLiteral("set_clip_camera_raw"),
+            QStringLiteral("指定ビデオクリップの Camera RAW 現像パラメータを更新する（1 ステップ Undo 保証）。"),
+            schemaWithRequired(QJsonObject{
+                {QStringLiteral("trackIndex"), QJsonObject{{QStringLiteral("type"), QStringLiteral("integer")}, {QStringLiteral("minimum"), 0}, {QStringLiteral("default"), 0}}},
+                {QStringLiteral("clipIndex"), QJsonObject{{QStringLiteral("type"), QStringLiteral("integer")}, {QStringLiteral("minimum"), 0}, {QStringLiteral("default"), 0}}},
+                {QStringLiteral("enabled"), QJsonObject{{QStringLiteral("type"), QStringLiteral("boolean")}}},
+                {QStringLiteral("exposureEv"), QJsonObject{{QStringLiteral("type"), QStringLiteral("number")}}},
+                {QStringLiteral("iso"), QJsonObject{{QStringLiteral("type"), QStringLiteral("integer")}}},
+                {QStringLiteral("colorTempK"), QJsonObject{{QStringLiteral("type"), QStringLiteral("number")}}},
+                {QStringLiteral("tint"), QJsonObject{{QStringLiteral("type"), QStringLiteral("number")}}},
+                {QStringLiteral("highlightRecovery"), QJsonObject{{QStringLiteral("type"), QStringLiteral("number")}}},
+                {QStringLiteral("shadowLift"), QJsonObject{{QStringLiteral("type"), QStringLiteral("number")}}},
+                {QStringLiteral("contrast"), QJsonObject{{QStringLiteral("type"), QStringLiteral("number")}}},
+                {QStringLiteral("saturation"), QJsonObject{{QStringLiteral("type"), QStringLiteral("number")}}}
+            }, {}),
+            wrap(QStringLiteral("set_clip_camera_raw"),
+                 [getTl](const QJsonObject &args, QString *err) -> QJsonObject {
+                int trackIdx = 0, clipIdx = 0;
+                if (!nonNegativeInteger(args, QStringLiteral("trackIndex"), 0, &trackIdx, err)
+                    || !nonNegativeInteger(args, QStringLiteral("clipIndex"), 0, &clipIdx, err))
+                    return {};
+                Timeline *tl = getTl();
+                if (!tl || trackIdx >= tl->videoTracks().size()
+                    || !tl->videoTracks()[trackIdx]
+                    || clipIdx >= tl->videoTracks()[trackIdx]->clipCount())
+                    return setError(err, QStringLiteral("video clip out of range")), QJsonObject();
+                cameraraw::CameraRawParams p = tl->videoTracks()[trackIdx]->clips().at(clipIdx).cameraRaw;
+                if (args.contains(QStringLiteral("enabled"))) p.enabled = args.value(QStringLiteral("enabled")).toBool();
+                if (args.contains(QStringLiteral("exposureEv"))) p.exposureEv = args.value(QStringLiteral("exposureEv")).toDouble();
+                if (args.contains(QStringLiteral("iso"))) p.iso = args.value(QStringLiteral("iso")).toInt();
+                if (args.contains(QStringLiteral("colorTempK"))) p.colorTempK = args.value(QStringLiteral("colorTempK")).toDouble();
+                if (args.contains(QStringLiteral("tint"))) p.tint = args.value(QStringLiteral("tint")).toDouble();
+                if (args.contains(QStringLiteral("highlightRecovery"))) p.highlightRecovery = args.value(QStringLiteral("highlightRecovery")).toDouble();
+                if (args.contains(QStringLiteral("shadowLift"))) p.shadowLift = args.value(QStringLiteral("shadowLift")).toDouble();
+                if (args.contains(QStringLiteral("contrast"))) p.contrast = args.value(QStringLiteral("contrast")).toDouble();
+                if (args.contains(QStringLiteral("saturation"))) p.saturation = args.value(QStringLiteral("saturation")).toDouble();
+                if (!cameraraw::applyCameraRawToClip(tl, trackIdx, clipIdx, p))
+                    return setError(err, QStringLiteral("failed to apply Camera RAW params")), QJsonObject();
+                return QJsonObject{
+                    {QStringLiteral("ok"), true},
+                    {QStringLiteral("trackIndex"), trackIdx},
+                    {QStringLiteral("clipIndex"), clipIdx},
+                    {QStringLiteral("cameraRaw"), p.toJson()}
+                };
+            })
+        });
+
+        // 3. get_surround_state
+        reg->registerTool({
+            QStringLiteral("get_surround_state"),
+            QStringLiteral("プロジェクトの 5.1ch サラウンドパン状態（トラック別パン・BS.775 LFE・5.1ch 書き出し設定）を取得する。"),
+            schemaWithRequired(QJsonObject{}, {}),
+            [win](const QJsonObject &, QString *err) -> QJsonObject {
+                if (!win)
+                    return setError(err, QStringLiteral("editor not available")), QJsonObject();
+                return QJsonObject{
+                    {QStringLiteral("ok"), true},
+                    {QStringLiteral("surround"), win->surroundProjectState().toJson()}
+                };
+            }
+        });
+
+        // 4. set_track_surround_pan
+        reg->registerTool({
+            QStringLiteral("set_track_surround_pan"),
+            QStringLiteral("指定オーディオトラックの 5.1ch サラウンドパンを設定し AudioMixer へ即時同期する。"),
+            schemaWithRequired(QJsonObject{
+                {QStringLiteral("trackIndex"), QJsonObject{{QStringLiteral("type"), QStringLiteral("integer")}, {QStringLiteral("minimum"), 0}, {QStringLiteral("default"), 0}}},
+                {QStringLiteral("panX"), QJsonObject{{QStringLiteral("type"), QStringLiteral("number")}}},
+                {QStringLiteral("panY"), QJsonObject{{QStringLiteral("type"), QStringLiteral("number")}}},
+                {QStringLiteral("centerWeight"), QJsonObject{{QStringLiteral("type"), QStringLiteral("number")}}},
+                {QStringLiteral("lfeSend"), QJsonObject{{QStringLiteral("type"), QStringLiteral("number")}}},
+                {QStringLiteral("divergence"), QJsonObject{{QStringLiteral("type"), QStringLiteral("number")}}},
+                {QStringLiteral("includeLfeInDownmix"), QJsonObject{{QStringLiteral("type"), QStringLiteral("boolean")}}},
+                {QStringLiteral("exportSurround51"), QJsonObject{{QStringLiteral("type"), QStringLiteral("boolean")}}}
+            }, {}),
+            wrap(QStringLiteral("set_track_surround_pan"),
+                 [win](const QJsonObject &args, QString *err) -> QJsonObject {
+                if (!win)
+                    return setError(err, QStringLiteral("editor not available")), QJsonObject();
+                int trackIdx = 0;
+                if (!nonNegativeInteger(args, QStringLiteral("trackIndex"), 0, &trackIdx, err))
+                    return {};
+                auto st = win->surroundProjectState();
+                auto p = st.paramsForTrack(trackIdx);
+                if (args.contains(QStringLiteral("panX"))) p.panX = args.value(QStringLiteral("panX")).toDouble();
+                if (args.contains(QStringLiteral("panY"))) p.panY = args.value(QStringLiteral("panY")).toDouble();
+                if (args.contains(QStringLiteral("centerWeight"))) p.centerWeight = args.value(QStringLiteral("centerWeight")).toDouble();
+                if (args.contains(QStringLiteral("lfeSend"))) p.lfeSend = args.value(QStringLiteral("lfeSend")).toDouble();
+                if (args.contains(QStringLiteral("divergence"))) p.divergence = args.value(QStringLiteral("divergence")).toDouble();
+                st.setTrackParams(trackIdx, p);
+                if (args.contains(QStringLiteral("includeLfeInDownmix")))
+                    st.includeLfeInDownmix = args.value(QStringLiteral("includeLfeInDownmix")).toBool();
+                if (args.contains(QStringLiteral("exportSurround51")))
+                    st.exportSurround51 = args.value(QStringLiteral("exportSurround51")).toBool();
+                win->setSurroundProjectState(st);
+                return QJsonObject{
+                    {QStringLiteral("ok"), true},
+                    {QStringLiteral("trackIndex"), trackIdx},
+                    {QStringLiteral("surround"), st.toJson()}
+                };
+            })
+        });
+
+        // 5. get_external_plugin_chains
+        reg->registerTool({
+            QStringLiteral("get_external_plugin_chains"),
+            QStringLiteral("現在の外部 OpenFX クリップチェーンおよび VST3 トラックチェーン構成を取得する。"),
+            schemaWithRequired(QJsonObject{}, {}),
+            [](const QJsonObject &, QString *) -> QJsonObject {
+                return QJsonObject{
+                    {QStringLiteral("ok"), true},
+                    {QStringLiteral("externalPlugins"), extplugin::ExternalPluginChainManager::instance().state().toJson()}
+                };
+            }
+        });
+
+        // 6. set_external_plugin_chain
+        reg->registerTool({
+            QStringLiteral("set_external_plugin_chain"),
+            QStringLiteral("外部 OpenFX クリップチェーンまたは VST3 トラックチェーンにスロットを追加・クリアする。"),
+            schemaWithRequired(QJsonObject{
+                {QStringLiteral("action"), QJsonObject{{QStringLiteral("type"), QStringLiteral("string")}, {QStringLiteral("enum"), QJsonArray{QStringLiteral("add_ofx"), QStringLiteral("clear_ofx"), QStringLiteral("add_vst3"), QStringLiteral("clear_vst3"), QStringLiteral("clear_all")}}}},
+                {QStringLiteral("clipKey"), QJsonObject{{QStringLiteral("type"), QStringLiteral("string")}}},
+                {QStringLiteral("trackIndex"), QJsonObject{{QStringLiteral("type"), QStringLiteral("integer")}, {QStringLiteral("minimum"), 0}, {QStringLiteral("default"), 0}}},
+                {QStringLiteral("pluginId"), QJsonObject{{QStringLiteral("type"), QStringLiteral("string")}}},
+                {QStringLiteral("pluginName"), QJsonObject{{QStringLiteral("type"), QStringLiteral("string")}}}
+            }, {QStringLiteral("action")}),
+            wrap(QStringLiteral("set_external_plugin_chain"),
+                 [](const QJsonObject &args, QString *err) -> QJsonObject {
+                const QString act = args.value(QStringLiteral("action")).toString();
+                auto &mgr = extplugin::ExternalPluginChainManager::instance();
+                if (act == QLatin1String("add_ofx")) {
+                    const QString key = args.value(QStringLiteral("clipKey")).toString();
+                    const QString name = args.value(QStringLiteral("pluginName")).toString();
+                    if (key.isEmpty() || name.isEmpty())
+                        return setError(err, QStringLiteral("clipKey and pluginName are required")), QJsonObject();
+                    mgr.addOfxSlot(key, {name, {}, true});
+                } else if (act == QLatin1String("clear_ofx")) {
+                    mgr.clearOfxSlots(args.value(QStringLiteral("clipKey")).toString());
+                } else if (act == QLatin1String("add_vst3")) {
+                    const int trackIdx = args.value(QStringLiteral("trackIndex")).toInt(0);
+                    const QString id = args.value(QStringLiteral("pluginId")).toString();
+                    const QString name = args.value(QStringLiteral("pluginName")).toString();
+                    if (id.isEmpty())
+                        return setError(err, QStringLiteral("pluginId is required")), QJsonObject();
+                    mgr.addVst3Slot(trackIdx, {id, name, {}, true});
+                } else if (act == QLatin1String("clear_vst3")) {
+                    mgr.clearVst3Slots(args.value(QStringLiteral("trackIndex")).toInt(0));
+                } else if (act == QLatin1String("clear_all")) {
+                    mgr.setState(extplugin::ExternalPluginProjectState{});
+                } else {
+                    return setError(err, QStringLiteral("unknown action")), QJsonObject();
+                }
+                return QJsonObject{
+                    {QStringLiteral("ok"), true},
+                    {QStringLiteral("externalPlugins"), mgr.state().toJson()}
+                };
+            })
+        });
+    };
+    registerWave63ProTools(
+        m_window, m_registry,
+        [this]() { return timeline(); },
+        [this](const QString &n, ToolHandler h) { return guardedWrite(n, std::move(h)); });
 }
 
 } // namespace mcp

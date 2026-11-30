@@ -222,6 +222,7 @@ int runWave59BayerDngStressSelftest();
 int runWave60GpuFxProductionSelftest();
 int runWave61DngTimelineRenderSelftest();
 int runWave62PluginGuiFullSelftest();
+int runWave63McpProToolsSelftest();
 int runLoudnessExportWireSelftest();
 int runLoudnessPersistSelftest();
 int runLoudnessSelftest();
@@ -1068,6 +1069,8 @@ const ArgvSelftestEntry kArgvSelftests[] = {
       "Wave 61 Native 16-bit Bayer DNG Timeline Auto-Develop: decodeClipFrameNative LRU 16-bit debayer, CameraRawDevelop E2E, cache invalidation on file update & corrupt DNG safety (8 gates)" },
     { "wave62-plugin-gui-full", "VEDITOR_WAVE62_PLUGIN_GUI_FULL_SELFTEST", runWave62PluginGuiFullSelftest, true,
       "Wave 62 ExternalPluginHostDialog Full OFX 1.4 & VST3 COM + HWND GUI Integration: system VST3 scan, HWND editor launch, OFX 1.4 full load guard & production chain UI (8 gates)" },
+    { "wave63-mcp-pro-tools", "VEDITOR_WAVE63_MCP_PRO_TOOLS_SELFTEST", runWave63McpProToolsSelftest, true,
+      "Wave 63 MCP Pro NLE Tools (72 total): get/set_clip_camera_raw (+1-step Undo), get_surround_state / set_track_surround_pan (+AudioMixer sync), get/set_external_plugin_chain & error guards (8 gates)" },
     { "gpu-composite-flag", "VEDITOR_GPU_COMPOSITE_FLAG_SELFTEST", runGpuCompositeFlagSelftest, false,
       "GPU合成フラグ解決(env OR settings)の純粋リゾルバ検証" },
     { "gpu-composite-math", "VEDITOR_GPU_COMPOSITE_MATH_SELFTEST", runGpuCompositeMathSelftest, false,

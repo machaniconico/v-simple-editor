@@ -410,6 +410,7 @@ add_executable(${PROJECT_NAME} ${APP_EXECUTABLE_TYPE}
     src/selftests/wave60_gpu_fx_production_selftest.cpp
     src/selftests/wave61_dng_timeline_render_selftest.cpp
     src/selftests/wave62_plugin_gui_full_selftest.cpp
+    src/selftests/wave63_mcp_pro_tools_selftest.cpp
     src/StreamingAuthHarness.h
     src/StreamingAuthHarness.cpp
     src/selftests/platform_loudness_selftest.cpp
