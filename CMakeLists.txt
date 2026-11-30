@@ -395,6 +395,9 @@ add_executable(${PROJECT_NAME} ${APP_EXECUTABLE_TYPE}
     src/selftests/wave53_native_controller_selftest.cpp
     src/selftests/wave54_external_plugin_chains_selftest.cpp
     src/selftests/wave55_export_hid_parity_selftest.cpp
+    src/gpu/GpuShaderPipeline.cpp
+    src/gpu/GpuShaderPipeline.h
+    src/selftests/wave56_gpu_shader_pipeline_selftest.cpp
     src/StreamingAuthHarness.h
     src/StreamingAuthHarness.cpp
     src/selftests/platform_loudness_selftest.cpp
@@ -1231,7 +1234,7 @@ endif()
 if(WIN32)
     # opengl32 — needed for wglGetCurrentDC and the WGL_NV_DX_interop2 entry
     # points (Phase 1e). Qt6::OpenGL is the Qt wrapper, not the system GL.
-    target_link_libraries(${PROJECT_NAME} PRIVATE dbghelp psapi opengl32 advapi32 winmm)
+    target_link_libraries(${PROJECT_NAME} PRIVATE dbghelp psapi opengl32 advapi32 winmm d3d11 d3dcompiler dxgi)
 endif()
 
 target_compile_definitions(${PROJECT_NAME} PRIVATE
