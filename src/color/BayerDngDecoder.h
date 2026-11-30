@@ -4,6 +4,7 @@
 
 #include <QImage>
 #include <QString>
+#include <array>
 #include <cstdint>
 #include <vector>
 
@@ -23,6 +24,8 @@ struct RawBayerImage {
     BayerPattern pattern = BayerPattern::RGGB;
     uint32_t blackLevel = 0;
     uint32_t whiteLevel = 65535;
+    bool hasAsShotNeutral = false;
+    std::array<double, 3> asShotNeutral = {1.0, 1.0, 1.0};
     std::vector<uint16_t> samples; // width * height single-channel CFA sensor values
 };
 
@@ -36,6 +39,15 @@ bool decodeDngFile(const QString &dngPath, RawBayerImage &outRaw, QString *error
 
 // Writes a standards-compliant uncompressed 16-bit Bayer CFA DNG file (little-endian TIFF).
 bool writeUncompressedDng(const QString &dngPath, const RawBayerImage &raw, QString *errorOut = nullptr);
+
+// Wave 71: Writes a packed 10/12/14/16-bit CinemaDNG file (including optional AsShotNeutral tag 50728).
+bool writePackedDng(const QString &dngPath, const RawBayerImage &raw, int bitsPerSample,
+                    QString *errorOut = nullptr);
+
+// Wave 71: Converts DNG AsShotNeutral [nR, nG, nB] into calibrated CameraRaw Kelvin & Tint.
+void estimateWhiteBalanceFromAsShotNeutral(const std::array<double, 3> &neutral,
+                                           double &outTempK, double &outTint);
+cameraraw::CameraRawParams autoCameraRawFromDng(const RawBayerImage &raw);
 
 // End-to-end native DNG pipeline: decodeDngFile -> debayerMalvarHeCutler16 -> cameraraw::developFrame.
 QImage developDngFile(const QString &dngPath, const cameraraw::CameraRawParams &params,
