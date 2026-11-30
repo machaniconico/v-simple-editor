@@ -1,4 +1,5 @@
 #include "HardwareControllerDialog.h"
+#include "NativeControllerInput.h"
 
 #include <QComboBox>
 #include <QDialogButtonBox>
@@ -38,6 +39,26 @@ HardwareControllerDialog::HardwareControllerDialog(hwctrl::HardwareControllerRou
     resize(640, 520);
 
     auto *root = new QVBoxLayout(this);
+
+    // Wave 53: OS Native MIDI / HID Device connection bar
+    auto *devBox = new QGroupBox(QStringLiteral("OS 物理デバイス接続 (Windows WinMM MIDI / HID)"), this);
+    auto *devLayout = new QVBoxLayout(devBox);
+    auto *devRow = new QHBoxLayout();
+    m_midiDeviceCombo = new QComboBox(this);
+    m_midiDeviceCombo->setObjectName(QStringLiteral("hwctrl_midi_device_combo"));
+    auto *rescanBtn = new QPushButton(QStringLiteral("再スキャン"), this);
+    rescanBtn->setObjectName(QStringLiteral("hwctrl_rescan_devices_btn"));
+    m_midiConnectBtn = new QPushButton(QStringLiteral("MIDI 接続"), this);
+    m_midiConnectBtn->setObjectName(QStringLiteral("hwctrl_midi_connect_btn"));
+    devRow->addWidget(new QLabel(QStringLiteral("MIDI 入力:"), this));
+    devRow->addWidget(m_midiDeviceCombo, 1);
+    devRow->addWidget(rescanBtn);
+    devRow->addWidget(m_midiConnectBtn);
+    devLayout->addLayout(devRow);
+    m_nativeStatusLabel = new QLabel(QStringLiteral("未接続"), this);
+    m_nativeStatusLabel->setObjectName(QStringLiteral("hwctrl_native_status"));
+    devLayout->addWidget(m_nativeStatusLabel);
+    root->addWidget(devBox);
 
     // Preset bar
     auto *presetRow = new QHBoxLayout();
@@ -122,6 +143,8 @@ HardwareControllerDialog::HardwareControllerDialog(hwctrl::HardwareControllerRou
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close, this);
     root->addWidget(buttons);
 
+    connect(rescanBtn, &QPushButton::clicked, this, &HardwareControllerDialog::onRescanDevices);
+    connect(m_midiConnectBtn, &QPushButton::clicked, this, &HardwareControllerDialog::onToggleMidiConnect);
     connect(applyPresetBtn, &QPushButton::clicked, this, &HardwareControllerDialog::onApplyPreset);
     connect(m_learnButton, &QPushButton::clicked, this, &HardwareControllerDialog::onToggleLearn);
     connect(testBtn, &QPushButton::clicked, this, &HardwareControllerDialog::onSendTestEvent);
@@ -130,6 +153,68 @@ HardwareControllerDialog::HardwareControllerDialog(hwctrl::HardwareControllerRou
     connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::accept);
 
     refreshUi();
+    rescanNativeDevices();
+}
+
+void HardwareControllerDialog::setNativeBridge(hwctrl::NativeControllerBridge *bridge)
+{
+    m_bridge = bridge;
+    if (m_bridge) {
+        connect(m_bridge, &hwctrl::NativeControllerBridge::eventReceived,
+                this, [this](const hwctrl::ControllerEvent &) { refreshUi(); });
+        connect(m_bridge, &hwctrl::NativeControllerBridge::connectionChanged,
+                this, [this](bool, const QString &) { refreshUi(); });
+    }
+    rescanNativeDevices();
+    refreshUi();
+}
+
+void HardwareControllerDialog::rescanNativeDevices()
+{
+    if (!m_midiDeviceCombo)
+        return;
+    m_midiDeviceCombo->clear();
+    const auto midiDevs = hwctrl::enumerateMidiDevices();
+    for (const auto &d : midiDevs)
+        m_midiDeviceCombo->addItem(QStringLiteral("[%1] %2").arg(d.id).arg(d.name), d.id);
+    if (midiDevs.isEmpty())
+        m_midiDeviceCombo->addItem(QStringLiteral("(MIDI 入力デバイスなし)"), -1);
+
+    const auto hidDevs = hwctrl::enumerateHidDevices();
+    if (m_nativeStatusLabel) {
+        const QString connStr = (m_bridge && m_bridge->isMidiOpen())
+            ? QStringLiteral("接続中: %1").arg(m_bridge->openMidiDeviceName())
+            : QStringLiteral("未接続");
+        m_nativeStatusLabel->setText(
+            QStringLiteral("%1  |  MIDI ポート: %2 件  |  HID デバイス: %3 件")
+                .arg(connStr).arg(midiDevs.size()).arg(hidDevs.size()));
+    }
+    if (m_midiConnectBtn) {
+        m_midiConnectBtn->setText(
+            (m_bridge && m_bridge->isMidiOpen()) ? QStringLiteral("MIDI 切断") : QStringLiteral("MIDI 接続"));
+    }
+}
+
+void HardwareControllerDialog::onRescanDevices()
+{
+    rescanNativeDevices();
+}
+
+void HardwareControllerDialog::onToggleMidiConnect()
+{
+    if (!m_bridge)
+        return;
+    if (m_bridge->isMidiOpen()) {
+        m_bridge->closeMidiDevice();
+        rescanNativeDevices();
+        return;
+    }
+    const int devId = m_midiDeviceCombo ? m_midiDeviceCombo->currentData().toInt() : -1;
+    QString err;
+    if (!m_bridge->openMidiDevice(devId, &err)) {
+        QMessageBox::warning(this, QStringLiteral("MIDI 接続失敗"), err);
+    }
+    rescanNativeDevices();
 }
 
 void HardwareControllerDialog::applyPreset(const QString &profileId)

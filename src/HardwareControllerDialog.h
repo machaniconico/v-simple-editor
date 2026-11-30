@@ -3,6 +3,10 @@
 #include <QDialog>
 #include "HardwareController.h"
 
+namespace hwctrl {
+class NativeControllerBridge;
+}
+
 class QComboBox;
 class QLabel;
 class QListWidget;
@@ -16,6 +20,9 @@ class HardwareControllerDialog : public QDialog
 public:
     explicit HardwareControllerDialog(hwctrl::HardwareControllerRouter *router,
                                       QWidget *parent = nullptr);
+
+    void setNativeBridge(hwctrl::NativeControllerBridge *bridge);
+    void rescanNativeDevices();
 
     void applyPreset(const QString &profileId);
     void startMidiLearnForAction(const QString &actionId);
@@ -33,9 +40,15 @@ private slots:
     void onSendTestEvent();
     void onSaveProfile();
     void onLoadProfile();
+    void onRescanDevices();
+    void onToggleMidiConnect();
 
 private:
     hwctrl::HardwareControllerRouter *m_router = nullptr;
+    hwctrl::NativeControllerBridge *m_bridge = nullptr;
+    QComboBox *m_midiDeviceCombo = nullptr;
+    QPushButton *m_midiConnectBtn = nullptr;
+    QLabel *m_nativeStatusLabel = nullptr;
     QComboBox *m_presetCombo = nullptr;
     QLabel *m_profileInfoLabel = nullptr;
     QTableWidget *m_bindingsTable = nullptr;
