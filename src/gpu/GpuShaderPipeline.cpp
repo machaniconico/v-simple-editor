@@ -382,6 +382,15 @@ struct GpuShaderPipeline::Impl {
     mutable ComPtr<ID3D11ShaderResourceView> cachedSrcSrv;
     mutable ComPtr<ID3D11Texture2D> cachedDstTex;
     mutable ComPtr<ID3D11UnorderedAccessView> cachedDstUav;
+    mutable QSize cachedAuxSize;
+    mutable ComPtr<ID3D11Texture2D> cachedTopTex;
+    mutable ComPtr<ID3D11ShaderResourceView> cachedTopSrv;
+    mutable ComPtr<ID3D11Texture2D> cachedMidHTex;
+    mutable ComPtr<ID3D11ShaderResourceView> cachedMidHSrv;
+    mutable ComPtr<ID3D11UnorderedAccessView> cachedMidHUav;
+    mutable ComPtr<ID3D11Texture2D> cachedBlurTex;
+    mutable ComPtr<ID3D11ShaderResourceView> cachedBlurSrv;
+    mutable ComPtr<ID3D11UnorderedAccessView> cachedBlurUav;
 
     bool ensureGradeTextures(const QImage &rgba) const
     {
@@ -406,6 +415,35 @@ struct GpuShaderPipeline::Impl {
         }
         context->UpdateSubresource(cachedSrcTex.Get(), 0, nullptr,
                                    rgba.constBits(), static_cast<UINT>(rgba.bytesPerLine()), 0);
+        return true;
+    }
+
+    bool ensureAuxTextures(const QSize &sz, const QImage *topRgba = nullptr) const
+    {
+        if (cachedAuxSize != sz || !cachedTopTex || !cachedMidHTex || !cachedBlurTex) {
+            cachedTopTex.Reset(); cachedTopSrv.Reset();
+            cachedMidHTex.Reset(); cachedMidHSrv.Reset(); cachedMidHUav.Reset();
+            cachedBlurTex.Reset(); cachedBlurSrv.Reset(); cachedBlurUav.Reset();
+            D3D11_TEXTURE2D_DESC sDesc{};
+            sDesc.Width = static_cast<UINT>(sz.width());
+            sDesc.Height = static_cast<UINT>(sz.height());
+            sDesc.MipLevels = 1; sDesc.ArraySize = 1;
+            sDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            sDesc.SampleDesc.Count = 1;
+            sDesc.Usage = D3D11_USAGE_DEFAULT;
+            sDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            if (FAILED(device->CreateTexture2D(&sDesc, nullptr, cachedTopTex.GetAddressOf()))
+                || FAILED(device->CreateShaderResourceView(cachedTopTex.Get(), nullptr, cachedTopSrv.GetAddressOf())))
+                return false;
+            if (!createOutputTexture2D(sz.width(), sz.height(), cachedMidHTex, cachedMidHUav, &cachedMidHSrv)
+                || !createOutputTexture2D(sz.width(), sz.height(), cachedBlurTex, cachedBlurUav, &cachedBlurSrv))
+                return false;
+            cachedAuxSize = sz;
+        }
+        if (topRgba) {
+            context->UpdateSubresource(cachedTopTex.Get(), 0, nullptr,
+                                       topRgba->constBits(), static_cast<UINT>(topRgba->bytesPerLine()), 0);
+        }
         return true;
     }
 
@@ -770,19 +808,16 @@ QImage GpuShaderPipeline::compositeLayers(const QImage &base, const QImage &top,
     QElapsedTimer timer;
     timer.start();
 
-    ComPtr<ID3D11Texture2D> baseTex, topTex, dstTex;
-    ComPtr<ID3D11ShaderResourceView> baseSrv, topSrv;
-    ComPtr<ID3D11UnorderedAccessView> dstUav;
-    if (!m_impl->createTexture2D(baseRgba, baseTex, baseSrv)
-        || !m_impl->createTexture2D(topRgba, topTex, topSrv)
-        || !m_impl->createOutputTexture2D(baseRgba.width(), baseRgba.height(), dstTex, dstUav)) {
+    if (!m_impl->ensureGradeTextures(baseRgba)
+        || !m_impl->ensureAuxTextures(baseRgba.size(), &topRgba)) {
         if (errorOut) *errorOut = QStringLiteral("Failed to allocate blend GPU textures");
         return {};
     }
 
-    m_impl->dispatchBlendPass(baseSrv.Get(), topSrv.Get(), dstUav.Get(),
+    m_impl->dispatchBlendPass(m_impl->cachedSrcSrv.Get(), m_impl->cachedTopSrv.Get(),
+                              m_impl->cachedDstUav.Get(),
                               baseRgba.width(), baseRgba.height(), mode, opacity);
-    QImage out = m_impl->readbackTexture2D(dstTex.Get(), baseRgba.width(), baseRgba.height());
+    QImage out = m_impl->readbackTexture2D(m_impl->cachedDstTex.Get(), baseRgba.width(), baseRgba.height());
     if (gpuMsOut)
         *gpuMsOut = static_cast<double>(timer.nsecsElapsed()) / 1e6;
     return out;
@@ -810,24 +845,21 @@ QImage GpuShaderPipeline::runZeroCopyChain(const QImage &base, const QImage &top
     QElapsedTimer timer;
     timer.start();
 
-    ComPtr<ID3D11Texture2D> baseTex, topTex, midTex, dstTex;
-    ComPtr<ID3D11ShaderResourceView> baseSrv, topSrv, midSrv;
-    ComPtr<ID3D11UnorderedAccessView> midUav, dstUav;
-    if (!m_impl->createTexture2D(baseRgba, baseTex, baseSrv)
-        || !m_impl->createTexture2D(topRgba, topTex, topSrv)
-        || !m_impl->createOutputTexture2D(baseRgba.width(), baseRgba.height(), midTex, midUav, &midSrv)
-        || !m_impl->createOutputTexture2D(baseRgba.width(), baseRgba.height(), dstTex, dstUav)) {
+    if (!m_impl->ensureGradeTextures(baseRgba)
+        || !m_impl->ensureAuxTextures(baseRgba.size(), &topRgba)) {
         if (errorOut) *errorOut = QStringLiteral("Failed to allocate zero-copy GPU textures");
         return {};
     }
 
-    // Pass 1: Base Grade (RAW + LGG + 3D LUT) -> VRAM midTex
-    m_impl->dispatchGradePass(baseSrv.Get(), midUav.Get(), baseRgba.width(), baseRgba.height(), baseGrade);
-    // Pass 2: Blend(midTex, topTex) -> VRAM dstTex (zero CPU round-trip between passes)
-    m_impl->dispatchBlendPass(midSrv.Get(), topSrv.Get(), dstUav.Get(),
+    // Pass 1: Base Grade (RAW + LGG + 3D LUT) -> VRAM cachedMidHTex
+    m_impl->dispatchGradePass(m_impl->cachedSrcSrv.Get(), m_impl->cachedMidHUav.Get(),
+                              baseRgba.width(), baseRgba.height(), baseGrade);
+    // Pass 2: Blend(cachedMidHTex, cachedTopTex) -> VRAM cachedDstTex (zero CPU round-trip)
+    m_impl->dispatchBlendPass(m_impl->cachedMidHSrv.Get(), m_impl->cachedTopSrv.Get(),
+                              m_impl->cachedDstUav.Get(),
                               baseRgba.width(), baseRgba.height(), mode, opacity);
 
-    QImage out = m_impl->readbackTexture2D(dstTex.Get(), baseRgba.width(), baseRgba.height());
+    QImage out = m_impl->readbackTexture2D(m_impl->cachedDstTex.Get(), baseRgba.width(), baseRgba.height());
     if (gpuMsOut)
         *gpuMsOut = static_cast<double>(timer.nsecsElapsed()) / 1e6;
     return out;
@@ -859,13 +891,8 @@ QImage GpuShaderPipeline::processFx(const QImage &src, const GpuFxParams &fx,
     QElapsedTimer timer;
     timer.start();
 
-    ComPtr<ID3D11Texture2D> srcTex, midHTex, blurTex, dstTex;
-    ComPtr<ID3D11ShaderResourceView> srcSrv, midHSrv, blurSrv;
-    ComPtr<ID3D11UnorderedAccessView> midHUav, blurUav, dstUav;
-    if (!m_impl->createTexture2D(rgba, srcTex, srcSrv)
-        || !m_impl->createOutputTexture2D(w, h, midHTex, midHUav, &midHSrv)
-        || !m_impl->createOutputTexture2D(w, h, blurTex, blurUav, &blurSrv)
-        || !m_impl->createOutputTexture2D(w, h, dstTex, dstUav)) {
+    if (!m_impl->ensureGradeTextures(rgba)
+        || !m_impl->ensureAuxTextures(rgba.size())) {
         if (errorOut) *errorOut = QStringLiteral("Failed to allocate GPU FX textures");
         return {};
     }
@@ -902,8 +929,8 @@ QImage GpuShaderPipeline::processFx(const QImage &src, const GpuFxParams &fx,
     };
 
     if (radius > 0) {
-        dispatchBlur1D(srcSrv.Get(), midHUav.Get(), true);
-        dispatchBlur1D(midHSrv.Get(), blurUav.Get(), false);
+        dispatchBlur1D(m_impl->cachedSrcSrv.Get(), m_impl->cachedMidHUav.Get(), true);
+        dispatchBlur1D(m_impl->cachedMidHSrv.Get(), m_impl->cachedBlurUav.Get(), false);
     }
 
     FxPostCB postCb{};
@@ -916,8 +943,11 @@ QImage GpuShaderPipeline::processFx(const QImage &src, const GpuFxParams &fx,
 
     m_impl->context->UpdateSubresource(m_impl->fxPostCB.Get(), 0, nullptr, &postCb, 0, 0);
     ID3D11Buffer *cbs[1] = {m_impl->fxPostCB.Get()};
-    ID3D11ShaderResourceView *srvs[2] = {srcSrv.Get(), (radius > 0) ? blurSrv.Get() : srcSrv.Get()};
-    ID3D11UnorderedAccessView *uavs[1] = {dstUav.Get()};
+    ID3D11ShaderResourceView *srvs[2] = {
+        m_impl->cachedSrcSrv.Get(),
+        (radius > 0) ? m_impl->cachedBlurSrv.Get() : m_impl->cachedSrcSrv.Get()
+    };
+    ID3D11UnorderedAccessView *uavs[1] = {m_impl->cachedDstUav.Get()};
     m_impl->context->CSSetShader(m_impl->fxPostCS.Get(), nullptr, 0);
     m_impl->context->CSSetConstantBuffers(0, 1, cbs);
     m_impl->context->CSSetShaderResources(0, 2, srvs);
@@ -929,7 +959,7 @@ QImage GpuShaderPipeline::processFx(const QImage &src, const GpuFxParams &fx,
     m_impl->context->CSSetShaderResources(0, 2, nullSrvs);
     m_impl->context->CSSetUnorderedAccessViews(0, 1, nullUavs, nullptr);
 
-    QImage out = m_impl->readbackTexture2D(dstTex.Get(), w, h);
+    QImage out = m_impl->readbackTexture2D(m_impl->cachedDstTex.Get(), w, h);
     if (gpuMsOut)
         *gpuMsOut = static_cast<double>(timer.nsecsElapsed()) / 1e6;
     return out;
