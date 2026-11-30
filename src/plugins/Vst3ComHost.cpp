@@ -24,7 +24,7 @@ QStringList discoverSystemVst3Bundles()
         if (!QDir(dir).exists())
             continue;
         QDirIterator it(dir, QStringList{QStringLiteral("*.vst3")},
-                        QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot,
+                        QDir::Files | QDir::NoDotAndDotDot,
                         QDirIterator::Subdirectories);
         while (it.hasNext())
             found.append(it.next());
@@ -45,11 +45,26 @@ bool Vst3ComPluginHost::loadModule(const QString &binaryPath, int classIndex, QS
         return false;
     }
 
-    auto lib = std::make_shared<QLibrary>(binaryPath);
+    QString resolvedPath = binaryPath;
+    if (QFileInfo(resolvedPath).isDir()) {
+        // Resolve VST3 3.6+ bundle directory -> Contents/x86_64-win/*.vst3
+        const QString winBinDir = resolvedPath + QStringLiteral("/Contents/x86_64-win");
+        QDir d(winBinDir);
+        const QStringList bins = d.entryList(QStringList{QStringLiteral("*.vst3")}, QDir::Files);
+        if (!bins.isEmpty())
+            resolvedPath = d.filePath(bins.first());
+    }
+
+    auto lib = std::make_shared<QLibrary>(resolvedPath);
     if (!lib->load()) {
         if (errorOut) *errorOut = lib->errorString();
         return false;
     }
+
+    // Call optional Steinberg VST3 InitDll() entry point if exported
+    using InitDllFn = bool (*)();
+    if (auto initDll = reinterpret_cast<InitDllFn>(lib->resolve("InitDll")))
+        initDll();
 
     auto getFactory = reinterpret_cast<GetPluginFactoryFn>(lib->resolve("GetPluginFactory"));
     if (!getFactory) {
