@@ -1021,52 +1021,66 @@ QImage tryGpuApplyLut3D(const QImage &src, const QString &cubeFilePath, float in
 {
     if (src.isNull() || cubeFilePath.isEmpty() || intensity <= 1e-4f)
         return src;
+    return tryGpuDevelopAndLut3D(src, cameraraw::CameraRawParams{}, cubeFilePath, intensity, nullptr);
+}
+
+QImage tryGpuDevelopAndLut3D(const QImage &src, const cameraraw::CameraRawParams &params,
+                             const QString &cubeFilePath, float intensity,
+                             double *gpuMsOut)
+{
+    if (src.isNull())
+        return src;
+    const bool wantRaw = !params.isDefault();
+    const bool wantLut = !cubeFilePath.isEmpty() && intensity > 1e-4f;
+    if (!wantRaw && !wantLut)
+        return src;
     if (src.format() == QImage::Format_RGBA64 || src.format() == QImage::Format_RGBA64_Premultiplied)
         return {};
-
-    const QFileInfo fi(cubeFilePath);
-    if (!fi.exists())
-        return {};
-    const qint64 mtimeMs = fi.lastModified().toMSecsSinceEpoch();
-    const qint64 fsize = fi.size();
 
     QMutexLocker lock(&sharedGpuMutex());
     auto &gpu = sharedGpuPipeline();
     if (!gpu.isInitialized() && !gpu.initialize(true))
         return {};
 
-    auto &key = sharedLutKey();
-    const bool cacheHit = key.valid && key.path == cubeFilePath
-                       && key.mtimeMs == mtimeMs && key.fileSize == fsize
-                       && gpu.lutGridSize() >= 2;
-    if (!cacheHit) {
-        const LutData lut = LutImporter::loadCubeFile(cubeFilePath);
-        // Only accelerate standard [0,1] 3D LUTs up to 65^3 on GPU; 1D or custom domain falls back to CPU.
-        constexpr float kEps = 1e-4f;
-        const bool standardDomain =
-            std::abs(lut.domainMin.x()) < kEps && std::abs(lut.domainMin.y()) < kEps && std::abs(lut.domainMin.z()) < kEps
-            && std::abs(lut.domainMax.x() - 1.0f) < kEps && std::abs(lut.domainMax.y() - 1.0f) < kEps && std::abs(lut.domainMax.z() - 1.0f) < kEps;
-        if (!lut.isValid() || lut.type != LutType::Cube3D || lut.size < 2 || lut.size > 65 || !standardDomain)
+    if (wantLut) {
+        const QFileInfo fi(cubeFilePath);
+        if (!fi.exists())
             return {};
+        const qint64 mtimeMs = fi.lastModified().toMSecsSinceEpoch();
+        const qint64 fsize = fi.size();
+        auto &key = sharedLutKey();
+        const bool cacheHit = key.valid && key.path == cubeFilePath
+                           && key.mtimeMs == mtimeMs && key.fileSize == fsize
+                           && gpu.lutGridSize() >= 2;
+        if (!cacheHit) {
+            const LutData lut = LutImporter::loadCubeFile(cubeFilePath);
+            constexpr float kEps = 1e-4f;
+            const bool standardDomain =
+                std::abs(lut.domainMin.x()) < kEps && std::abs(lut.domainMin.y()) < kEps && std::abs(lut.domainMin.z()) < kEps
+                && std::abs(lut.domainMax.x() - 1.0f) < kEps && std::abs(lut.domainMax.y() - 1.0f) < kEps && std::abs(lut.domainMax.z() - 1.0f) < kEps;
+            if (!lut.isValid() || lut.type != LutType::Cube3D || lut.size < 2 || lut.size > 65 || !standardDomain)
+                return {};
 
-        std::vector<float> rgb;
-        rgb.reserve(static_cast<size_t>(lut.table.size()) * 3);
-        for (const QVector3D &v : lut.table) {
-            rgb.push_back(v.x());
-            rgb.push_back(v.y());
-            rgb.push_back(v.z());
+            std::vector<float> rgb;
+            rgb.reserve(static_cast<size_t>(lut.table.size()) * 3);
+            for (const QVector3D &v : lut.table) {
+                rgb.push_back(v.x());
+                rgb.push_back(v.y());
+                rgb.push_back(v.z());
+            }
+            if (!gpu.uploadLut3D(lut.size, rgb))
+                return {};
+            key.path = cubeFilePath;
+            key.mtimeMs = mtimeMs;
+            key.fileSize = fsize;
+            key.valid = true;
         }
-        if (!gpu.uploadLut3D(lut.size, rgb))
-            return {};
-        key.path = cubeFilePath;
-        key.mtimeMs = mtimeMs;
-        key.fileSize = fsize;
-        key.valid = true;
     }
 
     GpuGradeParams gp;
-    gp.lutIntensity = std::clamp(intensity, 0.0f, 1.0f);
-    return gpu.processGrade(src, gp);
+    gp.raw = params;
+    gp.lutIntensity = wantLut ? std::clamp(intensity, 0.0f, 1.0f) : 0.0f;
+    return gpu.processGrade(src, gp, gpuMsOut);
 }
 
 QImage tryGpuApplyFx(const QImage &src, const GpuFxParams &fx)

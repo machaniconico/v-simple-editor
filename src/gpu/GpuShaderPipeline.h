@@ -86,6 +86,9 @@ private:
 bool gpuShaderPipeEnabledFromEnv();
 QImage tryGpuDevelopCameraRaw(const QImage &src, const cameraraw::CameraRawParams &params);
 QImage tryGpuApplyLut3D(const QImage &src, const QString &cubeFilePath, float intensity);
+QImage tryGpuDevelopAndLut3D(const QImage &src, const cameraraw::CameraRawParams &params,
+                             const QString &cubeFilePath, float intensity,
+                             double *gpuMsOut = nullptr);
 QImage tryGpuApplyFx(const QImage &src, const GpuFxParams &fx);
 void clearGpuLutCache();
 QString cachedGpuLutPath();
