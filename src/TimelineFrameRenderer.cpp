@@ -1,4 +1,5 @@
 #include "TimelineFrameRenderer.h"
+#include "ExternalPluginChain.h"
 #include "CreativeEffects.h"
 #include "ExternalGenerator.h"
 #include "PuppetEngine.h"
@@ -2100,6 +2101,13 @@ QImage renderClipLayerSource(const Timeline *timeline,
             if (!evaluated.isNull())
                 fx = evaluated;
         }
+    }
+    // Wave 54: per-clip OpenFX external plugin chain SSOT evaluation.
+    // Strict no-op when no OFX slot is bound to `clip.filePath`.
+    if (!clip.filePath.isEmpty() && !fx.isNull()
+        && extplugin::ExternalPluginChainManager::instance().hasOfxForClip(clip.filePath)) {
+        fx = extplugin::ExternalPluginChainManager::instance().processOfxClipFrame(
+            clip.filePath, fx);
     }
     // S7: the per-clip compositing mask (motion-tracker animated) on the
     // graded+FX'd native frame, before it is scaled onto the canvas. No-op

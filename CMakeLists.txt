@@ -379,6 +379,8 @@ add_executable(${PROJECT_NAME} ${APP_EXECUTABLE_TYPE}
     src/selftests/surround_controller_selftest.cpp
     src/ExternalPluginHost.cpp
     src/ExternalPluginHost.h
+    src/ExternalPluginChain.cpp
+    src/ExternalPluginChain.h
     src/SurroundPannerDialog.cpp
     src/SurroundPannerDialog.h
     src/HardwareControllerDialog.cpp
@@ -391,6 +393,7 @@ add_executable(${PROJECT_NAME} ${APP_EXECUTABLE_TYPE}
     src/selftests/wave51_gui_integration_selftest.cpp
     src/selftests/wave52_surround_production_selftest.cpp
     src/selftests/wave53_native_controller_selftest.cpp
+    src/selftests/wave54_external_plugin_chains_selftest.cpp
     src/StreamingAuthHarness.h
     src/StreamingAuthHarness.cpp
     src/selftests/platform_loudness_selftest.cpp

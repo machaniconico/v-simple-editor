@@ -1,4 +1,5 @@
 #include "AudioMixer.h"
+#include "ExternalPluginChain.h"
 #include "Timeline.h"
 #include "playback/AudioPan.h"
 
@@ -3860,6 +3861,10 @@ void AudioMixer::processTrackFxLocked(int trackIdx, const int16_t *src,
             ++m_trackFxProcessCalls;
             it.value().process(samples.data(), copySamples / kChannels);
         }
+        if (trackIdx >= 0 && extplugin::ExternalPluginChainManager::instance().hasVst3ForTrack(trackIdx)) {
+            extplugin::ExternalPluginChainManager::instance().processVst3TrackInterleaved(
+                trackIdx, samples.data(), copySamples / kChannels, 48000);
+        }
         int16_t *dst = output;
         if (m_legacyTrackFxPath) {
             clipEqPcm.resize(copySamples);
@@ -3873,13 +3878,22 @@ void AudioMixer::processTrackFxLocked(int trackIdx, const int16_t *src,
     }
     if (!m_legacyTrackFxPath) {
         auto it = m_trackFxProcessors.find(trackIdx);
-        if (trackIdx >= 0 && it != m_trackFxProcessors.end()) {
+        const bool hasBuiltinFx = (trackIdx >= 0 && it != m_trackFxProcessors.end());
+        const bool hasVst3Fx = (trackIdx >= 0)
+            && extplugin::ExternalPluginChainManager::instance().hasVst3ForTrack(trackIdx);
+        if (hasBuiltinFx || hasVst3Fx) {
             QVarLengthArray<float, 8192> samples(copySamples);
             for (int i = 0; i < copySamples; ++i) samples[i] = src[i] / 32768.0f;
-            ++m_trackFxProcessCalls;
-            it.value().process(samples.data(), copySamples / kChannels);
+            if (hasBuiltinFx) {
+                ++m_trackFxProcessCalls;
+                it.value().process(samples.data(), copySamples / kChannels);
+            }
+            if (hasVst3Fx) {
+                extplugin::ExternalPluginChainManager::instance().processVst3TrackInterleaved(
+                    trackIdx, samples.data(), copySamples / kChannels, 48000);
+            }
             for (int i = 0; i < copySamples; ++i)
-                output[i] = static_cast<int16_t>(samples[i] * 32768.0f);
+                output[i] = static_cast<int16_t>(qBound(-32768L, lrintf(samples[i] * 32768.0f), 32767L));
         } else {
             if (src != output) std::copy_n(src, copySamples, output);
         }

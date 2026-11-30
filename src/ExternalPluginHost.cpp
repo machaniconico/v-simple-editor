@@ -1,4 +1,5 @@
 #include "ExternalPluginHost.h"
+#include "ExternalPluginChain.h"
 
 #include <QDir>
 #include <QDirIterator>
@@ -283,6 +284,7 @@ QVector<DiscoveredPlugin> ExternalPluginHost::scanDirectory(const QString &dirPa
                 info.loaded = true;
                 info.id = inst->id();
                 info.name = inst->name();
+                ExternalPluginChainManager::instance().registerVst3Instance(inst);
             } else {
                 info.loaded = false;
                 info.errorMessage = err;
@@ -320,6 +322,7 @@ std::shared_ptr<ExternalAudioPluginInstance> ExternalPluginHost::registerInProce
     auto inst = std::make_shared<ExternalAudioPluginInstance>(desc, nullptr);
     if (!inst->isValid())
         return nullptr;
+    ExternalPluginChainManager::instance().registerVst3Instance(inst);
     DiscoveredPlugin info;
     info.format = PluginFormat::VST3;
     info.id = inst->id();

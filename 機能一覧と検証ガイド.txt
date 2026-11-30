@@ -1116,7 +1116,7 @@
        (US-2010。Wave 20 の変更を参照)。
        プレビューの特殊合成経路 (buildSpecialClipComposite) は上位のトラックを手前に重ねます
         (zOrder = トラック番号。MainWindow.cpp:10158、MainWindow.cpp:10201 で昇順に並べる)。
-        書き出しは V1 を手前にする V1-wins の重なり順です (TimelineFrameRenderer.cpp:3502)。このため、
+        書き出しは V1 を手前にする V1-wins の重なり順です (TimelineFrameRenderer.cpp:3510)。このため、
        複数のトラックで不透明なレイヤーが重なる所ではプレビューと書き出しが異なります (3D テキストの有無によらず。US-1
        707 の run2 で maxDiff 117 を計測)。G13 の一致検証が確かめるのは、重ならない配置だけです。 (Wave 18 で変更) マッ
        トが無いフレームでは V1 を手前に並べ替え、書き出しと同じ重なり順になります (MainWindow.cpp:10248-10255。zOrder = ト
@@ -2005,7 +2005,7 @@
     (special-composite G17-G18、brush-export G14)。1080p の Multiply でブレンド 1 レイヤーあたり約 22 ms の CPU ブレンド
     が増えます (blendImages は Wave 23 から大きい画像を帯に割って並列に当てるので、この ms は短くなります。US-2309)。
   ❍ プレビュー (US-1906。書き出しは変わりません): 一時停止中に特殊合成経路を使うかどうかの判定
-    (timelineBrushWantsSpecialPath(timeline, timelineSec)、TimelineFrameRenderer.cpp:1904) は、タイムライ
+    (timelineBrushWantsSpecialPath(timeline, timelineSec)、TimelineFrameRenderer.cpp:1905) は、タイムライ
     ン全体ではなく再生ヘッド時刻に有効なクリップだけで行います。10 秒以降にだけ調整クリップがあっても 1 秒の
     時点の経路は変わりません (従来は全体を見て従来経路に倒れていました)。トランジションの窓 (クリップ自身の
     leadIn / trailOut の窓と、隣のクリップのトランジションが重なる窓) では、トランジションの種類・クリップの
@@ -2076,14 +2076,14 @@
     所時刻にこのオフセットを足した時刻で評価されるので (applyDynamicOverlay、ClipAnim.cpp:739、1 か所)、分割の前後で位相
     と time が続きます (分割の全経路。もう一度分割すると 1.0 → 1.5 のように加算されます)。式の audioLevel() はクリップ局
     所時刻のままで、リンク音声のレベルはずれません。オフセットは 0 以外のときだけプロジェクトに "dynamicTimeOffsetSec"
-    として保存され (ProjectFile.cpp:1713)、コピー / 複製と render-in-place の差し替えクリップに引き継がれます (isolated
+    として保存され (ProjectFile.cpp:1725)、コピー / 複製と render-in-place の差し替えクリップに引き継がれます (isolated
     は 0)。続かないもの: 式の duration 系 (ctx.duration は右片自身の長さ) は分割で続きません。ExpressionBindingDialog の
     プレビューも、Wave 20 (US-2008) からこのオフセットを標本の時刻に足します (分割した右片でもレンダリングと同じ time で
     評価します。clip-sidecar G16)。スタビライザーの局所時刻は Wave 20 / Wave 22 / Wave 23 のいずれでも扱っておらず、Wave
     24 以降の候補です。保存済みのプロジェクトはオフセット 0 のまま変わらず、新しい分割だけが対象です (clip-sidecar
     G13-G14)。
   ❍ 修正 (US-1913。書き出しは変わりません): 親素材が 0 バイトのとき、parentLayerAt が decodable=false を返す
-    ようになりました (TimelineFrameRenderer.cpp:2384-2387。ヌルオブジェクトとシーケンス参照は従来どおり
+    ようになりました (TimelineFrameRenderer.cpp:2392-2395。ヌルオブジェクトとシーケンス参照は従来どおり
     decodable、ファイルは存在して 1 バイト以上のときだけ decodable)。VideoPlayer は従来から親を採用せず
     (parentHit = 0、parentHitDecodable = 0、parentSourceIndex = -1)、書き出しも親無しと同じに描いていたので、
     整列 / サーフェスツール / 親ゲートも「親なし」と同じになり、プレビュー・書き出し・整列が一致します
@@ -2200,7 +2200,7 @@
        出しは変わりません。US-1804)。
      ・一時停止中のプレビューで、ブラシを持つタイムラインは特殊合成経路を通り、全クリップのブラシを書き出しと同じ素材段
        階 (roto の後、grade / fx の前) で描き、選択中のクリップのブラシを重ねて描きません
-       (TimelineFrameRenderer.cpp:1904 の timelineBrushWantsSpecialPath、MainWindow.cpp:9777 / :10366)。通る条件は、ブラ
+       (TimelineFrameRenderer.cpp:1905 の timelineBrushWantsSpecialPath、MainWindow.cpp:9777 / :10366)。通る条件は、ブラ
        シを持つクリップがあり、かつタイムラインに Normal 以外のブレンド / 調整クリップ / clip mask / 親子付け (有効時) /
        シェイプクリップ / シーケンス参照 / 無効クリップ / brush_progress 以外のキーフレーム / fitContain・fitCover / レ
        イヤースタイル / トランジション (leadIn / trailOut) のどれも無いことです。判定はタイムライン全体のクリップで行い、再生ヘッドの時刻に無いクリップも数えていました (Wave 19 で変更: 再生ヘッド時刻に有効なクリップだけで判定します。「Wave 19 の変更」を参照。US-1906)。再生中は従来どおり選択クリップのブラシだけです (判断 B6。書き出しは
@@ -2232,7 +2232,7 @@
        Timeline.cpp:2001 の splitClipByConsumedSource、曲線の切り出しは :2049)。音声の fade は leadIn / trailOut のトラ
        ンジションとして持つため、分割がそれをリセットします (従来どおり。Timeline.cpp:2207)。保存済みのプロジェクトは変
        わらず、新規の分割操作の結果 (絵と音) だけが変わります (clip-sidecar G5。US-1807)。
-     ・解消 (Wave 19): 音量エンベロープの gain が 2 を超える点は、プレビュー (上限 4。AudioMixer.cpp:934) と書き出し
+     ・解消 (Wave 19): 音量エンベロープの gain が 2 を超える点は、プレビュー (上限 4。AudioMixer.cpp:935) と書き出し
        (Wave 18 までは上限 2) で違い、分割の前後で書き出しの gain がずれることがありましたが、Wave 19 から書き出しも上
        限 4.0 で一致します (AudioExportMix.cpp:51 / :309。書き出し例外。US-1807 / US-1901)。・3D レイヤーに射影前のワ
        ールド X / Y (キャンバス px、±10000) を足しました (モーションセクションの「ワールド X」
@@ -2804,7 +2804,7 @@
                   Wave 10: roto を持つクリップは codec にかかわらずアルファ付き ProRes 4444 (.mov) で焼き込まれ、元クリ
                   ップの roto は外れる (Ctrl+Z で戻る。Wave 12 からは「元のクリップに戻す」でも戻る。3.10e (6))。
                   Wave 18: ブラシを持つクリップも codec にかかわらず ProRes 4444 (.mov) で焼き込まれ、差し替えクリップに
-                  ブラシは残らない (「元のクリップに戻す」/ Ctrl+Z で戻る。RenderInPlace.cpp:474-477、README.md:841。
+                  ブラシは残らない (「元のクリップに戻す」/ Ctrl+Z で戻る。RenderInPlace.cpp:474-477、README.md:842。
                   US-1803)。
      LLM:   「V1 の 1 番目のクリップを焼き込んで差し替えて」→ render_in_place
      呼び出し例:      render_in_place {"kind":"video","trackIndex":0,"clipIndex":0,"codec":"h264","handlesSec":0}
