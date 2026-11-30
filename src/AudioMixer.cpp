@@ -3863,7 +3863,7 @@ void AudioMixer::processTrackFxLocked(int trackIdx, const int16_t *src,
         }
         if (trackIdx >= 0 && extplugin::ExternalPluginChainManager::instance().hasVst3ForTrack(trackIdx)) {
             extplugin::ExternalPluginChainManager::instance().processVst3TrackInterleaved(
-                trackIdx, samples.data(), copySamples / kChannels, kSampleRate);
+                trackIdx, samples.data(), copySamples / kChannels, 48000);
         }
         int16_t *dst = output;
         if (m_legacyTrackFxPath) {
@@ -3890,7 +3890,7 @@ void AudioMixer::processTrackFxLocked(int trackIdx, const int16_t *src,
             }
             if (hasVst3Fx) {
                 extplugin::ExternalPluginChainManager::instance().processVst3TrackInterleaved(
-                    trackIdx, samples.data(), copySamples / kChannels, kSampleRate);
+                    trackIdx, samples.data(), copySamples / kChannels, 48000);
             }
             for (int i = 0; i < copySamples; ++i)
                 output[i] = static_cast<int16_t>(qBound(-32768L, lrintf(samples[i] * 32768.0f), 32767L));
