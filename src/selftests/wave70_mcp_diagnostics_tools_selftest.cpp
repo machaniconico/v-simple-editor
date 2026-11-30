@@ -18,7 +18,7 @@ QJsonObject invokeTool(mcp::McpToolRegistry &reg, const QString &name,
 {
     bool found = false;
     QString errStr;
-    const QJsonObject out = invokeTool(reg, name, args, &found, &errStr);
+    const QJsonObject out = reg.callTool(name, args, &found, &errStr);
     if (!found && errStr.isEmpty())
         errStr = QStringLiteral("tool not found");
     if (errOut)
