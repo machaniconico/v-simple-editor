@@ -215,6 +215,7 @@ int runWave52SurroundProductionSelftest();
 int runWave53NativeControllerSelftest();
 int runWave54ExternalPluginChainsSelftest();
 int runWave55ExportHidParitySelftest();
+int runWave56GpuShaderPipelineSelftest();
 int runLoudnessExportWireSelftest();
 int runLoudnessPersistSelftest();
 int runLoudnessSelftest();
@@ -1047,6 +1048,8 @@ const ArgvSelftestEntry kArgvSelftests[] = {
       "Wave 54 External OFX/VST3 Production Chains: ExternalPluginChainManager SSOT, sparse .veditor persistence, OFX clip renderFrameAt evaluation, VST3 AudioMixer track DSP cascade & bypass, ExternalPluginHostDialog chain UI (8 gates)" },
     { "wave55-export-hid-parity", "VEDITOR_WAVE55_EXPORT_HID_PARITY_SELFTEST", runWave55ExportHidParitySelftest, true,
       "Wave 55 Export Parity (VST3 + 5.1ch BS.775) & Windows Raw Input WM_INPUT HID Listener: buildMixPlan track-FX triggers, preview=export SSOT parity, RegisterRawInputDevices HID listener lifecycle & Dialog UI (6 gates)" },
+    { "wave56-gpu-shader-pipeline", "VEDITOR_WAVE56_GPU_SHADER_PIPELINE_SELFTEST", runWave56GpuShaderPipelineSelftest, false,
+      "Wave 56 Direct3D 11 HLSL GPU Shader Pipeline: Camera RAW + LGG + 3D LUT Texture3D trilinear + Blend modes + VRAM zero-copy chain + 4K throughput benchmark (8 gates)" },
     { "gpu-composite-flag", "VEDITOR_GPU_COMPOSITE_FLAG_SELFTEST", runGpuCompositeFlagSelftest, false,
       "GPU合成フラグ解決(env OR settings)の純粋リゾルバ検証" },
     { "gpu-composite-math", "VEDITOR_GPU_COMPOSITE_MATH_SELFTEST", runGpuCompositeMathSelftest, false,

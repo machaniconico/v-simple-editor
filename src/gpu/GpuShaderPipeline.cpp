@@ -1,0 +1,671 @@
+#include "GpuShaderPipeline.h"
+
+#include <QElapsedTimer>
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
+#ifdef Q_OS_WIN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <d3d11.h>
+#include <d3dcompiler.h>
+#include <dxgi.h>
+#include <wrl/client.h>
+using Microsoft::WRL::ComPtr;
+#endif
+
+namespace gpupipe {
+
+bool GpuGradeParams::isDefault() const
+{
+    if (!raw.isDefault())
+        return false;
+    for (int c = 0; c < 3; ++c) {
+        if (std::abs(lift[c]) > 1e-6f) return false;
+        if (std::abs(gamma[c] - 1.0f) > 1e-6f) return false;
+        if (std::abs(gain[c] - 1.0f) > 1e-6f) return false;
+    }
+    return lutIntensity <= 1e-6f;
+}
+
+#ifdef Q_OS_WIN
+namespace {
+
+struct alignas(16) GradeCB {
+    uint32_t width;
+    uint32_t height;
+    uint32_t rawEnabled;
+    uint32_t lutEnabled;
+
+    float evGain;
+    float wbR;
+    float wbG;
+    float wbB;
+
+    float highlightRecovery;
+    float shadowLift;
+    float contrast;
+    float saturation;
+
+    float liftR, liftG, liftB, lutIntensity;
+    float gammaR, gammaG, gammaB, lutGridSize;
+    float gainR, gainG, gainB, pad0;
+};
+
+struct alignas(16) BlendCB {
+    uint32_t width;
+    uint32_t height;
+    uint32_t blendMode;
+    float opacity;
+};
+
+constexpr const char *kGradeComputeHlsl = R"(
+cbuffer GradeCB : register(b0) {
+    uint width;
+    uint height;
+    uint rawEnabled;
+    uint lutEnabled;
+    float evGain;
+    float wbR;
+    float wbG;
+    float wbB;
+    float highlightRecovery;
+    float shadowLift;
+    float contrast;
+    float saturation;
+    float liftR, liftG, liftB, lutIntensity;
+    float gammaR, gammaG, gammaB, lutGridSize;
+    float gainR, gainG, gainB, pad0;
+};
+
+Texture2D<float4> srcTex : register(t0);
+Texture3D<float4> lutTex : register(t1);
+SamplerState lutSampler  : register(s0);
+RWTexture2D<unorm float4> dstTex : register(u0);
+
+float srgbToLinear(float c) {
+    c = clamp(c, 0.0, 1.0);
+    return (c <= 0.04045) ? (c / 12.92) : pow((c + 0.055) / 1.055, 2.4);
+}
+
+float linearToSrgb(float c) {
+    c = clamp(c, 0.0, 1.0);
+    return (c <= 0.0031308) ? (c * 12.92) : (1.055 * pow(c, 1.0 / 2.4) - 0.055);
+}
+
+float softKneeHighlight(float x, float recovery) {
+    if (recovery <= 1e-6 || x <= 0.7)
+        return x;
+    float excess = x - 0.7;
+    float knee = 1.0 + recovery * 3.0;
+    float compressed = 0.7 + (0.3 * excess) / (excess * knee + 0.3);
+    return lerp(x, compressed, recovery);
+}
+
+[numthreads(16, 16, 1)]
+void main(uint3 tid : SV_DispatchThreadID) {
+    if (tid.x >= width || tid.y >= height)
+        return;
+
+    float4 px = srcTex.Load(int3(tid.xy, 0));
+    float3 rgb = px.rgb;
+
+    if (rawEnabled != 0) {
+        float3 lin = float3(srgbToLinear(rgb.r), srgbToLinear(rgb.g), srgbToLinear(rgb.b));
+        lin *= float3(wbR, wbG, wbB) * evGain;
+
+        lin.r = softKneeHighlight(lin.r, highlightRecovery);
+        lin.g = softKneeHighlight(lin.g, highlightRecovery);
+        lin.b = softKneeHighlight(lin.b, highlightRecovery);
+
+        if (abs(shadowLift) > 1e-6) {
+            float3 w = pow(saturate(1.0 - lin), 2.0);
+            lin = max(lin + shadowLift * 0.15 * w, 0.0);
+        }
+        if (abs(contrast) > 1e-6) {
+            float slope = 1.0 + contrast;
+            lin = max(0.18 + (lin - 0.18) * slope, 0.0);
+        }
+        if (abs(saturation - 1.0) > 1e-6) {
+            float luma = dot(lin, float3(0.2126, 0.7152, 0.0722));
+            lin = max(luma + (lin - luma) * saturation, 0.0);
+        }
+        rgb = float3(linearToSrgb(lin.r), linearToSrgb(lin.g), linearToSrgb(lin.b));
+    }
+
+    // Lift / Gamma / Gain
+    float3 liftV = float3(liftR, liftG, liftB);
+    float3 gainV = float3(gainR, gainG, gainB);
+    float3 gammaV = max(float3(gammaR, gammaG, gammaB), 0.05);
+    rgb = saturate(rgb * gainV + liftV * (1.0 - rgb));
+    rgb = pow(max(rgb, 0.0), 1.0 / gammaV);
+
+    // 3D LUT hardware trilinear interpolation
+    if (lutEnabled != 0 && lutIntensity > 1e-6 && lutGridSize >= 2.0) {
+        float scale = (lutGridSize - 1.0) / lutGridSize;
+        float offset = 0.5 / lutGridSize;
+        float3 uvw = saturate(rgb) * scale + offset;
+        float3 lutRgb = lutTex.SampleLevel(lutSampler, uvw, 0).rgb;
+        rgb = lerp(rgb, lutRgb, saturate(lutIntensity));
+    }
+
+    dstTex[tid.xy] = float4(saturate(rgb), px.a);
+}
+)";
+
+constexpr const char *kBlendComputeHlsl = R"(
+cbuffer BlendCB : register(b0) {
+    uint width;
+    uint height;
+    uint blendMode;
+    float opacity;
+};
+
+Texture2D<float4> baseTex : register(t0);
+Texture2D<float4> topTex  : register(t1);
+RWTexture2D<unorm float4> dstTex : register(u0);
+
+float3 applyBlend(float3 b, float3 t, uint mode) {
+    if (mode == 1) return b * t;                                      // Multiply
+    if (mode == 2) return 1.0 - (1.0 - b) * (1.0 - t);                // Screen
+    if (mode == 3) {                                                   // Overlay
+        return float3(
+            b.r < 0.5 ? (2.0 * b.r * t.r) : (1.0 - 2.0 * (1.0 - b.r) * (1.0 - t.r)),
+            b.g < 0.5 ? (2.0 * b.g * t.g) : (1.0 - 2.0 * (1.0 - b.g) * (1.0 - t.g)),
+            b.b < 0.5 ? (2.0 * b.b * t.b) : (1.0 - 2.0 * (1.0 - b.b) * (1.0 - t.b))
+        );
+    }
+    if (mode == 4) return saturate(b + t);                             // Add
+    return t;                                                          // Normal
+}
+
+[numthreads(16, 16, 1)]
+void main(uint3 tid : SV_DispatchThreadID) {
+    if (tid.x >= width || tid.y >= height)
+        return;
+
+    float4 b = baseTex.Load(int3(tid.xy, 0));
+    float4 t = topTex.Load(int3(tid.xy, 0));
+    float a = saturate(t.a * opacity);
+    float3 blended = applyBlend(b.rgb, t.rgb, blendMode);
+    float3 outRgb = lerp(b.rgb, blended, a);
+    float outA = saturate(b.a + a * (1.0 - b.a));
+    dstTex[tid.xy] = float4(saturate(outRgb), outA);
+}
+)";
+
+void computeWbMultipliers(double tempK, double tint, float &wbR, float &wbG, float &wbB)
+{
+    const double t = std::clamp(tempK, 2000.0, 12000.0);
+    const double norm = (t - 5600.0) / 5600.0;
+    wbR = static_cast<float>(std::clamp(1.0 + norm * 0.35, 0.5, 2.0));
+    wbB = static_cast<float>(std::clamp(1.0 - norm * 0.35, 0.5, 2.0));
+    wbG = static_cast<float>(std::clamp(1.0 - (tint / 100.0) * 0.25, 0.5, 2.0));
+}
+
+bool compileComputeShader(ID3D11Device *dev, const char *hlsl, ComPtr<ID3D11ComputeShader> &outShader, QString *errorOut)
+{
+    ComPtr<ID3DBlob> blob;
+    ComPtr<ID3DBlob> errBlob;
+    const HRESULT hr = D3DCompile(
+        hlsl, std::strlen(hlsl), nullptr, nullptr, nullptr,
+        "main", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
+        blob.GetAddressOf(), errBlob.GetAddressOf());
+    if (FAILED(hr) || !blob) {
+        if (errorOut) {
+            const QString msg = errBlob
+                ? QString::fromUtf8(static_cast<const char *>(errBlob->GetBufferPointer()),
+                                    static_cast<int>(errBlob->GetBufferSize()))
+                : QStringLiteral("D3DCompile failed");
+            *errorOut = msg;
+        }
+        return false;
+    }
+    const HRESULT csHr = dev->CreateComputeShader(
+        blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, outShader.GetAddressOf());
+    if (FAILED(csHr) || !outShader) {
+        if (errorOut) *errorOut = QStringLiteral("CreateComputeShader failed");
+        return false;
+    }
+    return true;
+}
+
+} // namespace
+#endif
+
+struct GpuShaderPipeline::Impl {
+    bool initialized = false;
+    bool isWarp = false;
+    QString adapterName;
+    int lutGridSize = 0;
+
+#ifdef Q_OS_WIN
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    ComPtr<ID3D11ComputeShader> gradeCS;
+    ComPtr<ID3D11ComputeShader> blendCS;
+    ComPtr<ID3D11Buffer> gradeCB;
+    ComPtr<ID3D11Buffer> blendCB;
+    ComPtr<ID3D11SamplerState> lutSampler;
+    ComPtr<ID3D11Texture3D> lutTex;
+    ComPtr<ID3D11ShaderResourceView> lutSrv;
+
+    bool createTexture2D(const QImage &rgba, ComPtr<ID3D11Texture2D> &tex,
+                         ComPtr<ID3D11ShaderResourceView> &srv) const
+    {
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = static_cast<UINT>(rgba.width());
+        desc.Height = static_cast<UINT>(rgba.height());
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_IMMUTABLE;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+        D3D11_SUBRESOURCE_DATA init{};
+        init.pSysMem = rgba.constBits();
+        init.SysMemPitch = static_cast<UINT>(rgba.bytesPerLine());
+
+        if (FAILED(device->CreateTexture2D(&desc, &init, tex.GetAddressOf())))
+            return false;
+        return SUCCEEDED(device->CreateShaderResourceView(tex.Get(), nullptr, srv.GetAddressOf()));
+    }
+
+    bool createOutputTexture2D(int w, int h, ComPtr<ID3D11Texture2D> &tex,
+                               ComPtr<ID3D11UnorderedAccessView> &uav,
+                               ComPtr<ID3D11ShaderResourceView> *srvOut = nullptr) const
+    {
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = static_cast<UINT>(w);
+        desc.Height = static_cast<UINT>(h);
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = D3D11_BIND_UNORDERED_ACCESS | (srvOut ? D3D11_BIND_SHADER_RESOURCE : 0u);
+
+        if (FAILED(device->CreateTexture2D(&desc, nullptr, tex.GetAddressOf())))
+            return false;
+        if (FAILED(device->CreateUnorderedAccessView(tex.Get(), nullptr, uav.GetAddressOf())))
+            return false;
+        if (srvOut) {
+            if (FAILED(device->CreateShaderResourceView(tex.Get(), nullptr, srvOut->GetAddressOf())))
+                return false;
+        }
+        return true;
+    }
+
+    QImage readbackTexture2D(ID3D11Texture2D *tex, int w, int h) const
+    {
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = static_cast<UINT>(w);
+        desc.Height = static_cast<UINT>(h);
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+
+        ComPtr<ID3D11Texture2D> staging;
+        if (FAILED(device->CreateTexture2D(&desc, nullptr, staging.GetAddressOf())))
+            return {};
+        context->CopyResource(staging.Get(), tex);
+
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)))
+            return {};
+
+        QImage out(w, h, QImage::Format_RGBA8888);
+        const int rowBytes = w * 4;
+        for (int y = 0; y < h; ++y) {
+            std::memcpy(out.scanLine(y),
+                        static_cast<const uint8_t *>(mapped.pData) + y * mapped.RowPitch,
+                        static_cast<size_t>(rowBytes));
+        }
+        context->Unmap(staging.Get(), 0);
+        return out;
+    }
+
+    void dispatchGradePass(ID3D11ShaderResourceView *srcSrv,
+                           ID3D11UnorderedAccessView *dstUav,
+                           int w, int h, const GpuGradeParams &params) const
+    {
+        GradeCB cb{};
+        cb.width = static_cast<uint32_t>(w);
+        cb.height = static_cast<uint32_t>(h);
+        cb.rawEnabled = (params.raw.enabled && !params.raw.isDefault()) ? 1u : 0u;
+        cb.lutEnabled = (lutSrv && lutGridSize >= 2 && params.lutIntensity > 1e-6f) ? 1u : 0u;
+        const double isoRatio = static_cast<double>(std::max(100, params.raw.iso))
+                              / static_cast<double>(std::max(100, params.raw.baseIso));
+        cb.evGain = static_cast<float>(std::pow(2.0, params.raw.exposureEv) * isoRatio);
+        computeWbMultipliers(params.raw.colorTempK, params.raw.tint, cb.wbR, cb.wbG, cb.wbB);
+        cb.highlightRecovery = static_cast<float>(std::clamp(params.raw.highlightRecovery, 0.0, 1.0));
+        cb.shadowLift = static_cast<float>(std::clamp(params.raw.shadowLift, -1.0, 1.0));
+        cb.contrast = static_cast<float>(std::clamp(params.raw.contrast, -1.0, 1.0));
+        cb.saturation = static_cast<float>(std::clamp(params.raw.saturation, 0.0, 2.0));
+        cb.liftR = params.lift[0]; cb.liftG = params.lift[1]; cb.liftB = params.lift[2];
+        cb.lutIntensity = params.lutIntensity;
+        cb.gammaR = params.gamma[0]; cb.gammaG = params.gamma[1]; cb.gammaB = params.gamma[2];
+        cb.lutGridSize = static_cast<float>(lutGridSize);
+        cb.gainR = params.gain[0]; cb.gainG = params.gain[1]; cb.gainB = params.gain[2];
+
+        context->UpdateSubresource(gradeCB.Get(), 0, nullptr, &cb, 0, 0);
+        ID3D11Buffer *cbs[1] = {gradeCB.Get()};
+        ID3D11ShaderResourceView *srvs[2] = {srcSrv, lutSrv.Get()};
+        ID3D11SamplerState *samps[1] = {lutSampler.Get()};
+        ID3D11UnorderedAccessView *uavs[1] = {dstUav};
+
+        context->CSSetShader(gradeCS.Get(), nullptr, 0);
+        context->CSSetConstantBuffers(0, 1, cbs);
+        context->CSSetShaderResources(0, 2, srvs);
+        context->CSSetSamplers(0, 1, samps);
+        context->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
+
+        context->Dispatch(static_cast<UINT>((w + 15) / 16), static_cast<UINT>((h + 15) / 16), 1);
+
+        ID3D11ShaderResourceView *nullSrvs[2] = {nullptr, nullptr};
+        ID3D11UnorderedAccessView *nullUavs[1] = {nullptr};
+        context->CSSetShaderResources(0, 2, nullSrvs);
+        context->CSSetUnorderedAccessViews(0, 1, nullUavs, nullptr);
+    }
+
+    void dispatchBlendPass(ID3D11ShaderResourceView *baseSrv,
+                           ID3D11ShaderResourceView *topSrv,
+                           ID3D11UnorderedAccessView *dstUav,
+                           int w, int h, GpuBlendMode mode, float opacity) const
+    {
+        BlendCB cb{};
+        cb.width = static_cast<uint32_t>(w);
+        cb.height = static_cast<uint32_t>(h);
+        cb.blendMode = static_cast<uint32_t>(mode);
+        cb.opacity = std::clamp(opacity, 0.0f, 1.0f);
+
+        context->UpdateSubresource(blendCB.Get(), 0, nullptr, &cb, 0, 0);
+        ID3D11Buffer *cbs[1] = {blendCB.Get()};
+        ID3D11ShaderResourceView *srvs[2] = {baseSrv, topSrv};
+        ID3D11UnorderedAccessView *uavs[1] = {dstUav};
+
+        context->CSSetShader(blendCS.Get(), nullptr, 0);
+        context->CSSetConstantBuffers(0, 1, cbs);
+        context->CSSetShaderResources(0, 2, srvs);
+        context->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
+
+        context->Dispatch(static_cast<UINT>((w + 15) / 16), static_cast<UINT>((h + 15) / 16), 1);
+
+        ID3D11ShaderResourceView *nullSrvs[2] = {nullptr, nullptr};
+        ID3D11UnorderedAccessView *nullUavs[1] = {nullptr};
+        context->CSSetShaderResources(0, 2, nullSrvs);
+        context->CSSetUnorderedAccessViews(0, 1, nullUavs, nullptr);
+    }
+#endif
+};
+
+GpuShaderPipeline::GpuShaderPipeline()
+    : m_impl(std::make_unique<Impl>())
+{
+}
+
+GpuShaderPipeline::~GpuShaderPipeline() = default;
+
+bool GpuShaderPipeline::initialize(bool allowWarpFallback, QString *errorOut)
+{
+#ifdef Q_OS_WIN
+    if (m_impl->initialized)
+        return true;
+
+    const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
+    D3D_FEATURE_LEVEL createdLevel = D3D_FEATURE_LEVEL_11_0;
+    HRESULT hr = D3D11CreateDevice(
+        nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0,
+        levels, 2, D3D11_SDK_VERSION,
+        m_impl->device.GetAddressOf(), &createdLevel, m_impl->context.GetAddressOf());
+
+    if (FAILED(hr) && allowWarpFallback) {
+        hr = D3D11CreateDevice(
+            nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0,
+            levels, 2, D3D11_SDK_VERSION,
+            m_impl->device.GetAddressOf(), &createdLevel, m_impl->context.GetAddressOf());
+        m_impl->isWarp = SUCCEEDED(hr);
+    }
+    if (FAILED(hr) || !m_impl->device || !m_impl->context) {
+        if (errorOut) *errorOut = QStringLiteral("D3D11CreateDevice failed");
+        return false;
+    }
+
+    ComPtr<IDXGIDevice> dxgiDev;
+    if (SUCCEEDED(m_impl->device.As(&dxgiDev))) {
+        ComPtr<IDXGIAdapter> adapter;
+        if (SUCCEEDED(dxgiDev->GetAdapter(adapter.GetAddressOf()))) {
+            DXGI_ADAPTER_DESC desc{};
+            if (SUCCEEDED(adapter->GetDesc(&desc)))
+                m_impl->adapterName = QString::fromWCharArray(desc.Description);
+        }
+    }
+
+    if (!compileComputeShader(m_impl->device.Get(), kGradeComputeHlsl, m_impl->gradeCS, errorOut))
+        return false;
+    if (!compileComputeShader(m_impl->device.Get(), kBlendComputeHlsl, m_impl->blendCS, errorOut))
+        return false;
+
+    D3D11_BUFFER_DESC cbDesc{};
+    cbDesc.ByteWidth = sizeof(GradeCB);
+    cbDesc.Usage = D3D11_USAGE_DEFAULT;
+    cbDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    if (FAILED(m_impl->device->CreateBuffer(&cbDesc, nullptr, m_impl->gradeCB.GetAddressOf())))
+        return false;
+
+    cbDesc.ByteWidth = sizeof(BlendCB);
+    if (FAILED(m_impl->device->CreateBuffer(&cbDesc, nullptr, m_impl->blendCB.GetAddressOf())))
+        return false;
+
+    D3D11_SAMPLER_DESC sampDesc{};
+    sampDesc.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+    sampDesc.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sampDesc.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sampDesc.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    if (FAILED(m_impl->device->CreateSamplerState(&sampDesc, m_impl->lutSampler.GetAddressOf())))
+        return false;
+
+    m_impl->initialized = true;
+    return true;
+#else
+    Q_UNUSED(allowWarpFallback);
+    if (errorOut) *errorOut = QStringLiteral("D3D11 GPU shader pipeline is only available on Windows");
+    return false;
+#endif
+}
+
+bool GpuShaderPipeline::isInitialized() const { return m_impl->initialized; }
+QString GpuShaderPipeline::adapterName() const { return m_impl->adapterName; }
+bool GpuShaderPipeline::isWarp() const { return m_impl->isWarp; }
+int GpuShaderPipeline::lutGridSize() const { return m_impl->lutGridSize; }
+
+bool GpuShaderPipeline::uploadLut3D(int gridSize, const std::vector<float> &rgbTable, QString *errorOut)
+{
+    if (!m_impl->initialized || gridSize < 2 || gridSize > 65) {
+        if (errorOut) *errorOut = QStringLiteral("Invalid 3D LUT gridSize or uninitialized GPU pipeline");
+        return false;
+    }
+    const size_t expected = static_cast<size_t>(gridSize) * gridSize * gridSize * 3;
+    if (rgbTable.size() != expected) {
+        if (errorOut) *errorOut = QStringLiteral("3D LUT table size mismatch");
+        return false;
+    }
+#ifdef Q_OS_WIN
+    const size_t texels = static_cast<size_t>(gridSize) * gridSize * gridSize;
+    std::vector<float> rgba(texels * 4, 1.0f);
+    for (size_t i = 0; i < texels; ++i) {
+        rgba[i * 4 + 0] = rgbTable[i * 3 + 0];
+        rgba[i * 4 + 1] = rgbTable[i * 3 + 1];
+        rgba[i * 4 + 2] = rgbTable[i * 3 + 2];
+    }
+
+    D3D11_TEXTURE3D_DESC desc{};
+    desc.Width = static_cast<UINT>(gridSize);
+    desc.Height = static_cast<UINT>(gridSize);
+    desc.Depth = static_cast<UINT>(gridSize);
+    desc.MipLevels = 1;
+    desc.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+    desc.Usage = D3D11_USAGE_IMMUTABLE;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+    D3D11_SUBRESOURCE_DATA init{};
+    init.pSysMem = rgba.data();
+    init.SysMemPitch = static_cast<UINT>(gridSize * 4 * sizeof(float));
+    init.SysMemSlicePitch = static_cast<UINT>(gridSize * gridSize * 4 * sizeof(float));
+
+    ComPtr<ID3D11Texture3D> tex;
+    ComPtr<ID3D11ShaderResourceView> srv;
+    if (FAILED(m_impl->device->CreateTexture3D(&desc, &init, tex.GetAddressOf()))
+        || FAILED(m_impl->device->CreateShaderResourceView(tex.Get(), nullptr, srv.GetAddressOf()))) {
+        if (errorOut) *errorOut = QStringLiteral("Failed to create 3D LUT GPU texture");
+        return false;
+    }
+    m_impl->lutTex = tex;
+    m_impl->lutSrv = srv;
+    m_impl->lutGridSize = gridSize;
+    return true;
+#else
+    return false;
+#endif
+}
+
+void GpuShaderPipeline::clearLut3D()
+{
+#ifdef Q_OS_WIN
+    m_impl->lutSrv.Reset();
+    m_impl->lutTex.Reset();
+#endif
+    m_impl->lutGridSize = 0;
+}
+
+QImage GpuShaderPipeline::processGrade(const QImage &src, const GpuGradeParams &params,
+                                       double *gpuMsOut, QString *errorOut)
+{
+    if (src.isNull())
+        return {};
+    if (!m_impl->initialized) {
+        if (errorOut) *errorOut = QStringLiteral("GpuShaderPipeline not initialized");
+        return {};
+    }
+#ifdef Q_OS_WIN
+    const QImage rgba = (src.format() == QImage::Format_RGBA8888)
+        ? src : src.convertToFormat(QImage::Format_RGBA8888);
+
+    QElapsedTimer timer;
+    timer.start();
+
+    ComPtr<ID3D11Texture2D> srcTex, dstTex;
+    ComPtr<ID3D11ShaderResourceView> srcSrv;
+    ComPtr<ID3D11UnorderedAccessView> dstUav;
+    if (!m_impl->createTexture2D(rgba, srcTex, srcSrv)
+        || !m_impl->createOutputTexture2D(rgba.width(), rgba.height(), dstTex, dstUav)) {
+        if (errorOut) *errorOut = QStringLiteral("Failed to allocate GPU textures");
+        return {};
+    }
+
+    m_impl->dispatchGradePass(srcSrv.Get(), dstUav.Get(), rgba.width(), rgba.height(), params);
+    QImage out = m_impl->readbackTexture2D(dstTex.Get(), rgba.width(), rgba.height());
+    if (gpuMsOut)
+        *gpuMsOut = static_cast<double>(timer.nsecsElapsed()) / 1e6;
+    return out;
+#else
+    Q_UNUSED(params); Q_UNUSED(gpuMsOut); Q_UNUSED(errorOut);
+    return {};
+#endif
+}
+
+QImage GpuShaderPipeline::compositeLayers(const QImage &base, const QImage &top,
+                                          GpuBlendMode mode, float opacity,
+                                          double *gpuMsOut, QString *errorOut)
+{
+    if (base.isNull() || top.isNull() || base.size() != top.size()) {
+        if (errorOut) *errorOut = QStringLiteral("Invalid or mismatched layer sizes");
+        return {};
+    }
+    if (!m_impl->initialized) {
+        if (errorOut) *errorOut = QStringLiteral("GpuShaderPipeline not initialized");
+        return {};
+    }
+#ifdef Q_OS_WIN
+    const QImage baseRgba = (base.format() == QImage::Format_RGBA8888)
+        ? base : base.convertToFormat(QImage::Format_RGBA8888);
+    const QImage topRgba = (top.format() == QImage::Format_RGBA8888)
+        ? top : top.convertToFormat(QImage::Format_RGBA8888);
+
+    QElapsedTimer timer;
+    timer.start();
+
+    ComPtr<ID3D11Texture2D> baseTex, topTex, dstTex;
+    ComPtr<ID3D11ShaderResourceView> baseSrv, topSrv;
+    ComPtr<ID3D11UnorderedAccessView> dstUav;
+    if (!m_impl->createTexture2D(baseRgba, baseTex, baseSrv)
+        || !m_impl->createTexture2D(topRgba, topTex, topSrv)
+        || !m_impl->createOutputTexture2D(baseRgba.width(), baseRgba.height(), dstTex, dstUav)) {
+        if (errorOut) *errorOut = QStringLiteral("Failed to allocate blend GPU textures");
+        return {};
+    }
+
+    m_impl->dispatchBlendPass(baseSrv.Get(), topSrv.Get(), dstUav.Get(),
+                              baseRgba.width(), baseRgba.height(), mode, opacity);
+    QImage out = m_impl->readbackTexture2D(dstTex.Get(), baseRgba.width(), baseRgba.height());
+    if (gpuMsOut)
+        *gpuMsOut = static_cast<double>(timer.nsecsElapsed()) / 1e6;
+    return out;
+#else
+    Q_UNUSED(mode); Q_UNUSED(opacity); Q_UNUSED(gpuMsOut); Q_UNUSED(errorOut);
+    return {};
+#endif
+}
+
+QImage GpuShaderPipeline::runZeroCopyChain(const QImage &base, const QImage &top,
+                                           const GpuGradeParams &baseGrade,
+                                           GpuBlendMode mode, float opacity,
+                                           double *gpuMsOut, QString *errorOut)
+{
+    if (base.isNull() || top.isNull() || base.size() != top.size() || !m_impl->initialized) {
+        if (errorOut) *errorOut = QStringLiteral("Invalid zero-copy chain arguments");
+        return {};
+    }
+#ifdef Q_OS_WIN
+    const QImage baseRgba = (base.format() == QImage::Format_RGBA8888)
+        ? base : base.convertToFormat(QImage::Format_RGBA8888);
+    const QImage topRgba = (top.format() == QImage::Format_RGBA8888)
+        ? top : top.convertToFormat(QImage::Format_RGBA8888);
+
+    QElapsedTimer timer;
+    timer.start();
+
+    ComPtr<ID3D11Texture2D> baseTex, topTex, midTex, dstTex;
+    ComPtr<ID3D11ShaderResourceView> baseSrv, topSrv, midSrv;
+    ComPtr<ID3D11UnorderedAccessView> midUav, dstUav;
+    if (!m_impl->createTexture2D(baseRgba, baseTex, baseSrv)
+        || !m_impl->createTexture2D(topRgba, topTex, topSrv)
+        || !m_impl->createOutputTexture2D(baseRgba.width(), baseRgba.height(), midTex, midUav, &midSrv)
+        || !m_impl->createOutputTexture2D(baseRgba.width(), baseRgba.height(), dstTex, dstUav)) {
+        if (errorOut) *errorOut = QStringLiteral("Failed to allocate zero-copy GPU textures");
+        return {};
+    }
+
+    // Pass 1: Base Grade (RAW + LGG + 3D LUT) -> VRAM midTex
+    m_impl->dispatchGradePass(baseSrv.Get(), midUav.Get(), baseRgba.width(), baseRgba.height(), baseGrade);
+    // Pass 2: Blend(midTex, topTex) -> VRAM dstTex (zero CPU round-trip between passes)
+    m_impl->dispatchBlendPass(midSrv.Get(), topSrv.Get(), dstUav.Get(),
+                              baseRgba.width(), baseRgba.height(), mode, opacity);
+
+    QImage out = m_impl->readbackTexture2D(dstTex.Get(), baseRgba.width(), baseRgba.height());
+    if (gpuMsOut)
+        *gpuMsOut = static_cast<double>(timer.nsecsElapsed()) / 1e6;
+    return out;
+#else
+    Q_UNUSED(baseGrade); Q_UNUSED(mode); Q_UNUSED(opacity); Q_UNUSED(gpuMsOut); Q_UNUSED(errorOut);
+    return {};
+#endif
+}
+
+} // namespace gpupipe

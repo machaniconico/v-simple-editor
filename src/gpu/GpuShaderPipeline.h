@@ -1,0 +1,72 @@
+#pragma once
+
+#include "../color/CameraRawDevelop.h"
+
+#include <QImage>
+#include <QString>
+#include <array>
+#include <memory>
+#include <vector>
+
+namespace gpupipe {
+
+enum class GpuBlendMode : int {
+    Normal   = 0,
+    Multiply = 1,
+    Screen   = 2,
+    Overlay  = 3,
+    Add      = 4
+};
+
+struct GpuGradeParams {
+    cameraraw::CameraRawParams raw;
+    std::array<float, 3> lift  = {0.0f, 0.0f, 0.0f};
+    std::array<float, 3> gamma = {1.0f, 1.0f, 1.0f};
+    std::array<float, 3> gain  = {1.0f, 1.0f, 1.0f};
+    float lutIntensity = 0.0f;
+
+    bool isDefault() const;
+};
+
+// Direct3D 11 HLSL Compute Shader pipeline (Camera RAW + LGG + 3D LUT + Blend Composite)
+// with VRAM-resident zero-copy chaining and automatic D3D11 WARP fallback on headless CI.
+class GpuShaderPipeline
+{
+public:
+    GpuShaderPipeline();
+    ~GpuShaderPipeline();
+
+    GpuShaderPipeline(const GpuShaderPipeline &) = delete;
+    GpuShaderPipeline &operator=(const GpuShaderPipeline &) = delete;
+
+    bool initialize(bool allowWarpFallback = true, QString *errorOut = nullptr);
+    bool isInitialized() const;
+    QString adapterName() const;
+    bool isWarp() const;
+
+    // Uploads a gridSize^3 RGB float table (size == gridSize^3 * 3) as a 3D GPU texture.
+    bool uploadLut3D(int gridSize, const std::vector<float> &rgbTable, QString *errorOut = nullptr);
+    void clearLut3D();
+    int lutGridSize() const;
+
+    // Runs Camera RAW + LGG + 3D LUT in a single HLSL compute pass.
+    QImage processGrade(const QImage &src, const GpuGradeParams &params,
+                        double *gpuMsOut = nullptr, QString *errorOut = nullptr);
+
+    // Runs premultiplied-aware blend composite in an HLSL compute pass.
+    QImage compositeLayers(const QImage &base, const QImage &top,
+                           GpuBlendMode mode, float opacity,
+                           double *gpuMsOut = nullptr, QString *errorOut = nullptr);
+
+    // Zero-copy VRAM chain: Grade(base) -> Blend(gradedBase, top) -> single readback.
+    QImage runZeroCopyChain(const QImage &base, const QImage &top,
+                            const GpuGradeParams &baseGrade,
+                            GpuBlendMode mode, float opacity,
+                            double *gpuMsOut = nullptr, QString *errorOut = nullptr);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> m_impl;
+};
+
+} // namespace gpupipe
