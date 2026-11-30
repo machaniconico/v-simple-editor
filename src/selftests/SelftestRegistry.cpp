@@ -234,6 +234,7 @@ int runWave71DngAsShotBitdepthSelftest();
 int runWave72MainWindowShortcutZeroConflictSelftest();
 int runWave73CameraRawPanelAsShotSelftest();
 int runWave74ProjectHealthAuditSelftest();
+int runWave75GpuFusedRawLutSelftest();
 int runLoudnessExportWireSelftest();
 int runLoudnessPersistSelftest();
 int runLoudnessSelftest();
@@ -1104,6 +1105,8 @@ const ArgvSelftestEntry kArgvSelftests[] = {
       "Wave 73 CameraRawPanel CinemaDNG As-Shot WB Integration: 10/12/14-bit DNG Tag 50728 WB load, exposure/ISO preservation, metadata readout & reset (8 gates)" },
     { "wave74-project-health-audit", "VEDITOR_WAVE74_PROJECT_HEALTH_AUDIT_SELFTEST", runWave74ProjectHealthAuditSelftest, true,
       "Wave 74 Pre-Export Project Health Auditor & MCP Tool (77 total): offline media, timing, missing LUT, unresolved OFX/VST3, hot 5.1ch LFE, DNG RAW advisory & audit_project_health (8 gates)" },
+    { "wave75-gpu-fused-raw-lut", "VEDITOR_WAVE75_GPU_FUSED_RAW_LUT_SELFTEST", runWave75GpuFusedRawLutSelftest, true,
+      "Wave 75 Single-Pass Fused GPU CameraRAW + 3D LUT Execution & 4K Benchmark: tryGpuDevelopAndLut3D parity, alpha preservation, RGBA64 fallback & TimelineFrameRenderer fused fast-path (8 gates)" },
     { "gpu-composite-flag", "VEDITOR_GPU_COMPOSITE_FLAG_SELFTEST", runGpuCompositeFlagSelftest, false,
       "GPU合成フラグ解決(env OR settings)の純粋リゾルバ検証" },
     { "gpu-composite-math", "VEDITOR_GPU_COMPOSITE_MATH_SELFTEST", runGpuCompositeMathSelftest, false,

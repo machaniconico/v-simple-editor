@@ -500,15 +500,15 @@ QImage gradeClipNativeFrame(const QImage &native,
     if (!hasRaw && !hasHsl && !hasColor && !hasCurves && !hasLut)
         return native;                       // strict no-op == S2/S3 byte path
 
-    // Stage 0 (Wave 48) — Camera RAW linear develop before primary grade/HSL/LUT.
+    // Stage 0 (Wave 48/75) — Camera RAW (+ fused 3D LUT single-pass when no mid-stages).
     QImage img = native;
+    if (hasRaw && hasLut && !hasHsl && !hasColor && !hasCurves && gpupipe::gpuShaderPipeEnabledFromEnv()) {
+        if (const QImage fused = gpupipe::tryGpuDevelopAndLut3D(native, clip.cameraRaw, clip.lutFilePath, static_cast<float>(clip.lutIntensity)); !fused.isNull())
+            return roto::clampAlphaToInput(native, fused.convertToFormat(QImage::Format_RGBA8888));
+    }
     if (hasRaw) {
-        if (gpupipe::gpuShaderPipeEnabledFromEnv()) {
-            const QImage gpuImg = gpupipe::tryGpuDevelopCameraRaw(native, clip.cameraRaw);
-            img = gpuImg.isNull() ? cameraraw::developFrame(native, clip.cameraRaw) : gpuImg;
-        } else {
-            img = cameraraw::developFrame(native, clip.cameraRaw);
-        }
+        const QImage gpuImg = gpupipe::gpuShaderPipeEnabledFromEnv() ? gpupipe::tryGpuDevelopCameraRaw(native, clip.cameraRaw) : QImage();
+        img = gpuImg.isNull() ? cameraraw::developFrame(native, clip.cameraRaw) : gpuImg;
     }
     // Stage 1 — HSL secondary via the CPU twin of GLPreview's uHslq* shader
     // block. Runs before the primary grade, matching the preview order.
