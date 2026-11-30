@@ -157,7 +157,7 @@ int runWave81GpuSettingsToggleSelftest()
 
     // G8: MainWindow live shortcut audit still reports 0 conflicts
     {
-        const auto conflicts = ShortcutManager::auditWidgetActions(&win);
+        const auto conflicts = shortcut::ShortcutManager::auditWidgetActions(&win);
         if (conflicts.isEmpty()) {
             qInfo() << "[wave81] G8 PASS: MainWindow live shortcut conflicts = 0";
             ++passed;
