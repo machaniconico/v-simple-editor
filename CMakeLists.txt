@@ -398,6 +398,9 @@ add_executable(${PROJECT_NAME} ${APP_EXECUTABLE_TYPE}
     src/gpu/GpuShaderPipeline.cpp
     src/gpu/GpuShaderPipeline.h
     src/selftests/wave56_gpu_shader_pipeline_selftest.cpp
+    src/plugins/OfxFullHost.cpp
+    src/plugins/OfxFullHost.h
+    src/selftests/wave57_ofx_full_host_selftest.cpp
     src/StreamingAuthHarness.h
     src/StreamingAuthHarness.cpp
     src/selftests/platform_loudness_selftest.cpp
