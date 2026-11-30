@@ -41,7 +41,6 @@ bool gate1CompoundUndoRedo()
     ClipInfo c;
     c.filePath = QStringLiteral("shot_A.dng");
     c.displayName = QStringLiteral("Shot A");
-    c.startTime = 0.0;
     c.duration = 10.0;
     c.inPoint = 0.0;
     c.outPoint = 10.0;
@@ -179,13 +178,10 @@ bool gate2UndoBranchTruncation()
 bool gate3UnifiedProjectPersistence(const QString &tmpDir)
 {
     ProjectData pd;
-    pd.projectName = QStringLiteral("Wave65UnifiedPro");
-    pd.outputWidth = 3840;
-    pd.outputHeight = 2160;
-    pd.outputFps = 24.0;
+    pd.config.width = 3840;
+    pd.config.height = 2160;
+    pd.config.fps = 24.0;
 
-    TrackData vt;
-    vt.name = QStringLiteral("V1");
     ClipInfo clip;
     clip.filePath = QStringLiteral("A001_C001.dng");
     clip.displayName = QStringLiteral("RAW Shot");
@@ -196,8 +192,7 @@ bool gate3UnifiedProjectPersistence(const QString &tmpDir)
     clip.cameraRaw.iso = 1600;
     clip.cameraRaw.colorTempK = 6500.0;
     clip.cameraRaw.decodeGamma = cameraraw::RawGammaSpace::LogC3;
-    vt.clips.append(clip);
-    pd.videoTracks.append(vt);
+    pd.videoTracks.append(QList<ClipInfo>{clip});
 
     // Surround 5.1 state
     pd.surroundState.exportSurround51 = true;
@@ -208,38 +203,43 @@ bool gate3UnifiedProjectPersistence(const QString &tmpDir)
     sp.lfeSend = 0.5;
     pd.surroundState.setTrackParams(0, sp);
 
-    // External plugin chains (OFX + VST3)
+    // External plugin chains (OFX + VST3) via ExternalPluginChainManager singleton
+    extplugin::ExternalPluginProjectState expectedExt;
     extplugin::OfxClipPluginSlot ofx;
     ofx.pluginName = QStringLiteral("OFXFilmGrain");
     ofx.enabled = true;
     ofx.params = {0.35, 1.2};
-    pd.externalPlugins.ofxClipChains.insert(QStringLiteral("A001_C001.dng"), {ofx});
+    expectedExt.ofxClipChains.insert(QStringLiteral("A001_C001.dng"), {ofx});
 
     extplugin::Vst3TrackPluginSlot vst;
     vst.pluginId = QStringLiteral("vst3.comp.master");
     vst.pluginName = QStringLiteral("Master Comp");
     vst.enabled = true;
     vst.params = {-12.0, 4.0, 0.01};
-    pd.externalPlugins.vst3TrackChains.insert(0, {vst});
+    expectedExt.vst3TrackChains.insert(0, {vst});
+    extplugin::ExternalPluginChainManager::instance().setState(expectedExt);
 
     const QString path = tmpDir + QStringLiteral("/wave65_unified.veditor");
-    QString err;
-    if (!ProjectFile::save(path, pd, &err)) {
-        qWarning() << "[wave65] G3 fail: ProjectFile::save:" << err;
+    if (!ProjectFile::save(path, pd)) {
+        qWarning() << "[wave65] G3 fail: ProjectFile::save";
         return false;
     }
 
+    // Clear global external plugin manager before load to prove restoration from .veditor
+    extplugin::ExternalPluginChainManager::instance().clear();
+
     ProjectData loaded;
+    QString err;
     if (!ProjectFile::load(path, loaded, &err)) {
         qWarning() << "[wave65] G3 fail: ProjectFile::load:" << err;
         return false;
     }
 
-    if (loaded.videoTracks.size() != 1 || loaded.videoTracks[0].clips.size() != 1) {
+    if (loaded.videoTracks.size() != 1 || loaded.videoTracks[0].size() != 1) {
         qWarning() << "[wave65] G3 fail: videoTracks/clips count mismatch";
         return false;
     }
-    if (!(loaded.videoTracks[0].clips[0].cameraRaw == clip.cameraRaw)) {
+    if (!(loaded.videoTracks[0][0].cameraRaw == clip.cameraRaw)) {
         qWarning() << "[wave65] G3 fail: CameraRaw mismatch after round-trip";
         return false;
     }
@@ -247,7 +247,7 @@ bool gate3UnifiedProjectPersistence(const QString &tmpDir)
         qWarning() << "[wave65] G3 fail: SurroundProjectState mismatch after round-trip";
         return false;
     }
-    if (!(loaded.externalPlugins == pd.externalPlugins)) {
+    if (!(extplugin::ExternalPluginChainManager::instance().state() == expectedExt)) {
         qWarning() << "[wave65] G3 fail: ExternalPluginProjectState mismatch after round-trip";
         return false;
     }
