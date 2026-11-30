@@ -82,7 +82,7 @@ int runWave80RealHwProbeSelftest()
         const auto midiDevs = hwctrl::enumerateMidiDevices();
         qInfo() << "[wave80] G5 PASS: OS MIDI enumeration found" << midiDevs.size() << "device(s)";
         for (int i = 0; i < std::min<int>(midiDevs.size(), 6); ++i)
-            qInfo() << "  [MIDI]" << midiDevs[i].index << midiDevs[i].name;
+            qInfo() << "  [MIDI]" << midiDevs[i].id << midiDevs[i].name;
         ++passed;
     }
 
@@ -91,9 +91,10 @@ int runWave80RealHwProbeSelftest()
         const auto hidDevs = hwctrl::enumerateHidDevices();
         qInfo() << "[wave80] G6 PASS: OS HID enumeration found" << hidDevs.size() << "device(s)";
         for (int i = 0; i < std::min<int>(hidDevs.size(), 6); ++i)
-            qInfo() << "  [HID]" << hidDevs[i].name << QStringLiteral("VID=0x%1 PID=0x%2")
+            qInfo() << "  [HID]" << hidDevs[i].index << QStringLiteral("VID=0x%1 PID=0x%2")
                         .arg(hidDevs[i].vendorId, 4, 16, QChar('0'))
-                        .arg(hidDevs[i].productId, 4, 16, QChar('0'));
+                        .arg(hidDevs[i].productId, 4, 16, QChar('0'))
+                    << hidDevs[i].devicePath.left(48);
         ++passed;
     }
 
