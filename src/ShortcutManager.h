@@ -1,12 +1,15 @@
 #pragma once
 #include <QObject>
 #include <QString>
+#include <QStringList>
 #include <QKeySequence>
+#include <QJsonObject>
 #include <QList>
 #include <QHash>
 #include <QPointer>
 
 class QAction;
+class QWidget;
 
 namespace shortcut {
 
@@ -23,6 +26,12 @@ struct Binding {
     QString      category;
     QKeySequence sequence;
     QKeySequence defaultSequence;
+};
+
+struct Conflict {
+    QKeySequence sequence;
+    QStringList  actionIds;
+    QStringList  displayNames;
 };
 
 class ShortcutManager : public QObject {
@@ -49,6 +58,19 @@ public:
 
     void loadFromSettings();
     void saveToSettings() const;
+
+    // Wave 68: Conflict detection, atomic resolution, preset/widget audit & JSON keymap I/O
+    QList<Conflict> findConflicts() const;
+    QStringList     conflictingActionsFor(const QKeySequence& seq,
+                                          const QString& excludeActionId = QString()) const;
+    bool            assignBindingResolvingConflicts(const QString& actionId,
+                                                    const QKeySequence& seq,
+                                                    QStringList* clearedActionIds = nullptr);
+    static QList<Conflict> auditPreset(Preset p);
+    static QList<Conflict> auditWidgetActions(const QWidget* root);
+
+    QJsonObject exportKeymapJson() const;
+    int         importKeymapJson(const QJsonObject& obj, bool clearConflicts = true);
 
 signals:
     void bindingsChanged();

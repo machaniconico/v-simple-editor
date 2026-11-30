@@ -1,7 +1,10 @@
 #include "ShortcutManager.h"
 
 #include <QAction>
+#include <QMap>
+#include <QSet>
 #include <QSettings>
+#include <QWidget>
 
 namespace shortcut {
 
@@ -284,6 +287,193 @@ void ShortcutManager::saveToSettings() const
         settings.setValue(b.actionId, b.sequence.toString());
     }
     settings.endGroup();
+}
+
+QList<Conflict> ShortcutManager::findConflicts() const
+{
+    QMap<QString, Conflict> bySeq;
+    for (const Binding& b : m_bindings) {
+        if (b.sequence.isEmpty())
+            continue;
+        const QString key = b.sequence.toString(QKeySequence::PortableText);
+        if (key.isEmpty())
+            continue;
+        Conflict& c = bySeq[key];
+        c.sequence = b.sequence;
+        c.actionIds.append(b.actionId);
+        c.displayNames.append(b.displayName.isEmpty() ? b.actionId : b.displayName);
+    }
+
+    QList<Conflict> out;
+    for (auto it = bySeq.constBegin(); it != bySeq.constEnd(); ++it) {
+        if (it.value().actionIds.size() > 1)
+            out.append(it.value());
+    }
+    return out;
+}
+
+QStringList ShortcutManager::conflictingActionsFor(const QKeySequence& seq,
+                                                   const QString& excludeActionId) const
+{
+    QStringList conflicts;
+    if (seq.isEmpty())
+        return conflicts;
+    const QString target = seq.toString(QKeySequence::PortableText);
+    for (const Binding& b : m_bindings) {
+        if (b.actionId == excludeActionId || b.sequence.isEmpty())
+            continue;
+        if (b.sequence.toString(QKeySequence::PortableText) == target)
+            conflicts.append(b.actionId);
+    }
+    return conflicts;
+}
+
+bool ShortcutManager::assignBindingResolvingConflicts(const QString& actionId,
+                                                      const QKeySequence& seq,
+                                                      QStringList* clearedActionIds)
+{
+    int targetIdx = -1;
+    for (int i = 0; i < m_bindings.size(); ++i) {
+        if (m_bindings[i].actionId == actionId) {
+            targetIdx = i;
+            break;
+        }
+    }
+    if (targetIdx < 0)
+        return false;
+
+    const QString targetKey = seq.isEmpty() ? QString() : seq.toString(QKeySequence::PortableText);
+    if (!targetKey.isEmpty()) {
+        for (Binding& b : m_bindings) {
+            if (b.actionId == actionId || b.sequence.isEmpty())
+                continue;
+            if (b.sequence.toString(QKeySequence::PortableText) == targetKey) {
+                b.sequence = QKeySequence();
+                if (QPointer<QAction> act = m_actions.value(b.actionId))
+                    act->setShortcut(QKeySequence());
+                if (clearedActionIds)
+                    clearedActionIds->append(b.actionId);
+            }
+        }
+    }
+
+    m_bindings[targetIdx].sequence = seq;
+    if (QPointer<QAction> act = m_actions.value(actionId))
+        act->setShortcut(seq);
+    emit bindingsChanged();
+    return true;
+}
+
+QList<Conflict> ShortcutManager::auditPreset(Preset p)
+{
+    const auto table = presetBindingTable(p);
+    QMap<QString, Conflict> bySeq;
+    for (const auto& pair : table) {
+        if (pair.second.isEmpty())
+            continue;
+        const QString key = pair.second.toString(QKeySequence::PortableText);
+        if (key.isEmpty())
+            continue;
+        Conflict& c = bySeq[key];
+        c.sequence = pair.second;
+        c.actionIds.append(pair.first);
+        c.displayNames.append(pair.first);
+    }
+    QList<Conflict> out;
+    for (auto it = bySeq.constBegin(); it != bySeq.constEnd(); ++it) {
+        if (it.value().actionIds.size() > 1)
+            out.append(it.value());
+    }
+    return out;
+}
+
+QList<Conflict> ShortcutManager::auditWidgetActions(const QWidget* root)
+{
+    if (!root)
+        return {};
+
+    QSet<const QAction*> seen;
+    QList<const QAction*> actions;
+    auto collectFrom = [&](const QWidget* w) {
+        for (const QAction* a : w->actions()) {
+            if (a && !seen.contains(a)) {
+                seen.insert(a);
+                actions.append(a);
+            }
+        }
+    };
+    collectFrom(root);
+    const auto children = root->findChildren<QWidget*>();
+    for (const QWidget* child : children)
+        collectFrom(child);
+
+    QMap<QString, Conflict> bySeq;
+    for (const QAction* a : actions) {
+        if (!a->isEnabled())
+            continue;
+        const auto ctx = a->shortcutContext();
+        if (ctx != Qt::WindowShortcut && ctx != Qt::ApplicationShortcut)
+            continue;
+        for (const QKeySequence& seq : a->shortcuts()) {
+            if (seq.isEmpty())
+                continue;
+            const QString key = seq.toString(QKeySequence::PortableText);
+            if (key.isEmpty())
+                continue;
+            Conflict& c = bySeq[key];
+            c.sequence = seq;
+            const QString id = a->objectName().isEmpty() ? a->text() : a->objectName();
+            c.actionIds.append(id);
+            c.displayNames.append(a->text());
+        }
+    }
+
+    QList<Conflict> out;
+    for (auto it = bySeq.constBegin(); it != bySeq.constEnd(); ++it) {
+        if (it.value().actionIds.size() > 1)
+            out.append(it.value());
+    }
+    return out;
+}
+
+QJsonObject ShortcutManager::exportKeymapJson() const
+{
+    QJsonObject root;
+    root[QStringLiteral("preset")] = presetDisplayName(m_currentPreset);
+    QJsonObject bindingsObj;
+    for (const Binding& b : m_bindings)
+        bindingsObj[b.actionId] = b.sequence.toString(QKeySequence::PortableText);
+    root[QStringLiteral("bindings")] = bindingsObj;
+    return root;
+}
+
+int ShortcutManager::importKeymapJson(const QJsonObject& obj, bool clearConflicts)
+{
+    const QJsonObject bindingsObj = obj.value(QStringLiteral("bindings")).toObject();
+    if (bindingsObj.isEmpty())
+        return 0;
+
+    int applied = 0;
+    for (auto it = bindingsObj.constBegin(); it != bindingsObj.constEnd(); ++it) {
+        if (!it.value().isString())
+            continue;
+        const QString actionId = it.key();
+        const QKeySequence seq(it.value().toString(), QKeySequence::PortableText);
+        if (clearConflicts) {
+            if (assignBindingResolvingConflicts(actionId, seq))
+                ++applied;
+        } else {
+            bool found = false;
+            for (const Binding& b : m_bindings) {
+                if (b.actionId == actionId) { found = true; break; }
+            }
+            if (found) {
+                setBinding(actionId, seq);
+                ++applied;
+            }
+        }
+    }
+    return applied;
 }
 
 } // namespace shortcut
