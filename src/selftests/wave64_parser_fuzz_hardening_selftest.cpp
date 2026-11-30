@@ -467,9 +467,9 @@ bool gate8BayerDngMaliciousTiffCorpus(const QString &tmpDir)
         if (!writeBytes(p, corpus[i]))
             return false;
         QString err;
-        const QImage out = bayerdng::decodeDngFile16(p, &err);
-        if (!out.isNull()) {
-            qWarning() << "[wave64] G8 fail: malicious DNG #" << i << "decoded non-null";
+        bayerdng::RawBayerImage raw;
+        if (bayerdng::decodeDngFile(p, raw, &err)) {
+            qWarning() << "[wave64] G8 fail: malicious DNG #" << i << "decoded true";
             return false;
         }
     }
