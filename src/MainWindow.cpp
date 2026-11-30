@@ -76,6 +76,10 @@ double exporter_loudnessGainDb();
 #include "TitlePresetDialog.h"
 #include "VoiceOverDialog.h"
 #include "MultiCamDialog.h"
+#include "CameraRawPanel.h"
+#include "SurroundPannerDialog.h"
+#include "HardwareControllerDialog.h"
+#include "ExternalPluginHostDialog.h"
 #include "RenderQueueDialog.h"
 #include "SceneDetector.h"
 #include "MotionStabilizer.h"
@@ -6405,6 +6409,13 @@ void MainWindow::setupMenuBar()
     m_menuHelpEntries.append({clipVolumeEditorAction,
         QStringLiteral("クリップ内のボリュームエンベロープ (時間 × dB) を点で編集する画面を開きます。")});
 
+    // Wave 51: 5.1ch Surround Panner GUI (VBAP / BS.775 / 6ch WAV)
+    auto *surroundPannerAction = audioMenu->addAction(QStringLiteral("5.1ch サラウンドパンナー..."));
+    surroundPannerAction->setObjectName(QStringLiteral("action_surround_panner"));
+    connect(surroundPannerAction, &QAction::triggered, this, &MainWindow::openSurroundPannerDialog);
+    m_menuHelpEntries.append({surroundPannerAction,
+        QStringLiteral("5.1ch サラウンド音場（VBAP 定電力・BS.775 ダウンミックス・6ch WAV 書き出し）を調整します。")});
+
     // マーカー メニュー
     auto *markersMenu = menuBar()->addMenu("マーカー(&K)");
 
@@ -6644,6 +6655,15 @@ void MainWindow::setupMenuBar()
     connect(manageShaderAction, &QAction::triggered, this, &MainWindow::manageShaderEffects);
     m_menuHelpEntries.append({manageShaderAction,
         QStringLiteral("登録済みの GPU シェーダーエフェクトを整理・追加・削除します。")});
+
+    effectsMenu->addSeparator();
+
+    // Wave 51: Camera RAW non-destructive linear develop panel
+    auto *cameraRawAction = effectsMenu->addAction(QStringLiteral("Camera RAW 現像..."));
+    cameraRawAction->setObjectName(QStringLiteral("action_camera_raw_develop"));
+    connect(cameraRawAction, &QAction::triggered, this, &MainWindow::openCameraRawPanel);
+    m_menuHelpEntries.append({cameraRawAction,
+        QStringLiteral("選択クリップの Camera RAW 非破壊リニア現像（色温度・露出・ISO・ハイライト/シャドウ・ガンマ）を調整します。")});
 
     // 再生 メニュー
     auto *playbackMenu = menuBar()->addMenu("再生(&P)");
@@ -7356,6 +7376,23 @@ void MainWindow::setupMenuBar()
             this, &MainWindow::showMcpConnectionInfo);
     m_menuHelpEntries.append({m_mcpConnectionInfoAction,
         QStringLiteral("エンドポイント、トークン、Claude Code / Codex CLI 用の設定例を表示します。")});
+
+    toolsMenu->addSeparator();
+
+    // Wave 51: Hardware Controller (MIDI/HID) & External Plugin Host (OpenFX/VST3)
+    auto *hwCtrlAction = toolsMenu->addAction(QStringLiteral("物理コントローラー設定 (MIDI/HID)..."));
+    hwCtrlAction->setObjectName(QStringLiteral("action_hardware_controller"));
+    connect(hwCtrlAction, &QAction::triggered, this, &MainWindow::openHardwareControllerDialog);
+    m_menuHelpEntries.append({hwCtrlAction,
+        QStringLiteral("MIDI / HID 物理コントローラーのプリセット切替・MIDI Learn・JSON プロファイル管理を行います。")});
+
+    auto *extPluginAction = toolsMenu->addAction(QStringLiteral("外部プラグイン管理 (OFX / VST3)..."));
+    extPluginAction->setObjectName(QStringLiteral("action_external_plugin_host"));
+    connect(extPluginAction, &QAction::triggered, this, &MainWindow::openExternalPluginHostDialog);
+    m_menuHelpEntries.append({extPluginAction,
+        QStringLiteral("OpenFX 1.4 / VST3 外部プラグインのフォルダスキャンと破損ブラックリスト管理を行います。")});
+
+    setupHardwareController();
 
     // US-SNS-7: LoudnessPanel dock (created here so menu action can reference it)
     m_loudnessDock = new QDockWidget("ラウドネスパネル", this);
@@ -24152,4 +24189,142 @@ void MainWindow::processNoisePrint(TimelineTrack *track, int clipIndex, bool cap
     // replaceAudioClipMedia owns the single undo entry.
     setWindowModified(true);
     statusBar()->showMessage(QStringLiteral("ノイズプリントで除去した音声を適用しました。"), 5000);
+}
+
+// ============================================================================
+// Wave 51: Pro NLE GUI Integration (Camera RAW / 5.1ch / MIDI-HID / OFX-VST3)
+// ============================================================================
+
+void MainWindow::setupHardwareController()
+{
+    m_hwController.setProfile(hwctrl::builtinProfile(QStringLiteral("speed_editor")));
+    m_hwController.registerHandler(QStringLiteral("transport.toggle_play"),
+        [this](const QString &, double value) {
+            if (value > 0.0 && m_player)
+                m_player->togglePlay();
+        });
+    m_hwController.registerHandler(QStringLiteral("transport.jog"),
+        [this](const QString &, double delta) {
+            if (!m_player)
+                return;
+            const double fps = qMax(1.0, static_cast<double>(m_projectConfig.fps));
+            const double nextSec = qMax(0.0, currentPlayheadSeconds() + delta / fps);
+            m_player->seek(qRound(nextSec * 1000.0));
+        });
+    m_hwController.registerHandler(QStringLiteral("edit.split_at_playhead"),
+        [this](const QString &, double value) {
+            if (value > 0.0)
+                splitClip();
+        });
+    m_hwController.registerHandler(QStringLiteral("mark.in"),
+        [this](const QString &, double value) {
+            if (value > 0.0)
+                markIn();
+        });
+    m_hwController.registerHandler(QStringLiteral("mark.out"),
+        [this](const QString &, double value) {
+            if (value > 0.0)
+                markOut();
+        });
+    m_hwController.registerHandler(QStringLiteral("edit.undo"),
+        [this](const QString &, double value) {
+            if (value > 0.0)
+                undoAction();
+        });
+    m_hwController.registerHandler(QStringLiteral("edit.redo"),
+        [this](const QString &, double value) {
+            if (value > 0.0)
+                redoAction();
+        });
+}
+
+bool MainWindow::applyCameraRawParamsToSelectedClip(const cameraraw::CameraRawParams &params)
+{
+    if (!m_timeline)
+        return false;
+
+    int trackIdx = -1;
+    int clipIdx = -1;
+    if (!selectedVideoClipRef(trackIdx, clipIdx)) {
+        const auto tracks = m_timeline->videoTracks();
+        if (!tracks.isEmpty() && tracks.first() && !tracks.first()->clips().isEmpty()) {
+            trackIdx = 0;
+            clipIdx = 0;
+        } else {
+            return false;
+        }
+    }
+
+    if (!cameraraw::applyCameraRawToClip(m_timeline, trackIdx, clipIdx, params))
+        return false;
+
+    setWindowModified(true);
+    if (m_timeline)
+        m_timeline->update();
+    if (m_player)
+        m_player->seek(qRound(currentPlayheadSeconds() * 1000.0));
+    return true;
+}
+
+void MainWindow::openCameraRawPanel()
+{
+    if (!m_timeline)
+        return;
+
+    int trackIdx = -1;
+    int clipIdx = -1;
+    if (!selectedVideoClipRef(trackIdx, clipIdx)) {
+        const auto tracks = m_timeline->videoTracks();
+        if (!tracks.isEmpty() && tracks.first() && !tracks.first()->clips().isEmpty()) {
+            trackIdx = 0;
+            clipIdx = 0;
+        } else {
+            QMessageBox::information(this, QStringLiteral("Camera RAW 現像"),
+                                     QStringLiteral("対象となるビデオクリップを選択してください。"));
+            return;
+        }
+    }
+
+    const ClipInfo clip = m_timeline->videoTracks().at(trackIdx)->clips().at(clipIdx);
+    CameraRawPanel dlg(this);
+    dlg.setParams(clip.cameraRaw);
+    if (dlg.exec() == QDialog::Accepted) {
+        if (cameraraw::applyCameraRawToClip(m_timeline, trackIdx, clipIdx, dlg.params())) {
+            setWindowModified(true);
+            m_timeline->update();
+            if (m_player)
+                m_player->seek(qRound(currentPlayheadSeconds() * 1000.0));
+            statusBar()->showMessage(QStringLiteral("Camera RAW 現像設定を適用しました。"), 4000);
+        }
+    }
+}
+
+void MainWindow::openSurroundPannerDialog()
+{
+    SurroundPannerDialog dlg(this);
+    dlg.setParams(m_surroundPanParams);
+    dlg.setIncludeLfeInDownmix(m_surroundDownmixIncludeLfe);
+    if (dlg.exec() == QDialog::Accepted) {
+        m_surroundPanParams = dlg.params();
+        m_surroundDownmixIncludeLfe = dlg.includeLfeInDownmix();
+        setWindowModified(true);
+        statusBar()->showMessage(
+            QStringLiteral("5.1ch サラウンドパンを更新しました (X=%1, Y=%2, LFE=%3)")
+                .arg(m_surroundPanParams.panX, 0, 'f', 2)
+                .arg(m_surroundPanParams.panY, 0, 'f', 2)
+                .arg(m_surroundPanParams.lfeSend, 0, 'f', 2),
+            4000);
+    }
+}
+
+void MainWindow::openHardwareControllerDialog()
+{
+    HardwareControllerDialog dlg(&m_hwController, this);
+    dlg.exec();
+}
+
+void MainWindow::openExternalPluginHostDialog()
+{
+    ExternalPluginHostDialog dlg(&m_externalPluginHost, this);
+    dlg.exec();
 }

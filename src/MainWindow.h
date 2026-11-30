@@ -35,6 +35,10 @@ class PuppetPinTool;
 #include "AutoEdit.h"
 #include "ThemeManager.h"
 #include "MultiCam.h"
+#include "SurroundPanner.h"
+#include "HardwareController.h"
+#include "ExternalPluginHost.h"
+#include "color/CameraRawDevelop.h"
 #include "WorkspaceManager.h"  // WS-3: 名前付きワークスペース (ドックレイアウト) モデル SSOT
 #include "MotionTracker.h"
 #include "NoiseReduction.h"
@@ -360,6 +364,13 @@ public:
     int selectedVideoTrackIndex() const { return m_selectedVideoTrackIndex; }
     int selectedVideoClipIndexTracked() const { return m_selectedVideoClipIndexTracked; }
 
+    // Wave 51: Pro NLE GUI integration accessors (Camera RAW / 5.1ch / MIDI-HID / OFX-VST3)
+    bool applyCameraRawParamsToSelectedClip(const cameraraw::CameraRawParams &params);
+    surround::SurroundPanParams surroundPanParams() const { return m_surroundPanParams; }
+    void setSurroundPanParams(const surround::SurroundPanParams &p) { m_surroundPanParams = p; }
+    hwctrl::HardwareControllerRouter *hardwareControllerRouter() { return &m_hwController; }
+    extplugin::ExternalPluginHost *externalPluginHost() { return &m_externalPluginHost; }
+
 signals:
     void playheadSecondsChanged(double seconds);
 
@@ -513,6 +524,10 @@ private slots:
     void openVoiceOverDialog();
     void openTitlePresetDialog();
     void openMultiCamDialog();
+    void openCameraRawPanel();
+    void openSurroundPannerDialog();
+    void openHardwareControllerDialog();
+    void openExternalPluginHostDialog();
     void copyEffects();
     void pasteEffects();
     void pasteAttributes();
@@ -1418,6 +1433,13 @@ private:
     void toggleNodeCompositingMode(bool on);
     void onNodeGraphChanged();
     void onNodeSelected(int id);
+
+    // Wave 51: Pro NLE engine state owned by MainWindow
+    void setupHardwareController();
+    surround::SurroundPanParams m_surroundPanParams;
+    bool m_surroundDownmixIncludeLfe = false;
+    hwctrl::HardwareControllerRouter m_hwController;
+    extplugin::ExternalPluginHost m_externalPluginHost;
 };
 
 class QComboBox;
