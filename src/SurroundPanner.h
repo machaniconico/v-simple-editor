@@ -1,8 +1,12 @@
 #pragma once
 
 #include <QJsonObject>
+#include <QMap>
 #include <QString>
+#include <QVector>
 #include <array>
+#include <utility>
+#include <vector>
 
 namespace surround {
 
@@ -53,5 +57,35 @@ void downmix51ToStereo(const float *interleaved51In, float *interleavedStereoOut
 // Writes a valid 6-channel WAVE_FORMAT_EXTENSIBLE (channel mask 0x3F = 5.1) 16-bit PCM WAV file.
 bool writeWav51(const QString &wavPath, const float *interleaved51, int numFrames,
                 int sampleRate = 48000, QString *errorOut = nullptr);
+
+// Wave 52: Per-track 5.1ch surround project state (sparse JSON persistence).
+struct SurroundProjectState {
+    QMap<int, SurroundPanParams> trackParams;
+    bool includeLfeInDownmix = false;
+    bool exportSurround51 = false;
+
+    bool isDefault() const;
+    bool operator==(const SurroundProjectState &o) const;
+    bool operator!=(const SurroundProjectState &o) const { return !(*this == o); }
+
+    SurroundPanParams paramsForTrack(int trackIdx) const;
+    void setTrackParams(int trackIdx, const SurroundPanParams &params);
+
+    QJsonObject toJson() const;
+    static SurroundProjectState fromJson(const QJsonObject &obj);
+};
+
+// Equivalent stereo downmix gains (L, R) for real-time BS.775 monitoring.
+// Strict (1.0, 1.0) no-op when `params.isDefault()`.
+std::pair<double, double> computeStereoDownmixGains(const SurroundPanParams &params,
+                                                    bool includeLfe = false);
+
+// Mixes multiple interleaved-stereo track buffers into a single 6-channel 5.1 WAV
+// using per-track SurroundPanParams from `state`.
+bool renderMultiTrack51Wav(const QString &wavPath,
+                           const QVector<std::pair<int, std::vector<float>>> &trackStereoBuffers,
+                           const SurroundProjectState &state,
+                           int sampleRate = 48000,
+                           QString *errorOut = nullptr);
 
 } // namespace surround

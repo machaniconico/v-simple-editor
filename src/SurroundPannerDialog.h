@@ -5,6 +5,7 @@
 #include "SurroundPanner.h"
 
 class QCheckBox;
+class QComboBox;
 class QDoubleSpinBox;
 class QLabel;
 class QProgressBar;
@@ -23,6 +24,13 @@ public:
     bool includeLfeInDownmix() const;
     void setIncludeLfeInDownmix(bool include);
 
+    // Wave 52: Per-track surround state editing
+    void setTrackCount(int trackCount);
+    void setProjectState(const surround::SurroundProjectState &state);
+    surround::SurroundProjectState projectState() const;
+    void selectTrack(int trackIndex);
+    int currentTrackIndex() const { return m_currentTrack; }
+
     // Generates a short 440Hz test sine panned with current params and writes 5.1ch WAV.
     bool exportTestWav51(const QString &wavPath, QString *errorOut = nullptr) const;
 
@@ -30,6 +38,7 @@ signals:
     void paramsChanged(const surround::SurroundPanParams &params);
 
 private slots:
+    void onTrackChanged(int comboIndex);
     void onSpinChanged();
     void onPadChanged(double panX, double panY);
     void onReset();
@@ -39,6 +48,10 @@ private:
     void updateGainMeters();
 
     bool m_updating = false;
+    int m_currentTrack = 0;
+    surround::SurroundProjectState m_state;
+    QComboBox *m_trackCombo = nullptr;
+    QCheckBox *m_export51Check = nullptr;
     SurroundPadWidget *m_pad = nullptr;
     QDoubleSpinBox *m_panXSpin = nullptr;
     QDoubleSpinBox *m_panYSpin = nullptr;

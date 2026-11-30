@@ -10529,6 +10529,9 @@ void MainWindow::populateProjectData(ProjectData &data)
     // AB-5: オーディオ バス ルーティング (バス/サブミックス/AUX) を保存。
     data.audioBusRouting = m_audioBusRouting;
 
+    // Wave 52: 5.1ch サラウンドパン状態を保存。
+    data.surroundState = m_surroundState;
+
     // AC-4: ACES カラーマネジメント パイプライン設定を保存。
     data.acesPipeline = m_acesPipeline;
 
@@ -10883,6 +10886,9 @@ void MainWindow::applyLoadedProjectData(const ProjectData &loadedData,
         m_audioBusPanel->setRouting(&m_audioBusRouting);
         m_audioBusPanel->refresh();
     }
+
+    // Wave 52: 5.1ch サラウンドパン状態を復元し AudioMixer へ反映。
+    setSurroundProjectState(data.surroundState);
 
     // AC-4: ACES カラーマネジメント パイプライン設定を復元 (SSOT)。
     // ダイアログを次に開いたときにこの状態が初期値となる。
@@ -24299,20 +24305,40 @@ void MainWindow::openCameraRawPanel()
     }
 }
 
+void MainWindow::setSurroundPanParams(const surround::SurroundPanParams &p)
+{
+    m_surroundState.setTrackParams(0, p);
+    if (auto *mixer = m_player ? m_player->audioMixer() : nullptr)
+        mixer->setSurroundState(m_surroundState);
+    if (m_timeline && m_timeline->audioMixer())
+        m_timeline->audioMixer()->setSurroundState(m_surroundState);
+}
+
+void MainWindow::setSurroundProjectState(const surround::SurroundProjectState &state)
+{
+    m_surroundState = state;
+    if (auto *mixer = m_player ? m_player->audioMixer() : nullptr)
+        mixer->setSurroundState(m_surroundState);
+    if (m_timeline && m_timeline->audioMixer())
+        m_timeline->audioMixer()->setSurroundState(m_surroundState);
+}
+
 void MainWindow::openSurroundPannerDialog()
 {
     SurroundPannerDialog dlg(this);
-    dlg.setParams(m_surroundPanParams);
-    dlg.setIncludeLfeInDownmix(m_surroundDownmixIncludeLfe);
+    const int audioTracks = m_timeline ? qMax(1, m_timeline->audioTrackCount()) : 2;
+    dlg.setTrackCount(audioTracks);
+    dlg.setProjectState(m_surroundState);
     if (dlg.exec() == QDialog::Accepted) {
-        m_surroundPanParams = dlg.params();
-        m_surroundDownmixIncludeLfe = dlg.includeLfeInDownmix();
+        setSurroundProjectState(dlg.projectState());
         setWindowModified(true);
+        const auto p0 = m_surroundState.paramsForTrack(dlg.currentTrackIndex());
         statusBar()->showMessage(
-            QStringLiteral("5.1ch サラウンドパンを更新しました (X=%1, Y=%2, LFE=%3)")
-                .arg(m_surroundPanParams.panX, 0, 'f', 2)
-                .arg(m_surroundPanParams.panY, 0, 'f', 2)
-                .arg(m_surroundPanParams.lfeSend, 0, 'f', 2),
+            QStringLiteral("5.1ch サラウンドパンを更新しました (A%1: X=%2, Y=%3, LFE=%4)")
+                .arg(dlg.currentTrackIndex() + 1)
+                .arg(p0.panX, 0, 'f', 2)
+                .arg(p0.panY, 0, 'f', 2)
+                .arg(p0.lfeSend, 0, 'f', 2),
             4000);
     }
 }

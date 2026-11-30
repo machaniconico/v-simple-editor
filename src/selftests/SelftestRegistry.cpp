@@ -211,6 +211,7 @@ int runCameraRawSelftest();
 int runSurroundControllerSelftest();
 int runExternalPluginHostSelftest();
 int runWave51GuiIntegrationSelftest();
+int runWave52SurroundProductionSelftest();
 int runLoudnessExportWireSelftest();
 int runLoudnessPersistSelftest();
 int runLoudnessSelftest();
@@ -1035,6 +1036,8 @@ const ArgvSelftestEntry kArgvSelftests[] = {
       "Wave 50 External Plugin Host (OpenFX 1.4 C ABI & VST3 dynamic loader): PluginRegistry bridge, OFX lifecycle, VST3 DSP+bypass, bad-binary isolation & blacklist persistence (8 gates)" },
     { "wave51-gui-integration", "VEDITOR_WAVE51_GUI_INTEGRATION_SELFTEST", runWave51GuiIntegrationSelftest, true,
       "Wave 51 Pro NLE MainWindow GUI Integration: Camera RAW panel + Undo, 5.1ch SurroundPannerDialog + WAV export, HardwareControllerDialog presets & MIDI Learn, ExternalPluginHostDialog scan & blacklist UI (8 gates)" },
+    { "wave52-surround-production", "VEDITOR_WAVE52_SURROUND_PRODUCTION_SELFTEST", runWave52SurroundProductionSelftest, true,
+      "Wave 52 5.1ch Surround Production Pipeline: per-track SurroundProjectState sparse .veditor JSON, BS.775 AudioMixer real-time monitoring, multi-track 6ch WAV mix, per-track dialog UI & buildMixPlan snapshot (8 gates)" },
     { "gpu-composite-flag", "VEDITOR_GPU_COMPOSITE_FLAG_SELFTEST", runGpuCompositeFlagSelftest, false,
       "GPU合成フラグ解決(env OR settings)の純粋リゾルバ検証" },
     { "gpu-composite-math", "VEDITOR_GPU_COMPOSITE_MATH_SELFTEST", runGpuCompositeMathSelftest, false,

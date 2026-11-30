@@ -452,6 +452,7 @@ audioexport::MixPlan audioexport::buildMixPlan(Timeline *timeline, AudioMixer *m
     if (mixer) {
         plan.masterChain = mixer->masterChain();
         const audiobus::AudioBusRouting routing = mixer->busRouting();
+        plan.surroundState = mixer->surroundState();
         for (int track = 0; track < timeline->audioTracks().size(); ++track) {
             const trackfx::Chain chain = mixer->trackChain(track);
             plan.trackChains.insert(track, chain);

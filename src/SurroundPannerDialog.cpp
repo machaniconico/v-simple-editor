@@ -1,6 +1,7 @@
 #include "SurroundPannerDialog.h"
 
 #include <QCheckBox>
+#include <QComboBox>
 #include <QDialogButtonBox>
 #include <QDoubleSpinBox>
 #include <QFileDialog>
@@ -125,6 +126,18 @@ SurroundPannerDialog::SurroundPannerDialog(QWidget *parent)
     setMinimumWidth(520);
 
     auto *root = new QVBoxLayout(this);
+
+    auto *trackRow = new QHBoxLayout();
+    trackRow->addWidget(new QLabel(QStringLiteral("対象オーディオトラック:"), this));
+    m_trackCombo = new QComboBox(this);
+    m_trackCombo->setObjectName(QStringLiteral("surround_track_combo"));
+    trackRow->addWidget(m_trackCombo);
+    m_export51Check = new QCheckBox(QStringLiteral("5.1ch (6ch) 書き出しを有効化"), this);
+    m_export51Check->setObjectName(QStringLiteral("surround_export51_check"));
+    trackRow->addWidget(m_export51Check);
+    trackRow->addStretch();
+    root->addLayout(trackRow);
+
     auto *topRow = new QHBoxLayout();
 
     m_pad = new SurroundPadWidget(this);
@@ -199,6 +212,8 @@ SurroundPannerDialog::SurroundPannerDialog(QWidget *parent)
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
     root->addWidget(buttons);
 
+    connect(m_trackCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
+            this, &SurroundPannerDialog::onTrackChanged);
     connect(m_pad, &SurroundPadWidget::panEdited, this, &SurroundPannerDialog::onPadChanged);
     connect(m_panXSpin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, &SurroundPannerDialog::onSpinChanged);
     connect(m_panYSpin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, &SurroundPannerDialog::onSpinChanged);
@@ -210,7 +225,56 @@ SurroundPannerDialog::SurroundPannerDialog(QWidget *parent)
     connect(buttons, &QDialogButtonBox::accepted, this, &QDialog::accept);
     connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
 
+    setTrackCount(2);
     setParams(surround::SurroundPanParams{});
+}
+
+void SurroundPannerDialog::setTrackCount(int trackCount)
+{
+    const int count = qMax(1, trackCount);
+    m_updating = true;
+    m_trackCombo->clear();
+    for (int i = 0; i < count; ++i)
+        m_trackCombo->addItem(QStringLiteral("A%1").arg(i + 1), i);
+    m_currentTrack = qBound(0, m_currentTrack, count - 1);
+    m_trackCombo->setCurrentIndex(m_currentTrack);
+    m_updating = false;
+}
+
+void SurroundPannerDialog::setProjectState(const surround::SurroundProjectState &state)
+{
+    m_state = state;
+    setIncludeLfeInDownmix(state.includeLfeInDownmix);
+    if (m_export51Check)
+        m_export51Check->setChecked(state.exportSurround51);
+    setParams(m_state.paramsForTrack(m_currentTrack));
+}
+
+surround::SurroundProjectState SurroundPannerDialog::projectState() const
+{
+    surround::SurroundProjectState st = m_state;
+    st.setTrackParams(m_currentTrack, params());
+    st.includeLfeInDownmix = includeLfeInDownmix();
+    st.exportSurround51 = m_export51Check && m_export51Check->isChecked();
+    return st;
+}
+
+void SurroundPannerDialog::selectTrack(int trackIndex)
+{
+    if (!m_trackCombo)
+        return;
+    if (trackIndex >= m_trackCombo->count())
+        setTrackCount(trackIndex + 1);
+    m_trackCombo->setCurrentIndex(qBound(0, trackIndex, m_trackCombo->count() - 1));
+}
+
+void SurroundPannerDialog::onTrackChanged(int comboIndex)
+{
+    if (m_updating || comboIndex < 0)
+        return;
+    m_state.setTrackParams(m_currentTrack, params());
+    m_currentTrack = comboIndex;
+    setParams(m_state.paramsForTrack(m_currentTrack));
 }
 
 void SurroundPannerDialog::setParams(const surround::SurroundPanParams &p)

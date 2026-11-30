@@ -75,6 +75,8 @@ struct MixPlan {
     // Track mute reaches the export as PlaybackEntry::audioMuted (skipped in buildMixPlan);
     // track solo is applied in buildMixPlan (trackAudible: any solo -> only soloed tracks sound).
     QMap<int, audiobus::RouteGains> routeGains;
+    // Wave 52: per-track 5.1ch surround state snapshot from AudioMixer.
+    surround::SurroundProjectState surroundState;
     bool useTrackFx = false;
     trackfx::Chain masterChain;
     bool useMasterEq = false;

@@ -21,6 +21,7 @@
 #include "AudioEQ.h"
 #include "AudioTrackFx.h"
 #include "AudioBusRouting.h"
+#include "SurroundPanner.h"
 
 // AudioMixer — sums up to MAX_AUDIO_TRACKS independent FFmpeg-decoded
 // audio streams into a single 48 kHz s16 stereo output via QAudioSink in
@@ -191,6 +192,12 @@ public:
     // the mix is bit-identical to the pre-AB-4 path (identity guarantee).
     void setBusRouting(const audiobus::AudioBusRouting &r);
     audiobus::AudioBusRouting busRouting() const;
+
+    // Wave 52: Per-track 5.1ch surround panning + BS.775 stereo monitoring.
+    void setTrackSurroundPan(int trackIdx, const surround::SurroundPanParams &params);
+    surround::SurroundPanParams trackSurroundPan(int trackIdx) const;
+    void setSurroundState(const surround::SurroundProjectState &state);
+    surround::SurroundProjectState surroundState() const;
 
     // Per-track realtime EQ (3-band biquad, applied before effectiveGain).
     void setTrackEqConfig(int trackIdx, const AudioEQConfig &cfg);
@@ -427,6 +434,7 @@ public:
         bool solo = false;
         double gain = 1.0;
         double pan = 0.0;            // track balance, see setTrackPan
+        surround::SurroundPanParams surroundPan; // Wave 52: 5.1ch surround pan
         double effectiveGain = 1.0;  // gain * mute factor * solo factor
         bool eqEnabled = false;
         AudioEQConfig eq;
@@ -622,6 +630,7 @@ private:
     // constructed = no buses, no assignments → resolveTrackToMasterGain
     // returns 1.0 for every track, so the mix path is unchanged (identity).
     audiobus::AudioBusRouting m_busRouting;
+    surround::SurroundProjectState m_surroundState;
 
     // Master loudness normalizer state. Atomics are touched from the GUI
     // thread (setters) and the audio worker thread (readData). The mutable
