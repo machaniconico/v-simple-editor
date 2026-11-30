@@ -686,9 +686,9 @@ OfxFullEffectPluginAdapter::OfxFullEffectPluginAdapter(
             up->dvals[0] = defVal;
         propGetDouble(&up->props, kOfxParamPropMin, 0, &minVal);
         propGetDouble(&up->props, kOfxParamPropMax, 0, &maxVal);
-        def.defaultVal = up->dvals[0];
-        def.minVal = minVal;
-        def.maxVal = maxVal;
+        def.defaultValue = up->dvals[0];
+        def.min = minVal;
+        def.max = maxVal;
         m_paramDefs.append(def);
     }
 

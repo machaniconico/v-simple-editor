@@ -195,7 +195,7 @@ int runWave57OfxFullHostSelftest()
         const bool hasGainParam = adapter.isLoaded()
                                && adapter.parameterDefs().size() == 1
                                && adapter.parameterDefs()[0].name == QLatin1String("gain")
-                               && std::abs(adapter.parameterDefs()[0].defaultVal - 1.5) < 1e-6;
+                               && std::abs(adapter.parameterDefs()[0].defaultValue - 1.5) < 1e-6;
         gate("G3_OfxParameterSuiteAndDefs", hasGainParam,
              QStringLiteral("loaded=%1 params=%2").arg(adapter.isLoaded()).arg(adapter.parameterDefs().size()));
     }
