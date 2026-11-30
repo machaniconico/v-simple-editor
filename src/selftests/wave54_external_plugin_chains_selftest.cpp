@@ -148,36 +148,44 @@ int runWave54ExternalPluginChainsSelftest()
         extplugin::ExternalPluginHost host;
         auto ofx = host.registerInProcessOfxPlugin(&g_wave54OfxPlugin, QStringLiteral("Wave54AddRed"), {}, true);
 
-        QTemporaryDir tmp;
-        const QString imgPath = tmp.filePath(QStringLiteral("ofx_source.png"));
-        QImage src(32, 32, QImage::Format_RGBA8888);
-        src.fill(QColor(80, 100, 120, 255));
-        src.save(imgPath);
+        const QSize canvas(32, 32);
+        const QString clipKey = QStringLiteral("wave54_ofx_solid_clip");
+        Shape s;
+        s.type = ShapeType::Rectangle;
+        s.position = QPointF(canvas.width() * 0.5, canvas.height() * 0.5);
+        s.properties.size = QSizeF(canvas.width(), canvas.height());
+        s.fill.enabled = true;
+        s.fill.color = QColor(80, 100, 120, 255);
+        s.stroke.enabled = false;
 
         Timeline tl;
+        tl.setProjectOutputConfig(canvas.width(), canvas.height(), true, 30.0);
         ClipInfo clip;
-        clip.filePath = imgPath;
+        clip.filePath = clipKey;
         clip.inPoint = 0.0;
         clip.outPoint = 2.0;
         clip.duration = 2.0;
+        clip.speed = 1.0;
+        clip.shapes.append(s);
         tl.videoTracks().first()->addClip(clip);
 
         // Baseline (no OFX slot)
-        const QImage base = tlrender::renderFrameAt(&tl, 500000, QSize(32, 32));
-        const QColor basePx = base.pixelColor(16, 16);
+        const QImage base = tlrender::renderFrameAt(&tl, 500000, canvas);
+        const QColor basePx = base.isNull() ? QColor() : base.pixelColor(16, 16);
 
         // Active OFX slot (+60 red)
-        mgr.addOfxSlot(imgPath, {QStringLiteral("Wave54AddRed"), {60.0}, true});
-        const QImage fx = tlrender::renderFrameAt(&tl, 500000, QSize(32, 32));
-        const QColor fxPx = fx.pixelColor(16, 16);
+        mgr.addOfxSlot(clipKey, {QStringLiteral("Wave54AddRed"), {60.0}, true});
+        const QImage fx = tlrender::renderFrameAt(&tl, 500000, canvas);
+        const QColor fxPx = fx.isNull() ? QColor() : fx.pixelColor(16, 16);
 
         // Disabled OFX slot -> strict bypass
-        mgr.clearOfxSlots(imgPath);
-        mgr.addOfxSlot(imgPath, {QStringLiteral("Wave54AddRed"), {60.0}, false});
-        const QImage bypass = tlrender::renderFrameAt(&tl, 500000, QSize(32, 32));
-        const QColor bypassPx = bypass.pixelColor(16, 16);
+        mgr.clearOfxSlots(clipKey);
+        mgr.addOfxSlot(clipKey, {QStringLiteral("Wave54AddRed"), {60.0}, false});
+        const QImage bypass = tlrender::renderFrameAt(&tl, 500000, canvas);
+        const QColor bypassPx = bypass.isNull() ? QColor() : bypass.pixelColor(16, 16);
 
         const bool ok = (ofx != nullptr)
+                     && !base.isNull() && !fx.isNull() && !bypass.isNull()
                      && (basePx.red() == 80)
                      && (fxPx.red() == 140) && (fxPx.green() == 100) && (fxPx.blue() == 120)
                      && (bypassPx == basePx);
