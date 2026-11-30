@@ -6561,7 +6561,7 @@ void McpEditorTools::registerWriteTools()
         [this](const QString &n, ToolHandler h) { return guardedWrite(n, std::move(h)); });
 
     // Wave 70: Diagnostics & Pro Automation MCP tools (4 tools -> 76 total)
-    auto registerWave70Tools = [](MainWindow *win, McpToolRegistry *reg) {
+    auto registerWave70Tools = [](MainWindow *win, McpToolRegistry *reg, const std::function<Timeline*()> &getTl) {
         // 1. get_gpu_pipeline_info
         reg->registerTool({
             QStringLiteral("get_gpu_pipeline_info"),
@@ -6678,11 +6678,11 @@ void McpEditorTools::registerWriteTools()
             QStringLiteral("audit_project_health"),
             QStringLiteral("書き出し前ヘルス監査を実行し、オフライン素材・不正クリップ長・LUT 欠落・未読込 OFX/VST3・5.1ch LFE 過負荷・DNG RAW 未設定・ショートカット衝突をレポートする。"),
             schemaWithRequired(QJsonObject{}, {}),
-            [win](const QJsonObject &, QString *err) -> QJsonObject {
+            [win, getTl](const QJsonObject &, QString *err) -> QJsonObject {
                 if (!win)
                     return setError(err, QStringLiteral("MainWindow unavailable")), QJsonObject();
                 const auto rep = health::auditProjectHealth(
-                    win->timeline(),
+                    getTl(),
                     win->surroundProjectState(),
                     extplugin::ExternalPluginChainManager::instance().state(),
                     win);
@@ -6692,7 +6692,7 @@ void McpEditorTools::registerWriteTools()
             }
         });
     };
-    registerWave70Tools(m_window, m_registry);
+    registerWave70Tools(m_window, m_registry, [this]() { return timeline(); });
 }
 
 } // namespace mcp
