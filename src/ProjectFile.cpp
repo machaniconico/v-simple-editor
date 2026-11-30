@@ -1,4 +1,5 @@
 #include "ProjectFile.h"
+#include "ExternalPluginChain.h"
 #include "ClipGeometry.h"
 #include "PuppetEngine.h"
 #include "AudioMixer.h"
@@ -1065,6 +1066,13 @@ QJsonDocument ProjectFile::buildProjectDocument(const ProjectData &data)
     if (!data.surroundState.isDefault())
         root["surround"] = data.surroundState.toJson();
 
+    // Wave 54: 外部プラグイン (OFX/VST3) チェーン永続化 (既定時は省略)
+    {
+        const auto extState = extplugin::ExternalPluginChainManager::instance().state();
+        if (!extState.isDefault())
+            root["externalPlugins"] = extState.toJson();
+    }
+
     return QJsonDocument(root);
 }
 
@@ -1537,6 +1545,10 @@ bool ProjectFile::readProjectBytes(const QByteArray &json, ProjectData &data, QS
 
     // Wave 52: 5.1ch サラウンドパン状態永続化 (キー欠落時は既定)
     data.surroundState = surround::SurroundProjectState::fromJson(root.value("surround").toObject());
+
+    // Wave 54: 外部プラグイン (OFX/VST3) チェーン復元 (キー欠落時は既定リセット)
+    extplugin::ExternalPluginChainManager::instance().setState(
+        extplugin::ExternalPluginProjectState::fromJson(root.value("externalPlugins").toObject()));
 
     return true;
 }

@@ -24,6 +24,13 @@ public:
     int discoveredRowCount() const;
     int blacklistRowCount() const;
 
+    // Wave 54: Production OFX/VST3 chain management
+    bool assignOfxToClip(const QString &clipKey, const QString &pluginName,
+                         const QVector<double> &params = {});
+    bool assignVst3ToTrack(int trackIdx, const QString &pluginId, const QString &pluginName,
+                           const QVector<double> &params = {});
+    int activeChainCount() const;
+
     void refreshUi();
 
 private slots:
@@ -32,11 +39,14 @@ private slots:
     void onClearBlacklist();
     void onSaveBlacklist();
     void onLoadBlacklist();
+    void onAssignSelectedPlugin();
+    void onClearAllChains();
 
 private:
     extplugin::ExternalPluginHost *m_host = nullptr;
     QLineEdit *m_dirEdit = nullptr;
     QLabel *m_summaryLabel = nullptr;
+    QLabel *m_chainStatusLabel = nullptr;
     QTableWidget *m_pluginsTable = nullptr;
     QListWidget *m_blacklistList = nullptr;
 };

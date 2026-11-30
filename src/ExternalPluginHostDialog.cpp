@@ -1,4 +1,5 @@
 #include "ExternalPluginHostDialog.h"
+#include "ExternalPluginChain.h"
 
 #include <QDialogButtonBox>
 #include <QFileDialog>
@@ -43,6 +44,19 @@ ExternalPluginHostDialog::ExternalPluginHostDialog(extplugin::ExternalPluginHost
     m_summaryLabel->setObjectName(QStringLiteral("extplugin_summary_label"));
     root->addWidget(m_summaryLabel);
 
+    // Wave 54: Active production chain bar (OFX clips & VST3 tracks)
+    auto *chainRow = new QHBoxLayout();
+    m_chainStatusLabel = new QLabel(this);
+    m_chainStatusLabel->setObjectName(QStringLiteral("extplugin_chain_status"));
+    auto *assignBtn = new QPushButton(QStringLiteral("選択プラグインを本番チェーンへ追加"), this);
+    assignBtn->setObjectName(QStringLiteral("extplugin_assign_chain_btn"));
+    auto *clearChainBtn = new QPushButton(QStringLiteral("チェーンをクリア"), this);
+    clearChainBtn->setObjectName(QStringLiteral("extplugin_clear_chain_btn"));
+    chainRow->addWidget(m_chainStatusLabel, 1);
+    chainRow->addWidget(assignBtn);
+    chainRow->addWidget(clearChainBtn);
+    root->addLayout(chainRow);
+
     // Discovered plugins table
     auto *pluginsBox = new QGroupBox(QStringLiteral("検出済みプラグイン"), this);
     auto *pluginsLayout = new QVBoxLayout(pluginsBox);
@@ -86,6 +100,8 @@ ExternalPluginHostDialog::ExternalPluginHostDialog(extplugin::ExternalPluginHost
 
     connect(browseBtn, &QPushButton::clicked, this, &ExternalPluginHostDialog::onBrowseDir);
     connect(scanBtn, &QPushButton::clicked, this, &ExternalPluginHostDialog::onScanClicked);
+    connect(assignBtn, &QPushButton::clicked, this, &ExternalPluginHostDialog::onAssignSelectedPlugin);
+    connect(clearChainBtn, &QPushButton::clicked, this, &ExternalPluginHostDialog::onClearAllChains);
     connect(clearBlBtn, &QPushButton::clicked, this, &ExternalPluginHostDialog::onClearBlacklist);
     connect(saveBlBtn, &QPushButton::clicked, this, &ExternalPluginHostDialog::onSaveBlacklist);
     connect(loadBlBtn, &QPushButton::clicked, this, &ExternalPluginHostDialog::onLoadBlacklist);
@@ -173,6 +189,77 @@ void ExternalPluginHostDialog::refreshUi()
             .arg(plugins.size())
             .arg(loadedCount)
             .arg(bl.size()));
+
+    if (m_chainStatusLabel) {
+        const auto st = extplugin::ExternalPluginChainManager::instance().state();
+        int ofxCount = 0;
+        for (const auto &v : st.ofxClipChains) ofxCount += v.size();
+        int vstCount = 0;
+        for (const auto &v : st.vst3TrackChains) vstCount += v.size();
+        m_chainStatusLabel->setText(
+            QStringLiteral("本番チェーン: OpenFX %1 スロット / VST3 %2 スロット")
+                .arg(ofxCount).arg(vstCount));
+    }
+}
+
+bool ExternalPluginHostDialog::assignOfxToClip(const QString &clipKey, const QString &pluginName,
+                                               const QVector<double> &params)
+{
+    if (clipKey.isEmpty() || pluginName.isEmpty())
+        return false;
+    extplugin::OfxClipPluginSlot slot;
+    slot.pluginName = pluginName;
+    slot.params = params;
+    slot.enabled = true;
+    extplugin::ExternalPluginChainManager::instance().addOfxSlot(clipKey, slot);
+    refreshUi();
+    return true;
+}
+
+bool ExternalPluginHostDialog::assignVst3ToTrack(int trackIdx, const QString &pluginId,
+                                                 const QString &pluginName,
+                                                 const QVector<double> &params)
+{
+    if (trackIdx < 0 || pluginId.isEmpty())
+        return false;
+    extplugin::Vst3TrackPluginSlot slot;
+    slot.pluginId = pluginId;
+    slot.pluginName = pluginName;
+    slot.params = params;
+    slot.enabled = true;
+    extplugin::ExternalPluginChainManager::instance().addVst3Slot(trackIdx, slot);
+    refreshUi();
+    return true;
+}
+
+int ExternalPluginHostDialog::activeChainCount() const
+{
+    const auto st = extplugin::ExternalPluginChainManager::instance().state();
+    int total = 0;
+    for (const auto &v : st.ofxClipChains) total += v.size();
+    for (const auto &v : st.vst3TrackChains) total += v.size();
+    return total;
+}
+
+void ExternalPluginHostDialog::onAssignSelectedPlugin()
+{
+    if (!m_pluginsTable || m_pluginsTable->currentRow() < 0)
+        return;
+    const int row = m_pluginsTable->currentRow();
+    const QString fmt = m_pluginsTable->item(row, 0) ? m_pluginsTable->item(row, 0)->text() : QString();
+    const QString name = m_pluginsTable->item(row, 1) ? m_pluginsTable->item(row, 1)->text() : QString();
+    const QString id = m_pluginsTable->item(row, 2) ? m_pluginsTable->item(row, 2)->text() : QString();
+    if (fmt == QLatin1String("OpenFX")) {
+        assignOfxToClip(QStringLiteral("default_clip"), name);
+    } else if (fmt == QLatin1String("VST3")) {
+        assignVst3ToTrack(0, id, name);
+    }
+}
+
+void ExternalPluginHostDialog::onClearAllChains()
+{
+    extplugin::ExternalPluginChainManager::instance().setState(extplugin::ExternalPluginProjectState{});
+    refreshUi();
 }
 
 void ExternalPluginHostDialog::onBrowseDir()
