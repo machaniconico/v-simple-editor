@@ -374,6 +374,41 @@ struct GpuShaderPipeline::Impl {
     ComPtr<ID3D11Texture3D> lutTex;
     ComPtr<ID3D11ShaderResourceView> lutSrv;
 
+    // Reusable staging & scratch textures to prevent per-frame D3D11 deferred-free spikes
+    mutable QSize cachedStagingSize;
+    mutable ComPtr<ID3D11Texture2D> cachedStagingTex;
+    mutable QSize cachedGradeSize;
+    mutable ComPtr<ID3D11Texture2D> cachedSrcTex;
+    mutable ComPtr<ID3D11ShaderResourceView> cachedSrcSrv;
+    mutable ComPtr<ID3D11Texture2D> cachedDstTex;
+    mutable ComPtr<ID3D11UnorderedAccessView> cachedDstUav;
+
+    bool ensureGradeTextures(const QImage &rgba) const
+    {
+        const QSize sz = rgba.size();
+        if (cachedGradeSize != sz || !cachedSrcTex || !cachedDstTex) {
+            cachedSrcTex.Reset(); cachedSrcSrv.Reset();
+            cachedDstTex.Reset(); cachedDstUav.Reset();
+            D3D11_TEXTURE2D_DESC sDesc{};
+            sDesc.Width = static_cast<UINT>(sz.width());
+            sDesc.Height = static_cast<UINT>(sz.height());
+            sDesc.MipLevels = 1; sDesc.ArraySize = 1;
+            sDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            sDesc.SampleDesc.Count = 1;
+            sDesc.Usage = D3D11_USAGE_DEFAULT;
+            sDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            if (FAILED(device->CreateTexture2D(&sDesc, nullptr, cachedSrcTex.GetAddressOf()))
+                || FAILED(device->CreateShaderResourceView(cachedSrcTex.Get(), nullptr, cachedSrcSrv.GetAddressOf())))
+                return false;
+            if (!createOutputTexture2D(sz.width(), sz.height(), cachedDstTex, cachedDstUav))
+                return false;
+            cachedGradeSize = sz;
+        }
+        context->UpdateSubresource(cachedSrcTex.Get(), 0, nullptr,
+                                   rgba.constBits(), static_cast<UINT>(rgba.bytesPerLine()), 0);
+        return true;
+    }
+
     bool createTexture2D(const QImage &rgba, ComPtr<ID3D11Texture2D> &tex,
                          ComPtr<ID3D11ShaderResourceView> &srv) const
     {
@@ -423,23 +458,26 @@ struct GpuShaderPipeline::Impl {
 
     QImage readbackTexture2D(ID3D11Texture2D *tex, int w, int h) const
     {
-        D3D11_TEXTURE2D_DESC desc{};
-        desc.Width = static_cast<UINT>(w);
-        desc.Height = static_cast<UINT>(h);
-        desc.MipLevels = 1;
-        desc.ArraySize = 1;
-        desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-        desc.SampleDesc.Count = 1;
-        desc.Usage = D3D11_USAGE_STAGING;
-        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-
-        ComPtr<ID3D11Texture2D> staging;
-        if (FAILED(device->CreateTexture2D(&desc, nullptr, staging.GetAddressOf())))
-            return {};
-        context->CopyResource(staging.Get(), tex);
+        const QSize sz(w, h);
+        if (cachedStagingSize != sz || !cachedStagingTex) {
+            cachedStagingTex.Reset();
+            D3D11_TEXTURE2D_DESC desc{};
+            desc.Width = static_cast<UINT>(w);
+            desc.Height = static_cast<UINT>(h);
+            desc.MipLevels = 1;
+            desc.ArraySize = 1;
+            desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            desc.SampleDesc.Count = 1;
+            desc.Usage = D3D11_USAGE_STAGING;
+            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            if (FAILED(device->CreateTexture2D(&desc, nullptr, cachedStagingTex.GetAddressOf())))
+                return {};
+            cachedStagingSize = sz;
+        }
+        context->CopyResource(cachedStagingTex.Get(), tex);
 
         D3D11_MAPPED_SUBRESOURCE mapped{};
-        if (FAILED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)))
+        if (FAILED(context->Map(cachedStagingTex.Get(), 0, D3D11_MAP_READ, 0, &mapped)))
             return {};
 
         QImage out(w, h, QImage::Format_RGBA8888);
@@ -449,7 +487,7 @@ struct GpuShaderPipeline::Impl {
                         static_cast<const uint8_t *>(mapped.pData) + y * mapped.RowPitch,
                         static_cast<size_t>(rowBytes));
         }
-        context->Unmap(staging.Get(), 0);
+        context->Unmap(cachedStagingTex.Get(), 0);
         return out;
     }
 
@@ -694,17 +732,14 @@ QImage GpuShaderPipeline::processGrade(const QImage &src, const GpuGradeParams &
     QElapsedTimer timer;
     timer.start();
 
-    ComPtr<ID3D11Texture2D> srcTex, dstTex;
-    ComPtr<ID3D11ShaderResourceView> srcSrv;
-    ComPtr<ID3D11UnorderedAccessView> dstUav;
-    if (!m_impl->createTexture2D(rgba, srcTex, srcSrv)
-        || !m_impl->createOutputTexture2D(rgba.width(), rgba.height(), dstTex, dstUav)) {
+    if (!m_impl->ensureGradeTextures(rgba)) {
         if (errorOut) *errorOut = QStringLiteral("Failed to allocate GPU textures");
         return {};
     }
 
-    m_impl->dispatchGradePass(srcSrv.Get(), dstUav.Get(), rgba.width(), rgba.height(), params);
-    QImage out = m_impl->readbackTexture2D(dstTex.Get(), rgba.width(), rgba.height());
+    m_impl->dispatchGradePass(m_impl->cachedSrcSrv.Get(), m_impl->cachedDstUav.Get(),
+                              rgba.width(), rgba.height(), params);
+    QImage out = m_impl->readbackTexture2D(m_impl->cachedDstTex.Get(), rgba.width(), rgba.height());
     if (gpuMsOut)
         *gpuMsOut = static_cast<double>(timer.nsecsElapsed()) / 1e6;
     return out;
