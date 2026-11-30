@@ -46,19 +46,30 @@ int runWave80RealHwProbeSelftest()
         ++passed;
     }
 
-    // G3: Safe probe of real installed VST3 bundle (if any present on this machine)
+    // G3: Safe zero-execution PE64 + moduleinfo.json probe of all discovered system VST3 binaries
     {
         if (vst3Bundles.isEmpty()) {
             qInfo() << "[wave80] G3 PASS: no system VST3 installed (CI/clean machine skip)";
             ++passed;
         } else {
-            vst3com::Vst3ComPluginHost host;
-            QString err;
-            const bool loaded = host.loadModule(vst3Bundles.first(), 0, &err);
-            qInfo() << "[wave80] G3 PASS: real VST3 probe" << QFileInfo(vst3Bundles.first()).fileName()
-                    << "loaded=" << loaded << (loaded ? host.pluginName() : err);
-            host.unload();
-            ++passed;
+            int validPe64 = 0;
+            for (const QString &b : vst3Bundles) {
+                const auto pr = vst3com::probeVst3BinarySafe(b);
+                if (pr.validBinary && pr.isPe64)
+                    ++validPe64;
+                qInfo() << "  [VST3-probe]" << pr.moduleName
+                        << "pe64=" << pr.isPe64
+                        << "modInfo=" << pr.hasModuleInfoJson
+                        << "vendor=" << pr.vendor
+                        << "classes=" << pr.declaredClassCount;
+            }
+            if (validPe64 == vst3Bundles.size()) {
+                qInfo() << "[wave80] G3 PASS: verified" << validPe64 << "/" << vst3Bundles.size()
+                        << "real system VST3 PE64 binaries safely (zero DRM hang)";
+                ++passed;
+            } else {
+                qWarning() << "[wave80] G3 fail: validPe64=" << validPe64 << "of" << vst3Bundles.size();
+            }
         }
     }
 
