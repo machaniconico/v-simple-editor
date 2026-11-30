@@ -4,6 +4,7 @@
 #include <QElapsedTimer>
 #include <QFileInfo>
 #include <QMutex>
+#include <QSettings>
 #include <QMutexLocker>
 #include <algorithm>
 #include <cmath>
@@ -975,6 +976,27 @@ bool gpuShaderPipeEnabledFromEnv()
 {
     const QByteArray v = qgetenv("VEDITOR_GPU_SHADER_PIPE").trimmed().toLower();
     return v == "1" || v == "true" || v == "on";
+}
+
+bool gpuShaderPipeSettingEnabled()
+{
+    QSettings settings(QStringLiteral("VSimpleEditor"), QStringLiteral("VSimpleEditor"));
+    return settings.value(QStringLiteral("gpu/shaderPipelineEnabled"), false).toBool();
+}
+
+void setGpuShaderPipeSettingEnabled(bool enabled)
+{
+    QSettings settings(QStringLiteral("VSimpleEditor"), QStringLiteral("VSimpleEditor"));
+    settings.setValue(QStringLiteral("gpu/shaderPipelineEnabled"), enabled);
+    settings.sync();
+}
+
+bool gpuShaderPipeEnabled()
+{
+    const QByteArray v = qgetenv("VEDITOR_GPU_SHADER_PIPE").trimmed().toLower();
+    if (!v.isEmpty())
+        return v == "1" || v == "true" || v == "on";
+    return gpuShaderPipeSettingEnabled();
 }
 
 namespace {

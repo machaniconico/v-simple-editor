@@ -500,14 +500,14 @@ QImage gradeClipNativeFrame(const QImage &native,
     if (!hasRaw && !hasHsl && !hasColor && !hasCurves && !hasLut)
         return native;                       // strict no-op == S2/S3 byte path
 
-    // Stage 0 (Wave 48/75) — Camera RAW (+ fused 3D LUT single-pass when no mid-stages).
+    // Stage 0 (Wave 48/75/81) — Camera RAW (+ fused 3D LUT single-pass when no mid-stages).
     QImage img = native;
-    if (hasRaw && hasLut && !hasHsl && !hasColor && !hasCurves && gpupipe::gpuShaderPipeEnabledFromEnv()) {
+    if (hasRaw && hasLut && !hasHsl && !hasColor && !hasCurves && gpupipe::gpuShaderPipeEnabled()) {
         if (const QImage fused = gpupipe::tryGpuDevelopAndLut3D(native, clip.cameraRaw, clip.lutFilePath, static_cast<float>(clip.lutIntensity)); !fused.isNull())
             return roto::clampAlphaToInput(native, fused.convertToFormat(QImage::Format_RGBA8888));
     }
     if (hasRaw) {
-        const QImage gpuImg = gpupipe::gpuShaderPipeEnabledFromEnv() ? gpupipe::tryGpuDevelopCameraRaw(native, clip.cameraRaw) : QImage();
+        const QImage gpuImg = gpupipe::gpuShaderPipeEnabled() ? gpupipe::tryGpuDevelopCameraRaw(native, clip.cameraRaw) : QImage();
         img = gpuImg.isNull() ? cameraraw::developFrame(native, clip.cameraRaw) : gpuImg;
     }
     // Stage 1 — HSL secondary via the CPU twin of GLPreview's uHslq* shader
@@ -527,9 +527,9 @@ QImage gradeClipNativeFrame(const QImage &native,
     if (hasCurves)
         img = VideoEffectProcessor::applyRgbLumaCurves(img, clip.colorCurves);
 
-    // Stage 4 — 3D LUT via opt-in GPU VRAM cache (VEDITOR_GPU_SHADER_PIPE=1) or CPU SSOT.
+    // Stage 4 — 3D LUT via opt-in GPU VRAM cache (GUI toggle or VEDITOR_GPU_SHADER_PIPE=1) or CPU SSOT.
     if (hasLut) {
-        const QImage gpuLut = gpupipe::gpuShaderPipeEnabledFromEnv()
+        const QImage gpuLut = gpupipe::gpuShaderPipeEnabled()
             ? gpupipe::tryGpuApplyLut3D(img, clip.lutFilePath, static_cast<float>(clip.lutIntensity)) : QImage();
         if (!gpuLut.isNull()) img = gpuLut;
         else if (const LutData lut = LutImporter::loadCubeFile(clip.lutFilePath); lut.isValid())
