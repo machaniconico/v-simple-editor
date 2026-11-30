@@ -1,5 +1,6 @@
 #include "TimelineFrameRenderer.h"
 #include "ExternalPluginChain.h"
+#include "gpu/GpuShaderPipeline.h"
 #include "CreativeEffects.h"
 #include "ExternalGenerator.h"
 #include "PuppetEngine.h"
@@ -493,7 +494,15 @@ QImage gradeClipNativeFrame(const QImage &native,
         return native;                       // strict no-op == S2/S3 byte path
 
     // Stage 0 (Wave 48) — Camera RAW linear develop before primary grade/HSL/LUT.
-    QImage img = hasRaw ? cameraraw::developFrame(native, clip.cameraRaw) : native;
+    QImage img = native;
+    if (hasRaw) {
+        if (gpupipe::gpuShaderPipeEnabledFromEnv()) {
+            const QImage gpuImg = gpupipe::tryGpuDevelopCameraRaw(native, clip.cameraRaw);
+            img = gpuImg.isNull() ? cameraraw::developFrame(native, clip.cameraRaw) : gpuImg;
+        } else {
+            img = cameraraw::developFrame(native, clip.cameraRaw);
+        }
+    }
     // Stage 1 — HSL secondary via the CPU twin of GLPreview's uHslq* shader
     // block. Runs before the primary grade, matching the preview order.
     if (hasHsl)
