@@ -181,26 +181,31 @@ bool gate4FallbackGuards(const QString &tmpDir, const QString &cube3dPath)
 
 bool gate5ProductionRendererLutParity(const QString &cubePath)
 {
+    Shape s;
+    s.type = ShapeType::Rectangle;
+    s.position = QPointF(32, 32);
+    s.properties.size = QSizeF(64, 64);
+    s.fill.enabled = true;
+    s.fill.color = QColor(190, 110, 50, 255);
+    s.stroke.enabled = false;
+
     Timeline tl;
     tl.setProjectOutputConfig(64, 64, true, 30.0);
-    tl.addVideoTrack();
-
     ClipInfo c;
-    c.filePath = QStringLiteral("solid://wave66_lut");
-    c.displayName = QStringLiteral("Solid");
-    c.isSolidColor = true;
-    c.solidColor = QColor(190, 110, 50, 255);
-    c.duration = 2.0;
+    c.inPoint = 0.0;
     c.outPoint = 2.0;
+    c.duration = 2.0;
+    c.speed = 1.0;
+    c.shapes.append(s);
     c.lutFilePath = cubePath;
     c.lutIntensity = 0.8;
-    tl.videoTracks()[0]->setClips({c});
+    tl.videoTracks().first()->addClip(c);
 
     qputenv("VEDITOR_GPU_SHADER_PIPE", "0");
-    const QImage cpuFrame = tlrender::renderFrameAt(&tl, 0.5, QSize(64, 64));
+    const QImage cpuFrame = tlrender::renderFrameAt(&tl, 500000, QSize(64, 64));
 
     qputenv("VEDITOR_GPU_SHADER_PIPE", "1");
-    const QImage gpuFrame = tlrender::renderFrameAt(&tl, 0.5, QSize(64, 64));
+    const QImage gpuFrame = tlrender::renderFrameAt(&tl, 500000, QSize(64, 64));
     qunsetenv("VEDITOR_GPU_SHADER_PIPE");
 
     const int diff = maxRgbDiff(cpuFrame, gpuFrame);
@@ -215,29 +220,34 @@ bool gate5ProductionRendererLutParity(const QString &cubePath)
 
 bool gate6ProductionRendererRawPlusLutParity(const QString &cubePath)
 {
+    Shape s;
+    s.type = ShapeType::Rectangle;
+    s.position = QPointF(32, 32);
+    s.properties.size = QSizeF(64, 64);
+    s.fill.enabled = true;
+    s.fill.color = QColor(140, 120, 100, 255);
+    s.stroke.enabled = false;
+
     Timeline tl;
     tl.setProjectOutputConfig(64, 64, true, 30.0);
-    tl.addVideoTrack();
-
     ClipInfo c;
-    c.filePath = QStringLiteral("solid://wave66_raw_lut");
-    c.displayName = QStringLiteral("SolidRawLut");
-    c.isSolidColor = true;
-    c.solidColor = QColor(140, 120, 100, 255);
-    c.duration = 2.0;
+    c.inPoint = 0.0;
     c.outPoint = 2.0;
+    c.duration = 2.0;
+    c.speed = 1.0;
+    c.shapes.append(s);
     c.cameraRaw.enabled = true;
     c.cameraRaw.exposureEv = 0.5;
     c.cameraRaw.colorTempK = 6200.0;
     c.lutFilePath = cubePath;
     c.lutIntensity = 0.75;
-    tl.videoTracks()[0]->setClips({c});
+    tl.videoTracks().first()->addClip(c);
 
     qputenv("VEDITOR_GPU_SHADER_PIPE", "0");
-    const QImage cpuFrame = tlrender::renderFrameAt(&tl, 0.5, QSize(64, 64));
+    const QImage cpuFrame = tlrender::renderFrameAt(&tl, 500000, QSize(64, 64));
 
     qputenv("VEDITOR_GPU_SHADER_PIPE", "1");
-    const QImage gpuFrame = tlrender::renderFrameAt(&tl, 0.5, QSize(64, 64));
+    const QImage gpuFrame = tlrender::renderFrameAt(&tl, 500000, QSize(64, 64));
     qunsetenv("VEDITOR_GPU_SHADER_PIPE");
 
     const int diff = maxRgbDiff(cpuFrame, gpuFrame);
