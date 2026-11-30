@@ -151,8 +151,26 @@ struct Vst3ClassSummary {
     QByteArray cid;
 };
 
-// Discovers installed system VST3 bundles (e.g. C:\Program Files\Common Files\VST3).
+// Discovers installed system VST3 binaries (resolving VST3 3.6+ bundle directories).
 QStringList discoverSystemVst3Bundles();
+
+// Resolves a VST3 3.6+ bundle directory (`Foo.vst3/Contents/x86_64-win/*.vst3`) to its binary path.
+QString resolveVst3BinaryPath(const QString &bundleOrBinaryPath);
+
+struct Vst3ModuleProbeResult {
+    bool validBinary = false;
+    bool isPe64 = false;
+    bool hasModuleInfoJson = false;
+    QString resolvedBinaryPath;
+    QString moduleName;
+    QString vendor;
+    int declaredClassCount = 0;
+    QString error;
+};
+
+// Safe zero-execution probe: verifies PE64 header and parses optional VST3 3.7.5+
+// `Contents/Resources/moduleinfo.json` without calling LoadLibrary/InitDll (avoids DRM hangs).
+Vst3ModuleProbeResult probeVst3BinarySafe(const QString &bundleOrBinaryPath);
 
 class Vst3ComPluginHost
 {

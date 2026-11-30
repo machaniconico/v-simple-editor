@@ -3,10 +3,88 @@
 #include <QCloseEvent>
 #include <QDir>
 #include <QDirIterator>
+#include <QFile>
 #include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QVBoxLayout>
 
 namespace vst3com {
+
+QString resolveVst3BinaryPath(const QString &bundleOrBinaryPath)
+{
+    if (bundleOrBinaryPath.isEmpty())
+        return {};
+    if (QFileInfo(bundleOrBinaryPath).isDir()) {
+        const QString winBinDir = bundleOrBinaryPath + QStringLiteral("/Contents/x86_64-win");
+        QDir d(winBinDir);
+        const QStringList bins = d.entryList(QStringList{QStringLiteral("*.vst3")}, QDir::Files);
+        if (!bins.isEmpty())
+            return d.filePath(bins.first());
+    }
+    return bundleOrBinaryPath;
+}
+
+Vst3ModuleProbeResult probeVst3BinarySafe(const QString &bundleOrBinaryPath)
+{
+    Vst3ModuleProbeResult res;
+    res.resolvedBinaryPath = resolveVst3BinaryPath(bundleOrBinaryPath);
+    if (res.resolvedBinaryPath.isEmpty() || !QFileInfo(res.resolvedBinaryPath).isFile()) {
+        res.error = QStringLiteral("VST3 binary not found: %1").arg(bundleOrBinaryPath);
+        return res;
+    }
+
+    // Check optional VST3 3.7.5+ Contents/Resources/moduleinfo.json
+    QFileInfo binFi(res.resolvedBinaryPath);
+    res.moduleName = binFi.completeBaseName();
+    QDir parentDir = binFi.dir();
+    if (parentDir.dirName().compare(QStringLiteral("x86_64-win"), Qt::CaseInsensitive) == 0) {
+        parentDir.cdUp(); // Contents
+        const QString modInfoPath = parentDir.filePath(QStringLiteral("Resources/moduleinfo.json"));
+        QFile mf(modInfoPath);
+        if (mf.open(QIODevice::ReadOnly)) {
+            const QJsonDocument doc = QJsonDocument::fromJson(mf.readAll());
+            if (doc.isObject()) {
+                const QJsonObject root = doc.object();
+                res.hasModuleInfoJson = true;
+                if (root.contains(QStringLiteral("Name")))
+                    res.moduleName = root.value(QStringLiteral("Name")).toString(res.moduleName);
+                const QJsonObject fInfo = root.value(QStringLiteral("Factory Info")).toObject();
+                res.vendor = fInfo.value(QStringLiteral("Vendor")).toString();
+                res.declaredClassCount = root.value(QStringLiteral("Classes")).toArray().size();
+            }
+        }
+    }
+
+    // Read-only PE/COFF header check (MZ + PE\0\0 + AMD64 0x8664) — never executes plugin code.
+    QFile f(res.resolvedBinaryPath);
+    if (!f.open(QIODevice::ReadOnly)) {
+        res.error = QStringLiteral("Cannot open VST3 binary: %1").arg(f.errorString());
+        return res;
+    }
+    const QByteArray dosHdr = f.read(64);
+    if (dosHdr.size() < 64 || dosHdr[0] != 'M' || dosHdr[1] != 'Z') {
+        res.error = QStringLiteral("Not a valid PE binary (missing MZ header)");
+        return res;
+    }
+    uint32_t peOffset = 0;
+    std::memcpy(&peOffset, dosHdr.constData() + 60, sizeof(peOffset));
+    if (peOffset > 16 * 1024 * 1024 || !f.seek(peOffset)) {
+        res.error = QStringLiteral("Invalid PE header offset");
+        return res;
+    }
+    const QByteArray peHdr = f.read(6);
+    if (peHdr.size() < 6 || peHdr[0] != 'P' || peHdr[1] != 'E' || peHdr[2] != '\0' || peHdr[3] != '\0') {
+        res.error = QStringLiteral("Missing PE signature");
+        return res;
+    }
+    uint16_t machine = 0;
+    std::memcpy(&machine, peHdr.constData() + 4, sizeof(machine));
+    res.isPe64 = (machine == 0x8664u);
+    res.validBinary = true;
+    return res;
+}
 
 QStringList discoverSystemVst3Bundles()
 {
@@ -24,7 +102,7 @@ QStringList discoverSystemVst3Bundles()
         if (!QDir(dir).exists())
             continue;
         QDirIterator it(dir, QStringList{QStringLiteral("*.vst3")},
-                        QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot,
+                        QDir::Files | QDir::NoDotAndDotDot,
                         QDirIterator::Subdirectories);
         while (it.hasNext())
             found.append(it.next());
@@ -45,11 +123,18 @@ bool Vst3ComPluginHost::loadModule(const QString &binaryPath, int classIndex, QS
         return false;
     }
 
-    auto lib = std::make_shared<QLibrary>(binaryPath);
+    const QString resolvedPath = resolveVst3BinaryPath(binaryPath);
+
+    auto lib = std::make_shared<QLibrary>(resolvedPath);
     if (!lib->load()) {
         if (errorOut) *errorOut = lib->errorString();
         return false;
     }
+
+    // Call optional Steinberg VST3 InitDll() entry point if exported
+    using InitDllFn = bool (*)();
+    if (auto initDll = reinterpret_cast<InitDllFn>(lib->resolve("InitDll")))
+        initDll();
 
     auto getFactory = reinterpret_cast<GetPluginFactoryFn>(lib->resolve("GetPluginFactory"));
     if (!getFactory) {

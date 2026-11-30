@@ -239,6 +239,7 @@ int runWave76ProjectHealthDialogSelftest();
 int runWave77SurroundBs1770LufsSelftest();
 int runWave78DngGpuE2eSelftest();
 int runWave79MainWindowHealthMenuSelftest();
+int runWave80RealHwProbeSelftest();
 int runLoudnessExportWireSelftest();
 int runLoudnessPersistSelftest();
 int runLoudnessSelftest();
@@ -1119,6 +1120,8 @@ const ArgvSelftestEntry kArgvSelftests[] = {
       "Wave 78 CinemaDNG Cached Metadata + GPU LUT/FX + 5.1ch BS.1770-4 LUFS Full E2E Pipeline Verification (8 gates)" },
     { "wave79-mainwindow-health-menu", "VEDITOR_WAVE79_MAINWINDOW_HEALTH_MENU_SELFTEST", runWave79MainWindowHealthMenuSelftest, true,
       "Wave 79 MainWindow Tools Menu ProjectHealthDialog Wiring (Ctrl+Shift+H) & Zero-Conflict Verification (8 gates)" },
+    { "wave80-real-hw-probe", "VEDITOR_WAVE80_REAL_HW_PROBE_SELFTEST", runWave80RealHwProbeSelftest, true,
+      "Wave 80 Real Hardware/System Probe: D3D11 GPU, installed VST3/OFX scan & safe load, OS MIDI/HID enumeration, 12-bit DNG 4K GPU & 5.1ch LUFS realtime benchmark (8 gates)" },
     { "gpu-composite-flag", "VEDITOR_GPU_COMPOSITE_FLAG_SELFTEST", runGpuCompositeFlagSelftest, false,
       "GPU合成フラグ解決(env OR settings)の純粋リゾルバ検証" },
     { "gpu-composite-math", "VEDITOR_GPU_COMPOSITE_MATH_SELFTEST", runGpuCompositeMathSelftest, false,
