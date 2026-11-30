@@ -229,6 +229,7 @@ int runWave66GpuLutProductionSelftest();
 int runWave67SurroundMeterLimiterSelftest();
 int runWave68ShortcutConflictAuditSelftest();
 int runWave69ShortcutDialogUiSelftest();
+int runWave70McpDiagnosticsToolsSelftest();
 int runLoudnessExportWireSelftest();
 int runLoudnessPersistSelftest();
 int runLoudnessSelftest();
@@ -1089,6 +1090,8 @@ const ArgvSelftestEntry kArgvSelftests[] = {
       "Wave 68 Shortcut Conflict Detector, Preset Audit & JSON Keymap I/O: zero-conflict check across all 4 NLE presets, atomic conflict resolution, live QWidget action tree audit & malformed JSON guard (8 gates)" },
     { "wave69-shortcut-dialog-ui", "VEDITOR_WAVE69_SHORTCUT_DIALOG_UI_SELFTEST", runWave69ShortcutDialogUiSelftest, true,
       "Wave 69 ShortcutCustomizeDialog Conflict Banner, Row Highlighting & JSON Keymap File Export/Import UI (8 gates)" },
+    { "wave70-mcp-diagnostics-tools", "VEDITOR_WAVE70_MCP_DIAGNOSTICS_TOOLS_SELFTEST", runWave70McpDiagnosticsToolsSelftest, true,
+      "Wave 70 MCP Diagnostics & Pro Automation Tools (76 total): get_gpu_pipeline_info, get_dng_cache_status, audit_shortcuts & measure_surround_preview (8 gates)" },
     { "gpu-composite-flag", "VEDITOR_GPU_COMPOSITE_FLAG_SELFTEST", runGpuCompositeFlagSelftest, false,
       "GPU合成フラグ解決(env OR settings)の純粋リゾルバ検証" },
     { "gpu-composite-math", "VEDITOR_GPU_COMPOSITE_MATH_SELFTEST", runGpuCompositeMathSelftest, false,

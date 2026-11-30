@@ -419,6 +419,7 @@ add_executable(${PROJECT_NAME} ${APP_EXECUTABLE_TYPE}
     src/selftests/wave67_surround_meter_limiter_selftest.cpp
     src/selftests/wave68_shortcut_conflict_audit_selftest.cpp
     src/selftests/wave69_shortcut_dialog_ui_selftest.cpp
+    src/selftests/wave70_mcp_diagnostics_tools_selftest.cpp
     src/StreamingAuthHarness.h
     src/StreamingAuthHarness.cpp
     src/selftests/platform_loudness_selftest.cpp

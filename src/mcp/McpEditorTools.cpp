@@ -1,11 +1,14 @@
 #include "McpEditorTools.h"
 #include "../ExternalPluginChain.h"
+#include "../ShortcutManager.h"
+#include "../SurroundMeterLimiter.h"
+#include "../color/BayerDngDecoder.h"
 #include "../color/CameraRawDevelop.h"
+#include "../gpu/GpuShaderPipeline.h"
 #include "../EdlImport.h"
 #include "../ExtrudedMesh.h"
 #include "../FcpxmlImport.h"
 #include "../ExportUserPresets.h"
-
 #include "McpToolRegistry.h"
 #include "../BrushAnimation.h"
 #include "../CaptionEditorDialog.h"
@@ -30,7 +33,6 @@
 #include "../WaveformGenerator.h"
 #include "../TimecodeBurnIn.h"
 #include "../libavcore/Probe.h"
-
 #include <QAction>
 #include <QBuffer>
 #include <QColor>
@@ -46,11 +48,9 @@
 #include <QSet>
 #include <QStringList>
 #include <QtGlobal>
-
 #include <algorithm>
 #include <cmath>
 #include <limits>
-
 // Exporter.cpp: GUI の exportVideo と同じラウドネス正規化ゲインを export_video にも適用する。
 double exporter_loudnessGainDb();
 
@@ -6559,6 +6559,122 @@ void McpEditorTools::registerWriteTools()
         m_window, m_registry,
         [this]() { return timeline(); },
         [this](const QString &n, ToolHandler h) { return guardedWrite(n, std::move(h)); });
+
+    // Wave 70: Diagnostics & Pro Automation MCP tools (4 tools -> 76 total)
+    auto registerWave70Tools = [](MainWindow *win, McpToolRegistry *reg) {
+        // 1. get_gpu_pipeline_info
+        reg->registerTool({
+            QStringLiteral("get_gpu_pipeline_info"),
+            QStringLiteral("Direct3D 11 HLSL GPU シェーダーパイプラインのアダプタ情報・環境フラグ・キャッシュ済み 3D LUT パスを取得する。"),
+            schemaWithRequired(QJsonObject{}, {}),
+            [](const QJsonObject &, QString *) -> QJsonObject {
+                gpupipe::GpuShaderPipeline probe;
+                QString err;
+                const bool ready = probe.initialize(/*allowWarpFallback=*/true, &err);
+                return QJsonObject{
+                    {QStringLiteral("ok"), true},
+                    {QStringLiteral("initialized"), ready},
+                    {QStringLiteral("adapterName"), ready ? probe.adapterName() : QString()},
+                    {QStringLiteral("isWarp"), ready ? probe.isWarp() : false},
+                    {QStringLiteral("envEnabled"), gpupipe::gpuShaderPipeEnabledFromEnv()},
+                    {QStringLiteral("cachedLutPath"), gpupipe::cachedGpuLutPath()},
+                    {QStringLiteral("error"), err}
+                };
+            }
+        });
+
+        // 2. get_dng_cache_status
+        reg->registerTool({
+            QStringLiteral("get_dng_cache_status"),
+            QStringLiteral("16-bit Bayer DNG LRU デコードキャッシュのエントリ数を取得する。clear=true でキャッシュを解放する。"),
+            schemaWithRequired(QJsonObject{
+                {QStringLiteral("clear"), QJsonObject{{QStringLiteral("type"), QStringLiteral("boolean")}, {QStringLiteral("default"), false}}}
+            }, {}),
+            [](const QJsonObject &args, QString *) -> QJsonObject {
+                const int before = bayerdng::dngCacheEntryCount();
+                const bool doClear = args.value(QStringLiteral("clear")).toBool(false);
+                if (doClear)
+                    bayerdng::clearDngCache();
+                return QJsonObject{
+                    {QStringLiteral("ok"), true},
+                    {QStringLiteral("entriesBefore"), before},
+                    {QStringLiteral("entries"), bayerdng::dngCacheEntryCount()},
+                    {QStringLiteral("cleared"), doClear}
+                };
+            }
+        });
+
+        // 3. audit_shortcuts
+        reg->registerTool({
+            QStringLiteral("audit_shortcuts"),
+            QStringLiteral("MainWindow の有効アクションおよび全 4 種 NLE プリセットのショートカット衝突を監査する。"),
+            schemaWithRequired(QJsonObject{}, {}),
+            [win](const QJsonObject &, QString *) -> QJsonObject {
+                auto conflictsToJson = [](const QList<shortcut::Conflict> &list) {
+                    QJsonArray arr;
+                    for (const auto &c : list) {
+                        QJsonArray ids;
+                        for (const QString &id : c.actionIds)
+                            ids.append(id);
+                        arr.append(QJsonObject{
+                            {QStringLiteral("sequence"), c.sequence.toString(QKeySequence::PortableText)},
+                            {QStringLiteral("actions"), ids}
+                        });
+                    }
+                    return arr;
+                };
+                const auto liveConflicts = shortcut::ShortcutManager::auditWidgetActions(win);
+                QJsonObject presetAudit;
+                int presetConflictTotal = 0;
+                for (const auto p : shortcut::ShortcutManager::availablePresets()) {
+                    const auto pc = shortcut::ShortcutManager::auditPreset(p);
+                    presetConflictTotal += pc.size();
+                    presetAudit[shortcut::ShortcutManager::presetDisplayName(p)] = conflictsToJson(pc);
+                }
+                return QJsonObject{
+                    {QStringLiteral("ok"), true},
+                    {QStringLiteral("liveConflictCount"), liveConflicts.size()},
+                    {QStringLiteral("liveConflicts"), conflictsToJson(liveConflicts)},
+                    {QStringLiteral("presetConflictTotal"), presetConflictTotal},
+                    {QStringLiteral("presets"), presetAudit}
+                };
+            }
+        });
+
+        // 4. measure_surround_preview
+        reg->registerTool({
+            QStringLiteral("measure_surround_preview"),
+            QStringLiteral("指定トラックまたは指定 5.1ch パン座標に対する 6ch ピーク・RMS dBFS プレビュー計測を行う。"),
+            schemaWithRequired(QJsonObject{
+                {QStringLiteral("trackIndex"), QJsonObject{{QStringLiteral("type"), QStringLiteral("integer")}, {QStringLiteral("minimum"), 0}, {QStringLiteral("default"), 0}}},
+                {QStringLiteral("amplitude"), QJsonObject{{QStringLiteral("type"), QStringLiteral("number")}, {QStringLiteral("minimum"), 0.0}, {QStringLiteral("maximum"), 2.0}, {QStringLiteral("default"), 0.5}}}
+            }, {}),
+            [win](const QJsonObject &args, QString *err) -> QJsonObject {
+                if (!win)
+                    return setError(err, QStringLiteral("MainWindow unavailable")), QJsonObject();
+                const int trackIdx = args.value(QStringLiteral("trackIndex")).toInt(0);
+                const float amp = static_cast<float>(std::clamp(args.value(QStringLiteral("amplitude")).toDouble(0.5), 0.0, 2.0));
+                const surround::SurroundPanParams p = win->surroundProjectState().paramsForTrack(trackIdx);
+                constexpr int kFrames = 480;
+                std::vector<float> stereo(kFrames * 2, amp);
+                const auto m = surround::previewTrack51Meter(stereo.data(), kFrames, p);
+                QJsonArray peaks, rms;
+                for (int ch = 0; ch < surround::kChannelCount; ++ch) {
+                    peaks.append(m.peakLinear[ch]);
+                    rms.append(m.rmsDb[ch]);
+                }
+                return QJsonObject{
+                    {QStringLiteral("ok"), true},
+                    {QStringLiteral("trackIndex"), trackIdx},
+                    {QStringLiteral("peakLinear"), peaks},
+                    {QStringLiteral("rmsDb"), rms},
+                    {QStringLiteral("maxPeakDb"), m.maxPeakDb},
+                    {QStringLiteral("clipping"), m.clipping}
+                };
+            }
+        });
+    };
+    registerWave70Tools(m_window, m_registry);
 }
 
 } // namespace mcp
