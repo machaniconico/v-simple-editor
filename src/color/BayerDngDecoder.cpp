@@ -499,7 +499,7 @@ struct DngCacheEntry {
     QString path;
     qint64 mtimeMs = 0;
     qint64 fileSize = 0;
-    QImage image16;
+    DngDecodedFrame frame;
 };
 
 constexpr int kMaxDngCacheEntries = 8;
@@ -513,7 +513,7 @@ bool isDngExtension(const QString &filePath)
     return filePath.endsWith(QLatin1String(".dng"), Qt::CaseInsensitive);
 }
 
-QImage decodeDngCached16(const QString &dngPath)
+DngDecodedFrame decodeDngWithMetaCached(const QString &dngPath)
 {
     if (dngPath.isEmpty())
         return {};
@@ -532,7 +532,7 @@ QImage decodeDngCached16(const QString &dngPath)
                 // Move to MRU end
                 DngCacheEntry hit = g_dngCache.takeAt(i);
                 g_dngCache.append(hit);
-                return hit.image16;
+                return hit.frame;
             }
         }
     }
@@ -544,18 +544,28 @@ QImage decodeDngCached16(const QString &dngPath)
     if (img16.isNull())
         return {};
 
+    DngDecodedFrame result;
+    result.image16 = img16;
+    result.bitsPerSample = raw.bitsPerSample;
+    result.hasAsShotNeutral = raw.hasAsShotNeutral;
+    result.asShotNeutral = raw.asShotNeutral;
+
     {
         QMutexLocker lock(&g_dngCacheMutex);
-        // Remove stale entries for same path
         for (int i = g_dngCache.size() - 1; i >= 0; --i) {
             if (g_dngCache[i].path == dngPath)
                 g_dngCache.removeAt(i);
         }
         while (g_dngCache.size() >= kMaxDngCacheEntries)
             g_dngCache.removeFirst();
-        g_dngCache.append({dngPath, mtime, sz, img16});
+        g_dngCache.append({dngPath, mtime, sz, result});
     }
-    return img16;
+    return result;
+}
+
+QImage decodeDngCached16(const QString &dngPath)
+{
+    return decodeDngWithMetaCached(dngPath).image16;
 }
 
 void clearDngCache()

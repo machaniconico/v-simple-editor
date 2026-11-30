@@ -237,6 +237,7 @@ int runWave74ProjectHealthAuditSelftest();
 int runWave75GpuFusedRawLutSelftest();
 int runWave76ProjectHealthDialogSelftest();
 int runWave77SurroundBs1770LufsSelftest();
+int runWave78DngGpuE2eSelftest();
 int runLoudnessExportWireSelftest();
 int runLoudnessPersistSelftest();
 int runLoudnessSelftest();
@@ -1113,6 +1114,8 @@ const ArgvSelftestEntry kArgvSelftests[] = {
       "Wave 76 ProjectHealthDialog GUI & JSON Report Export: summary banner, ERROR/WARN/INFO table rendering, re-audit refresh & JSON export (8 gates)" },
     { "wave77-surround-bs1770-lufs", "VEDITOR_WAVE77_SURROUND_BS1770_LUFS_SELFTEST", runWave77SurroundBs1770LufsSelftest, false,
       "Wave 77 5.1ch ITU-R BS.1770-4 K-Weighted LUFS Loudness & Target-LUFS Normalization (+1.5dB surround weight, LFE exclusion, -1dBTP linked limiter) (8 gates)" },
+    { "wave78-dng-gpu-e2e", "VEDITOR_WAVE78_DNG_GPU_E2E_SELFTEST", runWave78DngGpuE2eSelftest, true,
+      "Wave 78 CinemaDNG Cached Metadata + GPU LUT/FX + 5.1ch BS.1770-4 LUFS Full E2E Pipeline Verification (8 gates)" },
     { "gpu-composite-flag", "VEDITOR_GPU_COMPOSITE_FLAG_SELFTEST", runGpuCompositeFlagSelftest, false,
       "GPU合成フラグ解決(env OR settings)の純粋リゾルバ検証" },
     { "gpu-composite-math", "VEDITOR_GPU_COMPOSITE_MATH_SELFTEST", runGpuCompositeMathSelftest, false,
