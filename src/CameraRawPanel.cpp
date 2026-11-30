@@ -1,10 +1,14 @@
 #include "CameraRawPanel.h"
+#include "color/BayerDngDecoder.h"
 
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDialogButtonBox>
 #include <QDoubleSpinBox>
+#include <QFileDialog>
 #include <QFormLayout>
+#include <QLabel>
+#include <QMessageBox>
 #include <QPushButton>
 #include <QSpinBox>
 #include <QVBoxLayout>
@@ -79,9 +83,18 @@ CameraRawPanel::CameraRawPanel(QWidget *parent)
 
     root->addLayout(form);
 
+    m_asShotBtn = new QPushButton(QStringLiteral("As-Shot WB 読込 (DNG)..."), this);
+    m_asShotBtn->setObjectName(QStringLiteral("cameraraw_asshot_wb_btn"));
+    m_dngMetaLabel = new QLabel(QStringLiteral("DNG メタデータ: 未読込"), this);
+    m_dngMetaLabel->setObjectName(QStringLiteral("cameraraw_dng_meta_label"));
+    root->addWidget(m_asShotBtn);
+    root->addWidget(m_dngMetaLabel);
+
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
     auto *resetBtn = buttons->addButton(QStringLiteral("リセット"), QDialogButtonBox::ResetRole);
     root->addWidget(buttons);
+
+    connect(m_asShotBtn, &QPushButton::clicked, this, &CameraRawPanel::onLoadAsShotWbClicked);
 
     connect(m_enabledCheck, &QCheckBox::toggled, this, &CameraRawPanel::onControlChanged);
     connect(m_gammaCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, &CameraRawPanel::onControlChanged);
@@ -143,5 +156,61 @@ void CameraRawPanel::onControlChanged()
 void CameraRawPanel::onReset()
 {
     setParams(cameraraw::CameraRawParams{});
+    if (m_dngMetaLabel)
+        m_dngMetaLabel->setText(QStringLiteral("DNG メタデータ: 未読込"));
     emit paramsChanged(params());
+}
+
+void CameraRawPanel::setSourceFilePath(const QString &filePath)
+{
+    m_sourceFilePath = filePath;
+}
+
+bool CameraRawPanel::applyAsShotWhiteBalanceFromDng(const QString &dngPath, QString *errorOut)
+{
+    if (dngPath.isEmpty()) {
+        if (errorOut) *errorOut = QStringLiteral("DNG ファイルパスが空です");
+        return false;
+    }
+    bayerdng::RawBayerImage raw;
+    if (!bayerdng::decodeDngFile(dngPath, raw, errorOut))
+        return false;
+    if (!raw.hasAsShotNeutral) {
+        if (errorOut) *errorOut = QStringLiteral("この DNG には AsShotNeutral (Tag 50728) が含まれていません");
+        return false;
+    }
+
+    double tempK = 5600.0;
+    double tint = 0.0;
+    bayerdng::estimateWhiteBalanceFromAsShotNeutral(raw.asShotNeutral, tempK, tint);
+
+    cameraraw::CameraRawParams p = params();
+    p.enabled = true;
+    p.colorTempK = tempK;
+    p.tint = tint;
+    setParams(p);
+
+    if (m_dngMetaLabel) {
+        m_dngMetaLabel->setText(
+            QStringLiteral("DNG %1-bit (%2x%3) | As-Shot WB: %4 K / Tint %5")
+                .arg(raw.bitsPerSample).arg(raw.width).arg(raw.height)
+                .arg(tempK, 0, 'f', 0).arg(tint, 0, 'f', 1));
+    }
+    emit paramsChanged(params());
+    return true;
+}
+
+void CameraRawPanel::onLoadAsShotWbClicked()
+{
+    QString path = m_sourceFilePath;
+    if (path.isEmpty() || !bayerdng::isDngExtension(path)) {
+        path = QFileDialog::getOpenFileName(
+            this, QStringLiteral("CinemaDNG ファイルを選択"), QString(),
+            QStringLiteral("DNG Files (*.dng)"));
+    }
+    if (path.isEmpty())
+        return;
+    QString err;
+    if (!applyAsShotWhiteBalanceFromDng(path, &err))
+        QMessageBox::warning(this, QStringLiteral("As-Shot WB 読込エラー"), err);
 }

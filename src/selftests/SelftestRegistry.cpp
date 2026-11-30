@@ -232,6 +232,7 @@ int runWave69ShortcutDialogUiSelftest();
 int runWave70McpDiagnosticsToolsSelftest();
 int runWave71DngAsShotBitdepthSelftest();
 int runWave72MainWindowShortcutZeroConflictSelftest();
+int runWave73CameraRawPanelAsShotSelftest();
 int runLoudnessExportWireSelftest();
 int runLoudnessPersistSelftest();
 int runLoudnessSelftest();
@@ -1098,6 +1099,8 @@ const ArgvSelftestEntry kArgvSelftests[] = {
       "Wave 71 CinemaDNG 10/12/14/16-bit Packed Decoding & TIFF Tag 50728 AsShotNeutral Auto-WB Calibration (8 gates)" },
     { "wave72-mainwindow-shortcut-zero-conflict", "VEDITOR_WAVE72_MAINWINDOW_SHORTCUT_ZERO_CONFLICT_SELFTEST", runWave72MainWindowShortcutZeroConflictSelftest, true,
       "Wave 72 MainWindow Live Zero-Conflict Shortcut Regression Gate: resolves Ctrl+D & M collisions, asserts 0 live MainWindow conflicts via audit_shortcuts & verifies AsShotNeutral Undo (8 gates)" },
+    { "wave73-camera-raw-panel-asshot", "VEDITOR_WAVE73_CAMERA_RAW_PANEL_ASSHOT_SELFTEST", runWave73CameraRawPanelAsShotSelftest, true,
+      "Wave 73 CameraRawPanel CinemaDNG As-Shot WB Integration: 10/12/14-bit DNG Tag 50728 WB load, exposure/ISO preservation, metadata readout & reset (8 gates)" },
     { "gpu-composite-flag", "VEDITOR_GPU_COMPOSITE_FLAG_SELFTEST", runGpuCompositeFlagSelftest, false,
       "GPU合成フラグ解決(env OR settings)の純粋リゾルバ検証" },
     { "gpu-composite-math", "VEDITOR_GPU_COMPOSITE_MATH_SELFTEST", runGpuCompositeMathSelftest, false,
