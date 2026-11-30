@@ -53,8 +53,17 @@ cameraraw::CameraRawParams autoCameraRawFromDng(const RawBayerImage &raw);
 QImage developDngFile(const QString &dngPath, const cameraraw::CameraRawParams &params,
                       QString *errorOut = nullptr);
 
-// Wave 61: TimelineFrameRenderer SSOT integration helpers (thread-safe LRU cache).
+// Wave 61/78: TimelineFrameRenderer SSOT integration helpers (thread-safe LRU cache with metadata).
+struct DngDecodedFrame {
+    QImage image16;
+    int bitsPerSample = 0;
+    bool hasAsShotNeutral = false;
+    std::array<double, 3> asShotNeutral = {1.0, 1.0, 1.0};
+    bool isValid() const { return !image16.isNull(); }
+};
+
 bool isDngExtension(const QString &filePath);
+DngDecodedFrame decodeDngWithMetaCached(const QString &dngPath);
 QImage decodeDngCached16(const QString &dngPath);
 void clearDngCache();
 int dngCacheEntryCount();
