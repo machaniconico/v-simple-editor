@@ -1,13 +1,19 @@
 #include "ShortcutCustomizeDialog.h"
 #include "ShortcutManager.h"
 
+#include <QColor>
 #include <QComboBox>
+#include <QFile>
+#include <QFileDialog>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QInputDialog>
+#include <QJsonDocument>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMessageBox>
 #include <QPushButton>
+#include <QSet>
 #include <QSpacerItem>
 #include <QTableWidget>
 #include <QTableWidgetItem>
@@ -65,12 +71,22 @@ ShortcutCustomizeDialog::ShortcutCustomizeDialog(shortcut::ShortcutManager* mgr,
     m_table->verticalHeader()->setVisible(false);
     m_table->setEditTriggers(QAbstractItemView::NoEditTriggers);
 
-    // --- Bottom row: reset + close ---
+    // --- Conflict status banner (Wave 69) ---
+    m_conflictBanner = new QLabel(tr("衝突なし (0 件)"), this);
+    m_conflictBanner->setObjectName(QStringLiteral("shortcut_conflict_banner"));
+
+    // --- Bottom row: export + import + reset + close ---
     auto* bottomLayout = new QHBoxLayout;
 
+    m_exportButton = new QPushButton(tr("JSON 書き出し..."), this);
+    m_exportButton->setObjectName(QStringLiteral("shortcut_export_json_btn"));
+    m_importButton = new QPushButton(tr("JSON 読み込み..."), this);
+    m_importButton->setObjectName(QStringLiteral("shortcut_import_json_btn"));
     m_resetButton = new QPushButton(tr("デフォルトに戻す"), this);
     m_closeButton = new QPushButton(tr("閉じる"), this);
 
+    bottomLayout->addWidget(m_exportButton);
+    bottomLayout->addWidget(m_importButton);
     bottomLayout->addWidget(m_resetButton);
     bottomLayout->addStretch();
     bottomLayout->addWidget(m_closeButton);
@@ -78,6 +94,7 @@ ShortcutCustomizeDialog::ShortcutCustomizeDialog(shortcut::ShortcutManager* mgr,
     // --- Root layout ---
     auto* root = new QVBoxLayout(this);
     root->addLayout(topLayout);
+    root->addWidget(m_conflictBanner);
     root->addWidget(m_table, 1);
     root->addLayout(bottomLayout);
     setLayout(root);
@@ -89,6 +106,10 @@ ShortcutCustomizeDialog::ShortcutCustomizeDialog(shortcut::ShortcutManager* mgr,
             this, &ShortcutCustomizeDialog::onFilterTextChanged);
     connect(m_table, &QTableWidget::cellDoubleClicked,
             this, &ShortcutCustomizeDialog::onItemDoubleClicked);
+    connect(m_exportButton, &QPushButton::clicked,
+            this, &ShortcutCustomizeDialog::onExportJsonClicked);
+    connect(m_importButton, &QPushButton::clicked,
+            this, &ShortcutCustomizeDialog::onImportJsonClicked);
     connect(m_resetButton, &QPushButton::clicked,
             this, &ShortcutCustomizeDialog::onResetClicked);
     connect(m_closeButton, &QPushButton::clicked,
@@ -108,6 +129,13 @@ void ShortcutCustomizeDialog::rebuildTable()
     m_table->setSortingEnabled(false);
 
     const QList<shortcut::Binding> bindings = m_mgr->bindings();
+    const QList<shortcut::Conflict> conflicts = m_mgr->findConflicts();
+    QSet<QString> conflictingIds;
+    for (const auto& c : conflicts) {
+        for (const QString& id : c.actionIds)
+            conflictingIds.insert(id);
+    }
+
     m_table->setRowCount(bindings.size());
 
     for (int row = 0; row < bindings.size(); ++row) {
@@ -123,6 +151,12 @@ void ShortcutCustomizeDialog::rebuildTable()
         keyItem->setFlags(keyItem->flags() & ~Qt::ItemIsEditable);
         idItem->setFlags(idItem->flags() & ~Qt::ItemIsEditable);
 
+        if (conflictingIds.contains(b.actionId)) {
+            const QColor warnBg(255, 224, 224);
+            keyItem->setBackground(warnBg);
+            keyItem->setToolTip(tr("このショートカットは他のアクションと衝突しています"));
+        }
+
         m_table->setItem(row, 0, catItem);
         m_table->setItem(row, 1, nameItem);
         m_table->setItem(row, 2, keyItem);
@@ -130,6 +164,7 @@ void ShortcutCustomizeDialog::rebuildTable()
     }
 
     m_table->setSortingEnabled(true);
+    updateConflictBanner();
 
     // Re-apply current filter
     const QString filter = m_currentFilter;
@@ -230,6 +265,91 @@ void ShortcutCustomizeDialog::onRowEditKeyChanged(int row, const QKeySequence& n
         return;
 
     const QString actionId = idItem->text();
-    m_mgr->setBinding(actionId, newSeq);
-    refreshRow(row);
+    m_mgr->assignBindingResolvingConflicts(actionId, newSeq);
+}
+
+void ShortcutCustomizeDialog::updateConflictBanner()
+{
+    if (!m_conflictBanner || !m_mgr)
+        return;
+    const auto conflicts = m_mgr->findConflicts();
+    if (conflicts.isEmpty()) {
+        m_conflictBanner->setText(tr("衝突なし (0 件)"));
+        return;
+    }
+    const auto& first = conflicts.first();
+    m_conflictBanner->setText(
+        tr("ショートカット衝突: %1 件 (%2: %3)")
+            .arg(conflicts.size())
+            .arg(first.sequence.toString(QKeySequence::NativeText))
+            .arg(first.displayNames.join(QStringLiteral(", "))));
+}
+
+int ShortcutCustomizeDialog::conflictCount() const
+{
+    return m_mgr ? m_mgr->findConflicts().size() : 0;
+}
+
+bool ShortcutCustomizeDialog::exportKeymapToFile(const QString& filePath, QString* errorOut) const
+{
+    if (!m_mgr || filePath.isEmpty()) {
+        if (errorOut) *errorOut = tr("書き出し先が無効です");
+        return false;
+    }
+    QFile f(filePath);
+    if (!f.open(QIODevice::WriteOnly)) {
+        if (errorOut) *errorOut = tr("ファイルを開けませんでした: %1").arg(filePath);
+        return false;
+    }
+    const QByteArray bytes = QJsonDocument(m_mgr->exportKeymapJson()).toJson(QJsonDocument::Indented);
+    if (f.write(bytes) != bytes.size()) {
+        if (errorOut) *errorOut = tr("書き込みに失敗しました");
+        return false;
+    }
+    return true;
+}
+
+int ShortcutCustomizeDialog::importKeymapFromFile(const QString& filePath, bool clearConflicts,
+                                                  QString* errorOut)
+{
+    if (!m_mgr || filePath.isEmpty()) {
+        if (errorOut) *errorOut = tr("読み込み元が無効です");
+        return -1;
+    }
+    QFile f(filePath);
+    if (!f.open(QIODevice::ReadOnly)) {
+        if (errorOut) *errorOut = tr("ファイルを開けませんでした: %1").arg(filePath);
+        return -1;
+    }
+    QJsonParseError pe{};
+    const QJsonDocument doc = QJsonDocument::fromJson(f.readAll(), &pe);
+    if (pe.error != QJsonParseError::NoError || !doc.isObject()) {
+        if (errorOut) *errorOut = tr("不正な JSON キーマップです: %1").arg(pe.errorString());
+        return -1;
+    }
+    return m_mgr->importKeymapJson(doc.object(), clearConflicts);
+}
+
+void ShortcutCustomizeDialog::onExportJsonClicked()
+{
+    const QString path = QFileDialog::getSaveFileName(
+        this, tr("キーマップを JSON 書き出し"), QStringLiteral("veditor_keymap.json"),
+        tr("JSON Files (*.json)"));
+    if (path.isEmpty())
+        return;
+    QString err;
+    if (!exportKeymapToFile(path, &err))
+        QMessageBox::warning(this, tr("書き出しエラー"), err);
+}
+
+void ShortcutCustomizeDialog::onImportJsonClicked()
+{
+    const QString path = QFileDialog::getOpenFileName(
+        this, tr("JSON キーマップを読み込み"), QString(), tr("JSON Files (*.json)"));
+    if (path.isEmpty())
+        return;
+    QString err;
+    const int n = importKeymapFromFile(path, true, &err);
+    if (n < 0)
+        QMessageBox::warning(this, tr("読み込みエラー"), err);
 }
