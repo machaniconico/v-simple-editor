@@ -7,6 +7,7 @@
 #include <QString>
 #include <QVector>
 #include <cstdint>
+#include <memory>
 
 namespace hwctrl {
 
@@ -59,6 +60,11 @@ public:
     int openMidiDeviceId() const { return m_openMidiDeviceId; }
     QString openMidiDeviceName() const { return m_openMidiDeviceName; }
 
+    // Wave 55: Windows Raw Input WM_INPUT real-time HID listener via QAbstractNativeEventFilter.
+    bool startHidListening(quintptr windowId = 0, QString *errorOut = nullptr);
+    void stopHidListening();
+    bool isHidListening() const { return m_hidListening; }
+
     // Feeds raw OS MIDI / HID payloads (used both by OS callbacks and deterministic tests).
     bool feedRawMidiMessage(uint32_t dwMsg);
     int feedRawHidReport(int deviceIndex, const QByteArray &report);
@@ -66,8 +72,10 @@ public:
 signals:
     void eventReceived(const hwctrl::ControllerEvent &ev);
     void connectionChanged(bool connected, const QString &deviceName);
+    void hidListeningChanged(bool listening);
 
 private:
+    class HidNativeEventFilter;
     void dispatchOnMainThread(const ControllerEvent &ev);
 
     HardwareControllerRouter *m_router = nullptr;
@@ -75,6 +83,8 @@ private:
     bool m_midiOpen = false;
     int m_openMidiDeviceId = -1;
     QString m_openMidiDeviceName;
+    bool m_hidListening = false;
+    std::unique_ptr<HidNativeEventFilter> m_hidFilter;
 };
 
 } // namespace hwctrl

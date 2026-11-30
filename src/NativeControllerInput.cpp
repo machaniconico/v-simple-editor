@@ -1,5 +1,7 @@
 #include "NativeControllerInput.h"
 
+#include <QAbstractNativeEventFilter>
+#include <QCoreApplication>
 #include <QMetaObject>
 
 #ifdef Q_OS_WIN
@@ -166,6 +168,50 @@ bool parseHidReport(int deviceIndex, const QByteArray &report, QVector<Controlle
     return outEvents.size() > initialCount;
 }
 
+class NativeControllerBridge::HidNativeEventFilter : public QAbstractNativeEventFilter
+{
+public:
+    explicit HidNativeEventFilter(NativeControllerBridge *owner)
+        : m_owner(owner)
+    {
+    }
+
+    bool nativeEventFilter(const QByteArray &eventType, void *message, qintptr * /*result*/) override
+    {
+#ifdef Q_OS_WIN
+        if (!m_owner || eventType != "windows_generic_MSG" || !message)
+            return false;
+        const auto *msg = static_cast<const MSG *>(message);
+        if (msg->message != WM_INPUT)
+            return false;
+
+        UINT dwSize = 0;
+        if (GetRawInputData(reinterpret_cast<HRAWINPUT>(msg->lParam), RID_INPUT,
+                            nullptr, &dwSize, sizeof(RAWINPUTHEADER)) != 0 || dwSize == 0) {
+            return false;
+        }
+        QByteArray buf(static_cast<int>(dwSize), '\0');
+        if (GetRawInputData(reinterpret_cast<HRAWINPUT>(msg->lParam), RID_INPUT,
+                            buf.data(), &dwSize, sizeof(RAWINPUTHEADER)) != dwSize) {
+            return false;
+        }
+        const auto *raw = reinterpret_cast<const RAWINPUT *>(buf.constData());
+        if (raw->header.dwType == RIM_TYPEHID && raw->data.hid.dwSizeHid > 0 && raw->data.hid.dwCount > 0) {
+            const int bytes = static_cast<int>(raw->data.hid.dwSizeHid);
+            const QByteArray payload(reinterpret_cast<const char *>(raw->data.hid.bRawData), bytes);
+            m_owner->feedRawHidReport(0, payload);
+        }
+#else
+        Q_UNUSED(eventType);
+        Q_UNUSED(message);
+#endif
+        return false;
+    }
+
+private:
+    NativeControllerBridge *m_owner = nullptr;
+};
+
 NativeControllerBridge::NativeControllerBridge(HardwareControllerRouter *router, QObject *parent)
     : QObject(parent)
     , m_router(router)
@@ -174,7 +220,58 @@ NativeControllerBridge::NativeControllerBridge(HardwareControllerRouter *router,
 
 NativeControllerBridge::~NativeControllerBridge()
 {
+    stopHidListening();
     closeMidiDevice();
+}
+
+bool NativeControllerBridge::startHidListening(quintptr windowId, QString *errorOut)
+{
+    stopHidListening();
+    if (!QCoreApplication::instance()) {
+        if (errorOut)
+            *errorOut = QStringLiteral("QCoreApplication is required for HID native event filter");
+        return false;
+    }
+#ifdef Q_OS_WIN
+    RAWINPUTDEVICE rid[2]{};
+    // Generic Desktop Controls: Multi-axis Controller (0x08) & Consumer Control (0x0C / 0x01)
+    rid[0].usUsagePage = 0x01;
+    rid[0].usUsage = 0x08;
+    rid[0].dwFlags = (windowId != 0) ? RIDEV_INPUTSINK : 0;
+    rid[0].hwndTarget = reinterpret_cast<HWND>(windowId);
+
+    rid[1].usUsagePage = 0x0C;
+    rid[1].usUsage = 0x01;
+    rid[1].dwFlags = (windowId != 0) ? RIDEV_INPUTSINK : 0;
+    rid[1].hwndTarget = reinterpret_cast<HWND>(windowId);
+
+    if (!RegisterRawInputDevices(rid, 2, sizeof(RAWINPUTDEVICE))) {
+        if (errorOut)
+            *errorOut = QStringLiteral("RegisterRawInputDevices failed (err=%1)").arg(GetLastError());
+        return false;
+    }
+#else
+    Q_UNUSED(windowId);
+    Q_UNUSED(errorOut);
+#endif
+    m_hidFilter = std::make_unique<HidNativeEventFilter>(this);
+    QCoreApplication::instance()->installNativeEventFilter(m_hidFilter.get());
+    m_hidListening = true;
+    emit hidListeningChanged(true);
+    return true;
+}
+
+void NativeControllerBridge::stopHidListening()
+{
+    if (m_hidFilter) {
+        if (auto *app = QCoreApplication::instance())
+            app->removeNativeEventFilter(m_hidFilter.get());
+        m_hidFilter.reset();
+    }
+    if (m_hidListening) {
+        m_hidListening = false;
+        emit hidListeningChanged(false);
+    }
 }
 
 bool NativeControllerBridge::openMidiDevice(int deviceId, QString *errorOut)

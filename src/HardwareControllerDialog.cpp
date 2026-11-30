@@ -50,10 +50,13 @@ HardwareControllerDialog::HardwareControllerDialog(hwctrl::HardwareControllerRou
     rescanBtn->setObjectName(QStringLiteral("hwctrl_rescan_devices_btn"));
     m_midiConnectBtn = new QPushButton(QStringLiteral("MIDI 接続"), this);
     m_midiConnectBtn->setObjectName(QStringLiteral("hwctrl_midi_connect_btn"));
+    m_hidListenBtn = new QPushButton(QStringLiteral("HID 受信開始"), this);
+    m_hidListenBtn->setObjectName(QStringLiteral("hwctrl_hid_listen_btn"));
     devRow->addWidget(new QLabel(QStringLiteral("MIDI 入力:"), this));
     devRow->addWidget(m_midiDeviceCombo, 1);
     devRow->addWidget(rescanBtn);
     devRow->addWidget(m_midiConnectBtn);
+    devRow->addWidget(m_hidListenBtn);
     devLayout->addLayout(devRow);
     m_nativeStatusLabel = new QLabel(QStringLiteral("未接続"), this);
     m_nativeStatusLabel->setObjectName(QStringLiteral("hwctrl_native_status"));
@@ -145,6 +148,7 @@ HardwareControllerDialog::HardwareControllerDialog(hwctrl::HardwareControllerRou
 
     connect(rescanBtn, &QPushButton::clicked, this, &HardwareControllerDialog::onRescanDevices);
     connect(m_midiConnectBtn, &QPushButton::clicked, this, &HardwareControllerDialog::onToggleMidiConnect);
+    connect(m_hidListenBtn, &QPushButton::clicked, this, &HardwareControllerDialog::onToggleHidListen);
     connect(applyPresetBtn, &QPushButton::clicked, this, &HardwareControllerDialog::onApplyPreset);
     connect(m_learnButton, &QPushButton::clicked, this, &HardwareControllerDialog::onToggleLearn);
     connect(testBtn, &QPushButton::clicked, this, &HardwareControllerDialog::onSendTestEvent);
@@ -193,6 +197,25 @@ void HardwareControllerDialog::rescanNativeDevices()
         m_midiConnectBtn->setText(
             (m_bridge && m_bridge->isMidiOpen()) ? QStringLiteral("MIDI 切断") : QStringLiteral("MIDI 接続"));
     }
+    if (m_hidListenBtn) {
+        m_hidListenBtn->setText(
+            (m_bridge && m_bridge->isHidListening()) ? QStringLiteral("HID 受信停止") : QStringLiteral("HID 受信開始"));
+    }
+}
+
+void HardwareControllerDialog::onToggleHidListen()
+{
+    if (!m_bridge)
+        return;
+    if (m_bridge->isHidListening()) {
+        m_bridge->stopHidListening();
+    } else {
+        QString err;
+        if (!m_bridge->startHidListening(static_cast<quintptr>(winId()), &err)) {
+            QMessageBox::warning(this, QStringLiteral("HID 受信開始失敗"), err);
+        }
+    }
+    rescanNativeDevices();
 }
 
 void HardwareControllerDialog::onRescanDevices()

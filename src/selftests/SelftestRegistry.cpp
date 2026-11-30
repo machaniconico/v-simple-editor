@@ -214,6 +214,7 @@ int runWave51GuiIntegrationSelftest();
 int runWave52SurroundProductionSelftest();
 int runWave53NativeControllerSelftest();
 int runWave54ExternalPluginChainsSelftest();
+int runWave55ExportHidParitySelftest();
 int runLoudnessExportWireSelftest();
 int runLoudnessPersistSelftest();
 int runLoudnessSelftest();
@@ -1044,6 +1045,8 @@ const ArgvSelftestEntry kArgvSelftests[] = {
       "Wave 53 OS Native MIDI/HID Controller Input: WinMM short MIDI & HID report parsers, OS MIDI/HID enumeration, NativeControllerBridge dispatch & MIDI Learn, invalid-device guard & HardwareControllerDialog UI (8 gates)" },
     { "wave54-external-plugin-chains", "VEDITOR_WAVE54_EXTERNAL_PLUGIN_CHAINS_SELFTEST", runWave54ExternalPluginChainsSelftest, true,
       "Wave 54 External OFX/VST3 Production Chains: ExternalPluginChainManager SSOT, sparse .veditor persistence, OFX clip renderFrameAt evaluation, VST3 AudioMixer track DSP cascade & bypass, ExternalPluginHostDialog chain UI (8 gates)" },
+    { "wave55-export-hid-parity", "VEDITOR_WAVE55_EXPORT_HID_PARITY_SELFTEST", runWave55ExportHidParitySelftest, true,
+      "Wave 55 Export Parity (VST3 + 5.1ch BS.775) & Windows Raw Input WM_INPUT HID Listener: buildMixPlan track-FX triggers, preview=export SSOT parity, RegisterRawInputDevices HID listener lifecycle & Dialog UI (6 gates)" },
     { "gpu-composite-flag", "VEDITOR_GPU_COMPOSITE_FLAG_SELFTEST", runGpuCompositeFlagSelftest, false,
       "GPU合成フラグ解決(env OR settings)の純粋リゾルバ検証" },
     { "gpu-composite-math", "VEDITOR_GPU_COMPOSITE_MATH_SELFTEST", runGpuCompositeMathSelftest, false,
