@@ -147,7 +147,7 @@ double exporter_loudnessGainDb();
   #include "ImportIngest.h"
   #define HAVE_IMPORT_HUB 1
 #endif
-
+#include "ProjectHealthDialog.h"
 // US-INT-3: Sprint 17 — YouTube upload pipeline (optional includes).
 // Guarded by __has_include so that workers / partial trees still compile.
 #if __has_include("YoutubeUploadDialog.h")
@@ -6903,24 +6903,24 @@ void MainWindow::setupMenuBar()
     auto *renderQueueAction = toolsMenu->addAction("レンダーキュー...");
     renderQueueAction->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_R));
     connect(renderQueueAction, &QAction::triggered, this, &MainWindow::openRenderQueue);
-    m_menuHelpEntries.append({renderQueueAction,
-        QStringLiteral("複数の書き出しをまとめて順番に処理する待ち行列を開きます。")});
-
+    m_menuHelpEntries.append({renderQueueAction, QStringLiteral("複数の書き出しをまとめて順番に処理する待ち行列を開きます。")});
+    auto *projectHealthAction = toolsMenu->addAction("書き出し前ヘルスチェック...");
+    projectHealthAction->setObjectName(QStringLiteral("action_project_health"));
+    projectHealthAction->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_H));
+    connect(projectHealthAction, &QAction::triggered, this, [this]() { ProjectHealthDialog dlg(this); dlg.runAudit(m_timeline, m_surroundState, extplugin::ExternalPluginChainManager::instance().state(), this); dlg.exec(); });
+    m_menuHelpEntries.append({projectHealthAction, QStringLiteral("オフライン素材・LUT 欠落・外部プラグイン・5.1ch・ショートカット衝突を書き出し前に一括監査します。")});
     auto *networkRenderAction = toolsMenu->addAction("ネットワークレンダー...");
     connect(networkRenderAction, &QAction::triggered, this, &MainWindow::openNetworkRender);
-    m_menuHelpEntries.append({networkRenderAction,
-        QStringLiteral("他のパソコンの力も借りて、動画の書き出しを分担して速くします。上級者向けです。")});
+    m_menuHelpEntries.append({networkRenderAction, QStringLiteral("他のパソコンの力も借りて、動画の書き出しを分担して速くします。上級者向けです。")});
 
     toolsMenu->addSeparator();
 
     auto *scriptAction = toolsMenu->addAction("Pythonスクリプトコンソール...");
     scriptAction->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_P));
     connect(scriptAction, &QAction::triggered, this, &MainWindow::openScriptConsole);
-    m_menuHelpEntries.append({scriptAction,
-        QStringLiteral("Python のプログラムで編集作業を自動化します。プログラミングに詳しい人向けです。")});
+    m_menuHelpEntries.append({scriptAction, QStringLiteral("Python のプログラムで編集作業を自動化します。プログラミングに詳しい人向けです。")});
 
     toolsMenu->addSeparator();
-
     auto *multiCamSetupAction = toolsMenu->addAction("マルチカメラセットアップ...");
     connect(multiCamSetupAction, &QAction::triggered, this, &MainWindow::multiCamSetup);
     m_menuHelpEntries.append({multiCamSetupAction,
