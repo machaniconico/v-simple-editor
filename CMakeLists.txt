@@ -383,11 +383,14 @@ add_executable(${PROJECT_NAME} ${APP_EXECUTABLE_TYPE}
     src/SurroundPannerDialog.h
     src/HardwareControllerDialog.cpp
     src/HardwareControllerDialog.h
+    src/NativeControllerInput.cpp
+    src/NativeControllerInput.h
     src/ExternalPluginHostDialog.cpp
     src/ExternalPluginHostDialog.h
     src/selftests/external_plugin_host_selftest.cpp
     src/selftests/wave51_gui_integration_selftest.cpp
     src/selftests/wave52_surround_production_selftest.cpp
+    src/selftests/wave53_native_controller_selftest.cpp
     src/StreamingAuthHarness.h
     src/StreamingAuthHarness.cpp
     src/selftests/platform_loudness_selftest.cpp
@@ -1224,7 +1227,7 @@ endif()
 if(WIN32)
     # opengl32 — needed for wglGetCurrentDC and the WGL_NV_DX_interop2 entry
     # points (Phase 1e). Qt6::OpenGL is the Qt wrapper, not the system GL.
-    target_link_libraries(${PROJECT_NAME} PRIVATE dbghelp psapi opengl32 advapi32)
+    target_link_libraries(${PROJECT_NAME} PRIVATE dbghelp psapi opengl32 advapi32 winmm)
 endif()
 
 target_compile_definitions(${PROJECT_NAME} PRIVATE

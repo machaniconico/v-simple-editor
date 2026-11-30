@@ -79,6 +79,7 @@ double exporter_loudnessGainDb();
 #include "CameraRawPanel.h"
 #include "SurroundPannerDialog.h"
 #include "HardwareControllerDialog.h"
+#include "NativeControllerInput.h"
 #include "ExternalPluginHostDialog.h"
 #include "RenderQueueDialog.h"
 #include "SceneDetector.h"
@@ -24345,7 +24346,13 @@ void MainWindow::openSurroundPannerDialog()
 
 void MainWindow::openHardwareControllerDialog()
 {
+    auto *bridge = findChild<hwctrl::NativeControllerBridge *>(QStringLiteral("native_controller_bridge"));
+    if (!bridge) {
+        bridge = new hwctrl::NativeControllerBridge(&m_hwController, this);
+        bridge->setObjectName(QStringLiteral("native_controller_bridge"));
+    }
     HardwareControllerDialog dlg(&m_hwController, this);
+    dlg.setNativeBridge(bridge);
     dlg.exec();
 }
 
