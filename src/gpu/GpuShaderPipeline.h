@@ -82,8 +82,11 @@ private:
     std::unique_ptr<Impl> m_impl;
 };
 
-// Shared thread-safe GPU pipeline instance & opt-in env flag (`VEDITOR_GPU_SHADER_PIPE=1`).
+// Shared thread-safe GPU pipeline instance & opt-in toggle (env `VEDITOR_GPU_SHADER_PIPE` overrides QSettings).
 bool gpuShaderPipeEnabledFromEnv();
+bool gpuShaderPipeSettingEnabled();
+void setGpuShaderPipeSettingEnabled(bool enabled);
+bool gpuShaderPipeEnabled();
 QImage tryGpuDevelopCameraRaw(const QImage &src, const cameraraw::CameraRawParams &params);
 QImage tryGpuApplyLut3D(const QImage &src, const QString &cubeFilePath, float intensity);
 QImage tryGpuDevelopAndLut3D(const QImage &src, const cameraraw::CameraRawParams &params,

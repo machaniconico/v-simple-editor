@@ -198,8 +198,8 @@ double exporter_loudnessGainDb();
   #include "FcpxmlExporter.h"
   #define HAVE_FCPXML 1
 #endif
-// ED-3: EdlExport は ED-1 で追加された純粋エンジン (QApplication 不要) なので
-// 常時ビルドに含まれる。HAVE_* ガードは不要で直接 include する。
+// ED-3: EdlExport は ED-1 で追加された純粋エンジン (QApplication 不要) なので常時ビルドに含まれる。
+#include "gpu/GpuShaderPipeline.h"
 #include "EdlExport.h"
 #include "OtioExport.h"
 #include "EdlImport.h"
@@ -6891,15 +6891,17 @@ void MainWindow::setupMenuBar()
     // 重コーデック/高解像度のとき再生プレビューを自動でプロキシへ切り替える。
     // checkable + QSettings("autoMultitrackProxy") 永続化 (既定 ON)。実体は
     // setAutoMultitrackProxy で、プロキシ設定ダイアログのチェックとも連動する。
-    m_autoMultitrackProxyAction =
-        toolsMenu->addAction("マルチトラック自動プロキシ");
+    m_autoMultitrackProxyAction = toolsMenu->addAction("マルチトラック自動プロキシ");
     m_autoMultitrackProxyAction->setCheckable(true);
     m_autoMultitrackProxyAction->setChecked(m_autoMultitrackProxy);
-    connect(m_autoMultitrackProxyAction, &QAction::toggled,
-            this, &MainWindow::setAutoMultitrackProxy);
-    m_menuHelpEntries.append({m_autoMultitrackProxyAction,
-        QStringLiteral("トラックが多く重い素材があるとき、再生だけ自動で軽いプロキシに切り替えます（書き出しは元の画質のまま）。")});
-
+    connect(m_autoMultitrackProxyAction, &QAction::toggled, this, &MainWindow::setAutoMultitrackProxy);
+    m_menuHelpEntries.append({m_autoMultitrackProxyAction, QStringLiteral("トラックが多く重い素材があるとき、再生だけ自動で軽いプロキシに切り替えます（書き出しは元の画質のまま）。")});
+    auto *gpuShaderPipeAction = toolsMenu->addAction("GPU シェーダーパイプライン (D3D11 RAW/LUT/FX)");
+    gpuShaderPipeAction->setObjectName(QStringLiteral("action_gpu_shader_pipe"));
+    gpuShaderPipeAction->setCheckable(true);
+    gpuShaderPipeAction->setChecked(gpupipe::gpuShaderPipeEnabled());
+    connect(gpuShaderPipeAction, &QAction::toggled, this, [](bool on) { gpupipe::setGpuShaderPipeSettingEnabled(on); });
+    m_menuHelpEntries.append({gpuShaderPipeAction, QStringLiteral("Direct3D 11 コンピュートシェーダーで Camera RAW・3D LUT・FX を GPU 高速処理します（環境変数 VEDITOR_GPU_SHADER_PIPE 優先）。")});
     auto *renderQueueAction = toolsMenu->addAction("レンダーキュー...");
     renderQueueAction->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_R));
     connect(renderQueueAction, &QAction::triggered, this, &MainWindow::openRenderQueue);
@@ -6914,12 +6916,10 @@ void MainWindow::setupMenuBar()
     m_menuHelpEntries.append({networkRenderAction, QStringLiteral("他のパソコンの力も借りて、動画の書き出しを分担して速くします。上級者向けです。")});
 
     toolsMenu->addSeparator();
-
     auto *scriptAction = toolsMenu->addAction("Pythonスクリプトコンソール...");
     scriptAction->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_P));
     connect(scriptAction, &QAction::triggered, this, &MainWindow::openScriptConsole);
     m_menuHelpEntries.append({scriptAction, QStringLiteral("Python のプログラムで編集作業を自動化します。プログラミングに詳しい人向けです。")});
-
     toolsMenu->addSeparator();
     auto *multiCamSetupAction = toolsMenu->addAction("マルチカメラセットアップ...");
     connect(multiCamSetupAction, &QAction::triggered, this, &MainWindow::multiCamSetup);
