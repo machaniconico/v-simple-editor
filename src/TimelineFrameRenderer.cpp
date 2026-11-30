@@ -527,13 +527,20 @@ QImage gradeClipNativeFrame(const QImage &native,
     if (hasCurves)
         img = VideoEffectProcessor::applyRgbLumaCurves(img, clip.colorCurves);
 
-    // Stage 4 — 3D LUT via the genuine CPU SSOT, applied to the colour-graded
-    // and curve-remapped pixels. Parse the .cube the same way the preview
-    // does (LutImporter::loadCubeFile feeds GLPreview::setLut).
+    // Stage 4 — 3D LUT via the genuine CPU SSOT (or opt-in Wave 66 GPU 3D LUT
+    // with VRAM cache when VEDITOR_GPU_SHADER_PIPE=1), applied to the colour-graded
+    // and curve-remapped pixels.
     if (hasLut) {
-        const LutData lut = LutImporter::loadCubeFile(clip.lutFilePath);
-        if (lut.isValid())
-            img = LutImporter::applyLutWithIntensity(img, lut, clip.lutIntensity);
+        QImage gpuLutImg;
+        if (gpupipe::gpuShaderPipeEnabledFromEnv())
+            gpuLutImg = gpupipe::tryGpuApplyLut3D(img, clip.lutFilePath, static_cast<float>(clip.lutIntensity));
+        if (!gpuLutImg.isNull()) {
+            img = gpuLutImg;
+        } else {
+            const LutData lut = LutImporter::loadCubeFile(clip.lutFilePath);
+            if (lut.isValid())
+                img = LutImporter::applyLutWithIntensity(img, lut, clip.lutIntensity);
+        }
     }
 
     // Back to the decoder's format so downstream scale/composite is unchanged.

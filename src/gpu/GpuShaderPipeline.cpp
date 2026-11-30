@@ -1,6 +1,8 @@
 #include "GpuShaderPipeline.h"
+#include "../LutImporter.h"
 
 #include <QElapsedTimer>
+#include <QFileInfo>
 #include <QMutex>
 #include <QMutexLocker>
 #include <algorithm>
@@ -975,6 +977,30 @@ bool gpuShaderPipeEnabledFromEnv()
     return v == "1" || v == "true" || v == "on";
 }
 
+namespace {
+QMutex &sharedGpuMutex()
+{
+    static QMutex m;
+    return m;
+}
+GpuShaderPipeline &sharedGpuPipeline()
+{
+    static GpuShaderPipeline p;
+    return p;
+}
+struct CachedLutKey {
+    QString path;
+    qint64 mtimeMs = 0;
+    qint64 fileSize = 0;
+    bool valid = false;
+};
+CachedLutKey &sharedLutKey()
+{
+    static CachedLutKey k;
+    return k;
+}
+} // namespace
+
 QImage tryGpuDevelopCameraRaw(const QImage &src, const cameraraw::CameraRawParams &params)
 {
     if (src.isNull() || params.isDefault())
@@ -982,14 +1008,92 @@ QImage tryGpuDevelopCameraRaw(const QImage &src, const cameraraw::CameraRawParam
     // Preserve 16-bit RGBA64 precision on CPU path; GPU path accelerates 8-bit SDR frames.
     if (src.format() == QImage::Format_RGBA64 || src.format() == QImage::Format_RGBA64_Premultiplied)
         return {};
-    static QMutex s_gpuMutex;
-    static GpuShaderPipeline s_gpu;
-    QMutexLocker lock(&s_gpuMutex);
-    if (!s_gpu.isInitialized() && !s_gpu.initialize(true))
+    QMutexLocker lock(&sharedGpuMutex());
+    auto &gpu = sharedGpuPipeline();
+    if (!gpu.isInitialized() && !gpu.initialize(true))
         return {};
     GpuGradeParams gp;
     gp.raw = params;
-    return s_gpu.processGrade(src, gp);
+    return gpu.processGrade(src, gp);
+}
+
+QImage tryGpuApplyLut3D(const QImage &src, const QString &cubeFilePath, float intensity)
+{
+    if (src.isNull() || cubeFilePath.isEmpty() || intensity <= 1e-4f)
+        return src;
+    if (src.format() == QImage::Format_RGBA64 || src.format() == QImage::Format_RGBA64_Premultiplied)
+        return {};
+
+    const QFileInfo fi(cubeFilePath);
+    if (!fi.exists())
+        return {};
+    const qint64 mtimeMs = fi.lastModified().toMSecsSinceEpoch();
+    const qint64 fsize = fi.size();
+
+    QMutexLocker lock(&sharedGpuMutex());
+    auto &gpu = sharedGpuPipeline();
+    if (!gpu.isInitialized() && !gpu.initialize(true))
+        return {};
+
+    auto &key = sharedLutKey();
+    const bool cacheHit = key.valid && key.path == cubeFilePath
+                       && key.mtimeMs == mtimeMs && key.fileSize == fsize
+                       && gpu.lutGridSize() >= 2;
+    if (!cacheHit) {
+        const LutData lut = LutImporter::loadCubeFile(cubeFilePath);
+        // Only accelerate standard [0,1] 3D LUTs up to 65^3 on GPU; 1D or custom domain falls back to CPU.
+        constexpr float kEps = 1e-4f;
+        const bool standardDomain =
+            std::abs(lut.domainMin.x()) < kEps && std::abs(lut.domainMin.y()) < kEps && std::abs(lut.domainMin.z()) < kEps
+            && std::abs(lut.domainMax.x() - 1.0f) < kEps && std::abs(lut.domainMax.y() - 1.0f) < kEps && std::abs(lut.domainMax.z() - 1.0f) < kEps;
+        if (!lut.isValid() || lut.type != LutType::Cube3D || lut.size < 2 || lut.size > 65 || !standardDomain)
+            return {};
+
+        std::vector<float> rgb;
+        rgb.reserve(static_cast<size_t>(lut.table.size()) * 3);
+        for (const QVector3D &v : lut.table) {
+            rgb.push_back(v.x());
+            rgb.push_back(v.y());
+            rgb.push_back(v.z());
+        }
+        if (!gpu.uploadLut3D(lut.size, rgb))
+            return {};
+        key.path = cubeFilePath;
+        key.mtimeMs = mtimeMs;
+        key.fileSize = fsize;
+        key.valid = true;
+    }
+
+    GpuGradeParams gp;
+    gp.lutIntensity = std::clamp(intensity, 0.0f, 1.0f);
+    return gpu.processGrade(src, gp);
+}
+
+QImage tryGpuApplyFx(const QImage &src, const GpuFxParams &fx)
+{
+    if (src.isNull() || fx.isDefault())
+        return src;
+    if (src.format() == QImage::Format_RGBA64 || src.format() == QImage::Format_RGBA64_Premultiplied)
+        return {};
+    QMutexLocker lock(&sharedGpuMutex());
+    auto &gpu = sharedGpuPipeline();
+    if (!gpu.isInitialized() && !gpu.initialize(true))
+        return {};
+    return gpu.processFx(src, fx);
+}
+
+void clearGpuLutCache()
+{
+    QMutexLocker lock(&sharedGpuMutex());
+    sharedLutKey() = CachedLutKey{};
+    if (sharedGpuPipeline().isInitialized())
+        sharedGpuPipeline().clearLut3D();
+}
+
+QString cachedGpuLutPath()
+{
+    QMutexLocker lock(&sharedGpuMutex());
+    return sharedLutKey().valid ? sharedLutKey().path : QString();
 }
 
 } // namespace gpupipe

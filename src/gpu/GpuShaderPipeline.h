@@ -85,5 +85,9 @@ private:
 // Shared thread-safe GPU pipeline instance & opt-in env flag (`VEDITOR_GPU_SHADER_PIPE=1`).
 bool gpuShaderPipeEnabledFromEnv();
 QImage tryGpuDevelopCameraRaw(const QImage &src, const cameraraw::CameraRawParams &params);
+QImage tryGpuApplyLut3D(const QImage &src, const QString &cubeFilePath, float intensity);
+QImage tryGpuApplyFx(const QImage &src, const GpuFxParams &fx);
+void clearGpuLutCache();
+QString cachedGpuLutPath();
 
 } // namespace gpupipe

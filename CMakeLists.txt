@@ -413,6 +413,7 @@ add_executable(${PROJECT_NAME} ${APP_EXECUTABLE_TYPE}
     src/selftests/wave63_mcp_pro_tools_selftest.cpp
     src/selftests/wave64_parser_fuzz_hardening_selftest.cpp
     src/selftests/wave65_undo_4k_audit_selftest.cpp
+    src/selftests/wave66_gpu_lut_production_selftest.cpp
     src/StreamingAuthHarness.h
     src/StreamingAuthHarness.cpp
     src/selftests/platform_loudness_selftest.cpp
