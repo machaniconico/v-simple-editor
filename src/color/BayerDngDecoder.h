@@ -41,4 +41,10 @@ bool writeUncompressedDng(const QString &dngPath, const RawBayerImage &raw, QStr
 QImage developDngFile(const QString &dngPath, const cameraraw::CameraRawParams &params,
                       QString *errorOut = nullptr);
 
+// Wave 61: TimelineFrameRenderer SSOT integration helpers (thread-safe LRU cache).
+bool isDngExtension(const QString &filePath);
+QImage decodeDngCached16(const QString &dngPath);
+void clearDngCache();
+int dngCacheEntryCount();
+
 } // namespace bayerdng

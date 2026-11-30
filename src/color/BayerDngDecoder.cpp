@@ -1,7 +1,12 @@
 #include "BayerDngDecoder.h"
 
+#include <QDateTime>
 #include <QFile>
+#include <QFileInfo>
+#include <QMutex>
+#include <QMutexLocker>
 #include <QRgba64>
+#include <QVector>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -368,6 +373,83 @@ QImage developDngFile(const QString &dngPath, const cameraraw::CameraRawParams &
         return {};
     }
     return cameraraw::developFrame(rgba64, params);
+}
+
+namespace {
+
+struct DngCacheEntry {
+    QString path;
+    qint64 mtimeMs = 0;
+    qint64 fileSize = 0;
+    QImage image16;
+};
+
+constexpr int kMaxDngCacheEntries = 8;
+QMutex g_dngCacheMutex;
+QVector<DngCacheEntry> g_dngCache;
+
+} // namespace
+
+bool isDngExtension(const QString &filePath)
+{
+    return filePath.endsWith(QLatin1String(".dng"), Qt::CaseInsensitive);
+}
+
+QImage decodeDngCached16(const QString &dngPath)
+{
+    if (dngPath.isEmpty())
+        return {};
+    const QFileInfo fi(dngPath);
+    if (!fi.exists() || !fi.isFile())
+        return {};
+    const qint64 mtime = fi.lastModified().toMSecsSinceEpoch();
+    const qint64 sz = fi.size();
+
+    {
+        QMutexLocker lock(&g_dngCacheMutex);
+        for (int i = 0; i < g_dngCache.size(); ++i) {
+            if (g_dngCache[i].path == dngPath
+                && g_dngCache[i].mtimeMs == mtime
+                && g_dngCache[i].fileSize == sz) {
+                // Move to MRU end
+                DngCacheEntry hit = g_dngCache.takeAt(i);
+                g_dngCache.append(hit);
+                return hit.image16;
+            }
+        }
+    }
+
+    RawBayerImage raw;
+    if (!decodeDngFile(dngPath, raw))
+        return {};
+    const QImage img16 = debayerMalvarHeCutler16(raw);
+    if (img16.isNull())
+        return {};
+
+    {
+        QMutexLocker lock(&g_dngCacheMutex);
+        // Remove stale entries for same path
+        for (int i = g_dngCache.size() - 1; i >= 0; --i) {
+            if (g_dngCache[i].path == dngPath)
+                g_dngCache.removeAt(i);
+        }
+        while (g_dngCache.size() >= kMaxDngCacheEntries)
+            g_dngCache.removeFirst();
+        g_dngCache.append({dngPath, mtime, sz, img16});
+    }
+    return img16;
+}
+
+void clearDngCache()
+{
+    QMutexLocker lock(&g_dngCacheMutex);
+    g_dngCache.clear();
+}
+
+int dngCacheEntryCount()
+{
+    QMutexLocker lock(&g_dngCacheMutex);
+    return g_dngCache.size();
 }
 
 } // namespace bayerdng
