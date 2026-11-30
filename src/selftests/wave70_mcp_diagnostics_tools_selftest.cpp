@@ -41,8 +41,8 @@ bool gate1AllWave70ToolsRegistered(mcp::McpToolRegistry &reg)
             return false;
         }
     }
-    if (names.size() != 76) {
-        qWarning() << "[wave70] G1 fail: expected 76 MCP tools, got" << names.size();
+    if (names.size() < 76) {
+        qWarning() << "[wave70] G1 fail: expected >= 76 MCP tools, got" << names.size();
         return false;
     }
     qInfo() << "[wave70] G1 PASS: all 4 Wave 70 MCP tools registered (total=" << names.size() << ")";

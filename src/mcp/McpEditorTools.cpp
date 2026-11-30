@@ -53,7 +53,7 @@
 #include <limits>
 // Exporter.cpp: GUI の exportVideo と同じラウドネス正規化ゲインを export_video にも適用する。
 double exporter_loudnessGainDb();
-
+#include "../ProjectHealthAuditor.h"
 namespace mcp {
 
 namespace {
@@ -6561,7 +6561,7 @@ void McpEditorTools::registerWriteTools()
         [this](const QString &n, ToolHandler h) { return guardedWrite(n, std::move(h)); });
 
     // Wave 70: Diagnostics & Pro Automation MCP tools (4 tools -> 76 total)
-    auto registerWave70Tools = [](MainWindow *win, McpToolRegistry *reg) {
+    auto registerWave70Tools = [](MainWindow *win, McpToolRegistry *reg, const std::function<Timeline*()> &getTl) {
         // 1. get_gpu_pipeline_info
         reg->registerTool({
             QStringLiteral("get_gpu_pipeline_info"),
@@ -6673,8 +6673,26 @@ void McpEditorTools::registerWriteTools()
                 };
             }
         });
+        // 5. Wave 74: audit_project_health (77 tools total)
+        reg->registerTool({
+            QStringLiteral("audit_project_health"),
+            QStringLiteral("書き出し前ヘルス監査を実行し、オフライン素材・不正クリップ長・LUT 欠落・未読込 OFX/VST3・5.1ch LFE 過負荷・DNG RAW 未設定・ショートカット衝突をレポートする。"),
+            schemaWithRequired(QJsonObject{}, {}),
+            [win, getTl](const QJsonObject &, QString *err) -> QJsonObject {
+                if (!win)
+                    return setError(err, QStringLiteral("MainWindow unavailable")), QJsonObject();
+                const auto rep = health::auditProjectHealth(
+                    getTl(),
+                    win->surroundProjectState(),
+                    extplugin::ExternalPluginChainManager::instance().state(),
+                    win);
+                QJsonObject out = rep.toJson();
+                out[QStringLiteral("ok")] = true;
+                return out;
+            }
+        });
     };
-    registerWave70Tools(m_window, m_registry);
+    registerWave70Tools(m_window, m_registry, [this]() { return timeline(); });
 }
 
 } // namespace mcp
