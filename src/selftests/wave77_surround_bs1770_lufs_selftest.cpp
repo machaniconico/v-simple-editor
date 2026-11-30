@@ -95,10 +95,11 @@ int runWave77SurroundBs1770LufsSelftest()
         }
     }
 
-    // G6: normalize51ToTargetLufs engages linked limiter when boosting hot transient to -6 LUFS
+    // G6: normalize51ToTargetLufs engages linked limiter when boosting high-crest transient to -10 LUFS
     {
-        auto buf = make51Sine(kFrames, kSr, surround::FL, 0.3f, 1000.0);
-        const auto rep = surround::normalize51ToTargetLufs(buf.data(), kFrames, -6.0, kSr, 0.891251f);
+        auto buf = make51Sine(kFrames, kSr, surround::FL, 0.1f, 1000.0); // ~ -23 LUFS
+        buf[1000 * surround::kChannelCount + surround::FL] = 0.9f;       // high-crest transient spike
+        const auto rep = surround::normalize51ToTargetLufs(buf.data(), kFrames, -10.0, kSr, 0.891251f);
         if (rep.limiterEngaged && rep.meter.peakLinear[surround::FL] <= 0.892) {
             qInfo() << "[wave77] G6 PASS: linked limiter engaged at -1.0 dBTP ceiling (peak="
                     << QString::number(rep.meter.peakLinear[surround::FL], 'f', 4) << ")";
