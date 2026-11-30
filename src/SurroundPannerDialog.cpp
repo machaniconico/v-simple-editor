@@ -197,6 +197,9 @@ SurroundPannerDialog::SurroundPannerDialog(QWidget *parent)
     m_powerLabel = new QLabel(QStringLiteral("Main Power Sum: 1.000"), this);
     m_powerLabel->setObjectName(QStringLiteral("surround_power_label"));
     meterGrid->addWidget(m_powerLabel, surround::kChannelCount, 0, 1, 3);
+    m_meterReadoutLabel = new QLabel(QStringLiteral("Peak: -96.0 dBFS | OK"), this);
+    m_meterReadoutLabel->setObjectName(QStringLiteral("surround_meter_readout_label"));
+    meterGrid->addWidget(m_meterReadoutLabel, surround::kChannelCount + 1, 0, 1, 3);
     root->addWidget(meterBox);
 
     auto *actionRow = new QHBoxLayout();
@@ -323,6 +326,34 @@ bool SurroundPannerDialog::exportTestWav51(const QString &wavPath, QString *erro
     std::vector<float> out51(kFrames * surround::kChannelCount, 0.0f);
     surround::panMonoTo51(mono.data(), out51.data(), kFrames, params(), false);
     return surround::writeWav51(wavPath, out51.data(), kFrames, kSampleRate, errorOut);
+}
+
+void SurroundPannerDialog::feedLiveMeterReading(const surround::SurroundMeterReading &reading)
+{
+    m_lastMeter = reading;
+    for (int ch = 0; ch < surround::kChannelCount; ++ch) {
+        const double pk = qBound(0.0, reading.peakLinear[ch], 1.0);
+        if (m_gainBars[ch])
+            m_gainBars[ch]->setValue(qRound(pk * 100.0));
+        if (m_gainLabels[ch])
+            m_gainLabels[ch]->setText(QStringLiteral("%1 dB").arg(reading.rmsDb[ch], 0, 'f', 1));
+    }
+    if (m_meterReadoutLabel) {
+        const QString status = reading.clipping ? QStringLiteral("CLIP") : QStringLiteral("OK");
+        m_meterReadoutLabel->setText(
+            QStringLiteral("Peak: %1 dBFS | %2").arg(reading.maxPeakDb, 0, 'f', 1).arg(status));
+    }
+}
+
+bool SurroundPannerDialog::exportMultiTrackWav51(
+    const QString &wavPath,
+    const QVector<std::pair<int, std::vector<float>>> &trackStereoBuffers,
+    int sampleRate,
+    surround::SurroundMeterReading *meterOut,
+    QString *errorOut) const
+{
+    return surround::renderLimitedMultiTrack51Wav(
+        wavPath, trackStereoBuffers, projectState(), sampleRate, 0.988553f, meterOut, errorOut);
 }
 
 void SurroundPannerDialog::onSpinChanged()

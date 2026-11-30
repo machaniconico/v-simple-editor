@@ -91,7 +91,7 @@ jobs:
         run: |
           $env:PATH = "$env:QT_ROOT_DIR\bin;$env:FFMPEG_ROOT\bin;$env:PATH"
           $exe = "build_win\v-simple-editor.exe"
-          $suites = @("list", "tracker-preset", "hdr-routing", "radeon-amf", "puppet-arap", "context-menu-order", "camera-raw", "surround-controller", "external-plugin-host", "wave53-native-controller", "wave54-external-plugin-chains", "wave55-export-hid-parity", "wave56-gpu-shader-pipeline", "wave57-ofx-full-host", "wave58-vst3-com-host", "wave59-bayer-dng-stress", "wave60-gpu-fx-production", "wave61-dng-timeline-render", "wave62-plugin-gui-full", "wave63-mcp-pro-tools", "wave64-parser-fuzz-hardening", "wave65-undo-4k-audit", "wave66-gpu-lut-production")
+          $suites = @("list", "tracker-preset", "hdr-routing", "radeon-amf", "puppet-arap", "context-menu-order", "camera-raw", "surround-controller", "external-plugin-host", "wave53-native-controller", "wave54-external-plugin-chains", "wave55-export-hid-parity", "wave56-gpu-shader-pipeline", "wave57-ofx-full-host", "wave58-vst3-com-host", "wave59-bayer-dng-stress", "wave60-gpu-fx-production", "wave61-dng-timeline-render", "wave62-plugin-gui-full", "wave63-mcp-pro-tools", "wave64-parser-fuzz-hardening", "wave65-undo-4k-audit", "wave66-gpu-lut-production", "wave67-surround-meter-limiter")
           $fail = 0
           foreach ($s in $suites) {
             $log = Join-Path $env:TEMP ("ci_st_" + $s + ".log")
