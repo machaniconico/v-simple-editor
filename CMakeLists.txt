@@ -432,6 +432,7 @@ add_executable(${PROJECT_NAME} ${APP_EXECUTABLE_TYPE}
     src/selftests/wave76_project_health_dialog_selftest.cpp
     src/selftests/wave77_surround_bs1770_lufs_selftest.cpp
     src/selftests/wave78_dng_gpu_e2e_selftest.cpp
+    src/selftests/wave79_mainwindow_health_menu_selftest.cpp
     src/StreamingAuthHarness.h
     src/StreamingAuthHarness.cpp
     src/selftests/platform_loudness_selftest.cpp
