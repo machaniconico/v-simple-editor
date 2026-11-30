@@ -42,11 +42,16 @@ QJsonObject OfxClipPluginSlot::toJson() const
 
 OfxClipPluginSlot OfxClipPluginSlot::fromJson(const QJsonObject &obj)
 {
+    constexpr int kMaxParamsPerSlot = 256;
     OfxClipPluginSlot s;
     s.pluginName = obj.value(QStringLiteral("pluginName")).toString();
     s.enabled = obj.value(QStringLiteral("enabled")).toBool(true);
-    for (const QJsonValue &v : obj.value(QStringLiteral("params")).toArray())
-        s.params.append(v.toDouble(0.0));
+    for (const QJsonValue &v : obj.value(QStringLiteral("params")).toArray()) {
+        if (s.params.size() >= kMaxParamsPerSlot)
+            break;
+        const double d = v.toDouble(0.0);
+        s.params.append(std::isfinite(d) ? d : 0.0);
+    }
     return s;
 }
 
@@ -75,12 +80,17 @@ QJsonObject Vst3TrackPluginSlot::toJson() const
 
 Vst3TrackPluginSlot Vst3TrackPluginSlot::fromJson(const QJsonObject &obj)
 {
+    constexpr int kMaxParamsPerSlot = 256;
     Vst3TrackPluginSlot s;
     s.pluginId = obj.value(QStringLiteral("pluginId")).toString();
     s.pluginName = obj.value(QStringLiteral("pluginName")).toString();
     s.enabled = obj.value(QStringLiteral("enabled")).toBool(true);
-    for (const QJsonValue &v : obj.value(QStringLiteral("params")).toArray())
-        s.params.append(v.toDouble(0.0));
+    for (const QJsonValue &v : obj.value(QStringLiteral("params")).toArray()) {
+        if (s.params.size() >= kMaxParamsPerSlot)
+            break;
+        const double d = v.toDouble(0.0);
+        s.params.append(std::isfinite(d) ? d : 0.0);
+    }
     return s;
 }
 
@@ -134,11 +144,17 @@ QJsonObject ExternalPluginProjectState::toJson() const
 
 ExternalPluginProjectState ExternalPluginProjectState::fromJson(const QJsonObject &obj)
 {
+    constexpr int kMaxSlotsPerChain = 64;
+    constexpr int kMaxTrackIndex = 4096;
     ExternalPluginProjectState st;
     const QJsonObject ofxObj = obj.value(QStringLiteral("ofxClips")).toObject();
     for (auto it = ofxObj.constBegin(); it != ofxObj.constEnd(); ++it) {
+        if (it.key().isEmpty())
+            continue;
         QVector<OfxClipPluginSlot> slotsVec;
         for (const QJsonValue &v : it.value().toArray()) {
+            if (slotsVec.size() >= kMaxSlotsPerChain)
+                break;
             if (v.isObject()) {
                 OfxClipPluginSlot s = OfxClipPluginSlot::fromJson(v.toObject());
                 if (!s.pluginName.isEmpty())
@@ -153,10 +169,12 @@ ExternalPluginProjectState ExternalPluginProjectState::fromJson(const QJsonObjec
     for (auto it = vstObj.constBegin(); it != vstObj.constEnd(); ++it) {
         bool ok = false;
         const int trackIdx = it.key().toInt(&ok);
-        if (!ok || trackIdx < 0)
+        if (!ok || trackIdx < 0 || trackIdx > kMaxTrackIndex)
             continue;
         QVector<Vst3TrackPluginSlot> slotsVec;
         for (const QJsonValue &v : it.value().toArray()) {
+            if (slotsVec.size() >= kMaxSlotsPerChain)
+                break;
             if (v.isObject()) {
                 Vst3TrackPluginSlot s = Vst3TrackPluginSlot::fromJson(v.toObject());
                 if (!s.pluginId.isEmpty())

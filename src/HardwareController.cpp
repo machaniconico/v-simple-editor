@@ -4,6 +4,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 
+#include <algorithm>
 #include <cmath>
 
 namespace hwctrl {
@@ -54,10 +55,11 @@ ControllerBinding ControllerBinding::fromJson(const QJsonObject &obj)
 {
     ControllerBinding b;
     b.protocol = protocolFromString(obj.value(QStringLiteral("protocol")).toString());
-    b.channel = obj.value(QStringLiteral("channel")).toInt(0);
-    b.code = obj.value(QStringLiteral("code")).toInt(0);
+    b.channel = std::clamp(obj.value(QStringLiteral("channel")).toInt(0), 0, 255);
+    b.code = std::clamp(obj.value(QStringLiteral("code")).toInt(0), 0, 65535);
     b.actionId = obj.value(QStringLiteral("actionId")).toString();
-    b.sensitivity = obj.value(QStringLiteral("sensitivity")).toDouble(1.0);
+    const double sens = obj.value(QStringLiteral("sensitivity")).toDouble(1.0);
+    b.sensitivity = std::isfinite(sens) ? std::clamp(sens, -1000.0, 1000.0) : 1.0;
     b.relative = obj.value(QStringLiteral("relative")).toBool(false);
     return b;
 }
@@ -76,10 +78,13 @@ QJsonObject ControllerProfile::toJson() const
 
 ControllerProfile ControllerProfile::fromJson(const QJsonObject &obj)
 {
+    constexpr int kMaxBindings = 1024;
     ControllerProfile p;
     p.name = obj.value(QStringLiteral("name")).toString();
     p.deviceHint = obj.value(QStringLiteral("deviceHint")).toString();
     for (const QJsonValue &v : obj.value(QStringLiteral("bindings")).toArray()) {
+        if (p.bindings.size() >= kMaxBindings)
+            break;
         if (v.isObject()) {
             ControllerBinding b = ControllerBinding::fromJson(v.toObject());
             if (!b.actionId.isEmpty())

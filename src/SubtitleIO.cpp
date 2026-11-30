@@ -16,6 +16,8 @@ namespace subtitle {
 
 QString formatSrtTimestamp(qint64 ms)
 {
+    if (ms < 0)
+        ms = 0;
     const qint64 h   = ms / 3600000;
     const qint64 m   = (ms % 3600000) / 60000;
     const qint64 s   = (ms % 60000) / 1000;
@@ -29,6 +31,8 @@ QString formatSrtTimestamp(qint64 ms)
 
 QString formatVttTimestamp(qint64 ms)
 {
+    if (ms < 0)
+        ms = 0;
     const qint64 h   = ms / 3600000;
     const qint64 m   = (ms % 3600000) / 60000;
     const qint64 s   = (ms % 60000) / 1000;
@@ -49,10 +53,14 @@ qint64 parseSrtTimestamp(const QString& s)
     const QRegularExpressionMatch m = re.match(s.trimmed());
     if (!m.hasMatch())
         return -1;
-    const qint64 h   = m.captured(1).toLongLong();
-    const qint64 min = m.captured(2).toLongLong();
-    const qint64 sec = m.captured(3).toLongLong();
-    const qint64 ms  = m.captured(4).toLongLong();
+    bool okH = false, okM = false, okS = false, okMs = false;
+    const qint64 h   = m.captured(1).toLongLong(&okH);
+    const qint64 min = m.captured(2).toLongLong(&okM);
+    const qint64 sec = m.captured(3).toLongLong(&okS);
+    const qint64 ms  = m.captured(4).toLongLong(&okMs);
+    constexpr qint64 kMaxHours = 999999; // prevents qint64 ms overflow
+    if (!okH || !okM || !okS || !okMs || h < 0 || h > kMaxHours)
+        return -1;
     return (h * 3600 + min * 60 + sec) * 1000 + ms;
 }
 
@@ -65,10 +73,14 @@ qint64 parseVttTimestamp(const QString& s)
     const QRegularExpressionMatch m = re.match(s.trimmed());
     if (!m.hasMatch())
         return -1;
-    const qint64 h   = m.captured(1).isEmpty() ? 0 : m.captured(1).toLongLong();
-    const qint64 min = m.captured(2).toLongLong();
-    const qint64 sec = m.captured(3).toLongLong();
-    const qint64 ms  = m.captured(4).toLongLong();
+    bool okH = true, okM = false, okS = false, okMs = false;
+    const qint64 h   = m.captured(1).isEmpty() ? 0 : m.captured(1).toLongLong(&okH);
+    const qint64 min = m.captured(2).toLongLong(&okM);
+    const qint64 sec = m.captured(3).toLongLong(&okS);
+    const qint64 ms  = m.captured(4).toLongLong(&okMs);
+    constexpr qint64 kMaxHours = 999999;
+    if (!okH || !okM || !okS || !okMs || h < 0 || h > kMaxHours)
+        return -1;
     return (h * 3600 + min * 60 + sec) * 1000 + ms;
 }
 
@@ -95,10 +107,14 @@ static qint64 parseTimestampLenient(const QString& s, QChar sep)
     const QRegularExpressionMatch m = (sep == ',' ? srt : vtt).match(s.trimmed());
     if (!m.hasMatch())
         return -1;
-    const qint64 h   = m.captured(1).toLongLong();
-    const qint64 min = m.captured(2).toLongLong();
-    const qint64 sec = m.captured(3).toLongLong();
-    const qint64 ms  = m.captured(4).leftJustified(3, '0').toLongLong();
+    bool okH = true, okM = false, okS = false, okMs = false;
+    const qint64 h   = m.captured(1).isEmpty() ? 0 : m.captured(1).toLongLong(&okH);
+    const qint64 min = m.captured(2).toLongLong(&okM);
+    const qint64 sec = m.captured(3).toLongLong(&okS);
+    const qint64 ms  = m.captured(4).leftJustified(3, '0').toLongLong(&okMs);
+    constexpr qint64 kMaxHours = 999999;
+    if (!okH || !okM || !okS || !okMs || h < 0 || h > kMaxHours)
+        return -1;
     return (h * 3600 + min * 60 + sec) * 1000 + ms;
 }
 

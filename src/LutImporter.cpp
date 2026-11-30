@@ -33,6 +33,8 @@ LutData LutImporter::loadCubeFile(const QString &filePath)
     QTextStream in(&file);
     bool is1D = false;
     bool badDomain = false;
+    bool badEntry = false;
+    constexpr qsizetype kMaxCubeTableEntries = 256LL * 256LL * 256LL; // 256^3 max
 
     while (!in.atEnd()) {
         QString line = in.readLine().trimmed();
@@ -103,17 +105,27 @@ LutData LutImporter::loadCubeFile(const QString &filePath)
         // Parse RGB triplet
         QStringList parts = line.split(QRegularExpression("\\s+"), Qt::SkipEmptyParts);
         if (parts.size() >= 3) {
-            bool okR, okG, okB;
+            bool okR = false, okG = false, okB = false;
             float r = parts[0].toFloat(&okR);
             float g = parts[1].toFloat(&okG);
             float b = parts[2].toFloat(&okB);
-            if (okR && okG && okB)
-                lut.table.append(QVector3D(r, g, b));
+            if (!okR || !okG || !okB || !std::isfinite(r) || !std::isfinite(g) || !std::isfinite(b)) {
+                badEntry = true;
+                break;
+            }
+            const qsizetype limit = (lut.size > 0)
+                ? (is1D ? qsizetype(lut.size) : qsizetype(lut.size) * lut.size * lut.size)
+                : kMaxCubeTableEntries;
+            if (lut.table.size() >= limit) {
+                badEntry = true;
+                break;
+            }
+            lut.table.append(QVector3D(r, g, b));
         }
     }
 
-    // A domain that is malformed or has max <= min on any channel invalidates the LUT
-    if (badDomain || lut.domainMax.x() <= lut.domainMin.x() || lut.domainMax.y() <= lut.domainMin.y()
+    // A malformed entry, malformed domain, or domain with max <= min invalidates the LUT
+    if (badEntry || badDomain || lut.domainMax.x() <= lut.domainMin.x() || lut.domainMax.y() <= lut.domainMin.y()
         || lut.domainMax.z() <= lut.domainMin.z()) {
         lut.size = 0;
         lut.table.clear();
@@ -290,6 +302,8 @@ QImage LutImporter::applyLutWithIntensity(const QImage &image, const LutData &lu
 
 QImage LutImporter::generatePreview(const LutData &lutData, int previewSize)
 {
+    if (previewSize < 2)
+        previewSize = 2;
     // Create a colour gradient image: horizontal = hue, vertical = brightness
     QImage gradient(previewSize, previewSize, QImage::Format_RGB888);
 
