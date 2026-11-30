@@ -231,16 +231,19 @@ CameraRawParams CameraRawParams::fromJson(const QJsonObject &obj)
     CameraRawParams p;
     if (obj.isEmpty())
         return p;
+    auto finiteClamp = [](double v, double lo, double hi, double def) {
+        return std::isfinite(v) ? std::clamp(v, lo, hi) : def;
+    };
     p.enabled = obj.value(QStringLiteral("enabled")).toBool(false);
-    p.exposureEv = std::clamp(obj.value(QStringLiteral("exposureEv")).toDouble(0.0), -5.0, 5.0);
+    p.exposureEv = finiteClamp(obj.value(QStringLiteral("exposureEv")).toDouble(0.0), -5.0, 5.0, 0.0);
     p.iso = std::clamp(obj.value(QStringLiteral("iso")).toInt(800), 100, 12800);
     p.baseIso = std::clamp(obj.value(QStringLiteral("baseIso")).toInt(800), 100, 12800);
-    p.colorTempK = std::clamp(obj.value(QStringLiteral("colorTempK")).toDouble(5600.0), 2000.0, 12000.0);
-    p.tint = std::clamp(obj.value(QStringLiteral("tint")).toDouble(0.0), -100.0, 100.0);
-    p.highlightRecovery = std::clamp(obj.value(QStringLiteral("highlightRecovery")).toDouble(0.0), 0.0, 1.0);
-    p.shadowLift = std::clamp(obj.value(QStringLiteral("shadowLift")).toDouble(0.0), -1.0, 1.0);
-    p.contrast = std::clamp(obj.value(QStringLiteral("contrast")).toDouble(0.0), -1.0, 1.0);
-    p.saturation = std::clamp(obj.value(QStringLiteral("saturation")).toDouble(1.0), 0.0, 2.0);
+    p.colorTempK = finiteClamp(obj.value(QStringLiteral("colorTempK")).toDouble(5600.0), 2000.0, 12000.0, 5600.0);
+    p.tint = finiteClamp(obj.value(QStringLiteral("tint")).toDouble(0.0), -100.0, 100.0, 0.0);
+    p.highlightRecovery = finiteClamp(obj.value(QStringLiteral("highlightRecovery")).toDouble(0.0), 0.0, 1.0, 0.0);
+    p.shadowLift = finiteClamp(obj.value(QStringLiteral("shadowLift")).toDouble(0.0), -1.0, 1.0, 0.0);
+    p.contrast = finiteClamp(obj.value(QStringLiteral("contrast")).toDouble(0.0), -1.0, 1.0, 0.0);
+    p.saturation = finiteClamp(obj.value(QStringLiteral("saturation")).toDouble(1.0), 0.0, 2.0, 1.0);
     const int g = obj.value(QStringLiteral("decodeGamma")).toInt(0);
     if (g >= 0 && g <= static_cast<int>(RawGammaSpace::RedLog3G10))
         p.decodeGamma = static_cast<RawGammaSpace>(g);

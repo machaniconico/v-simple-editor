@@ -58,11 +58,14 @@ SurroundPanParams SurroundPanParams::fromJson(const QJsonObject &obj)
     SurroundPanParams p;
     if (obj.isEmpty())
         return p;
-    p.panX = std::clamp(obj.value(QStringLiteral("panX")).toDouble(0.0), -1.0, 1.0);
-    p.panY = std::clamp(obj.value(QStringLiteral("panY")).toDouble(1.0), -1.0, 1.0);
-    p.centerWeight = std::clamp(obj.value(QStringLiteral("centerWeight")).toDouble(0.0), 0.0, 1.0);
-    p.lfeSend = std::clamp(obj.value(QStringLiteral("lfeSend")).toDouble(0.0), 0.0, 1.0);
-    p.divergence = std::clamp(obj.value(QStringLiteral("divergence")).toDouble(0.0), 0.0, 1.0);
+    auto finiteClamp = [](double v, double lo, double hi, double def) {
+        return std::isfinite(v) ? std::clamp(v, lo, hi) : def;
+    };
+    p.panX = finiteClamp(obj.value(QStringLiteral("panX")).toDouble(0.0), -1.0, 1.0, 0.0);
+    p.panY = finiteClamp(obj.value(QStringLiteral("panY")).toDouble(1.0), -1.0, 1.0, 1.0);
+    p.centerWeight = finiteClamp(obj.value(QStringLiteral("centerWeight")).toDouble(0.0), 0.0, 1.0, 0.0);
+    p.lfeSend = finiteClamp(obj.value(QStringLiteral("lfeSend")).toDouble(0.0), 0.0, 1.0, 0.0);
+    p.divergence = finiteClamp(obj.value(QStringLiteral("divergence")).toDouble(0.0), 0.0, 1.0, 0.0);
     return p;
 }
 
@@ -322,11 +325,12 @@ SurroundProjectState SurroundProjectState::fromJson(const QJsonObject &obj)
     SurroundProjectState st;
     st.includeLfeInDownmix = obj.value(QStringLiteral("includeLfeInDownmix")).toBool(false);
     st.exportSurround51 = obj.value(QStringLiteral("exportSurround51")).toBool(false);
+    constexpr int kMaxTrackIndex = 4096;
     const QJsonObject tracksObj = obj.value(QStringLiteral("tracks")).toObject();
     for (auto it = tracksObj.constBegin(); it != tracksObj.constEnd(); ++it) {
         bool ok = false;
         const int idx = it.key().toInt(&ok);
-        if (ok && idx >= 0 && it.value().isObject()) {
+        if (ok && idx >= 0 && idx <= kMaxTrackIndex && it.value().isObject()) {
             const SurroundPanParams p = SurroundPanParams::fromJson(it.value().toObject());
             if (!p.isDefault())
                 st.trackParams.insert(idx, p);
