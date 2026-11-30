@@ -224,6 +224,7 @@ int runWave61DngTimelineRenderSelftest();
 int runWave62PluginGuiFullSelftest();
 int runWave63McpProToolsSelftest();
 int runWave64ParserFuzzHardeningSelftest();
+int runWave65Undo4kAuditSelftest();
 int runLoudnessExportWireSelftest();
 int runLoudnessPersistSelftest();
 int runLoudnessSelftest();
@@ -1074,6 +1075,8 @@ const ArgvSelftestEntry kArgvSelftests[] = {
       "Wave 63 MCP Pro NLE Tools (72 total): get/set_clip_camera_raw (+1-step Undo), get_surround_state / set_track_surround_pan (+AudioMixer sync), get/set_external_plugin_chain & error guards (8 gates)" },
     { "wave64-parser-fuzz-hardening", "VEDITOR_WAVE64_PARSER_FUZZ_HARDENING_SELFTEST", runWave64ParserFuzzHardeningSelftest, false,
       "Wave 64 Parser Boundary & Fuzz Hardening: .cube LUT NaN/Inf/overflow, SRT/VTT timestamp overflow, ProjectFile corrupt JSON corpus, Surround/CameraRAW/PluginChain/HardwareController NaN & DoS caps, malicious TIFF/DNG corpus (8 gates)" },
+    { "wave65-undo-4k-audit", "VEDITOR_WAVE65_UNDO_4K_AUDIT_SELFTEST", runWave65Undo4kAuditSelftest, true,
+      "Wave 65 Compound Undo/Redo, Unified .veditor Persistence (CameraRAW+Surround5.1+OFX/VST3), 4K 60f GPU Grade / 30f GPU FX / 15f Zero-Copy Stress & DNG LRU Eviction Audit (8 gates)" },
     { "gpu-composite-flag", "VEDITOR_GPU_COMPOSITE_FLAG_SELFTEST", runGpuCompositeFlagSelftest, false,
       "GPU合成フラグ解決(env OR settings)の純粋リゾルバ検証" },
     { "gpu-composite-math", "VEDITOR_GPU_COMPOSITE_MATH_SELFTEST", runGpuCompositeMathSelftest, false,
