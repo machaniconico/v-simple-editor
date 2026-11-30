@@ -357,10 +357,10 @@ OfxStatus paramGetValue(OfxParamHandle p, ...)
     return st;
 }
 
-OfxStatus paramGetValueAtTime(OfxParamHandle p, OfxTime /*time*/, ...)
+OfxStatus paramGetValueAtTime(OfxParamHandle p, OfxTime time, ...)
 {
     va_list args;
-    va_start(args, p);
+    va_start(args, time);
     const OfxStatus st = paramGetValueVa(p, args);
     va_end(args);
     return st;
@@ -375,10 +375,10 @@ OfxStatus paramSetValue(OfxParamHandle p, ...)
     return st;
 }
 
-OfxStatus paramSetValueAtTime(OfxParamHandle p, OfxTime /*time*/, ...)
+OfxStatus paramSetValueAtTime(OfxParamHandle p, OfxTime time, ...)
 {
     va_list args;
-    va_start(args, p);
+    va_start(args, time);
     const OfxStatus st = paramSetValueVa(p, args);
     va_end(args);
     return st;
