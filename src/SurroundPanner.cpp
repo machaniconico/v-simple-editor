@@ -323,7 +323,7 @@ SurroundProjectState SurroundProjectState::fromJson(const QJsonObject &obj)
     st.includeLfeInDownmix = obj.value(QStringLiteral("includeLfeInDownmix")).toBool(false);
     st.exportSurround51 = obj.value(QStringLiteral("exportSurround51")).toBool(false);
     const QJsonObject tracksObj = obj.value(QStringLiteral("tracks")).toObject();
-    for (auto it = tracksObj.cbegin(); it != tracksObj.cend(); ++it) {
+    for (auto it = tracksObj.constBegin(); it != tracksObj.constEnd(); ++it) {
         bool ok = false;
         const int idx = it.key().toInt(&ok);
         if (ok && idx >= 0 && it.value().isObject()) {
