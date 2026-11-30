@@ -1,13 +1,13 @@
 # doc_ref_check anchors (UTF-8): path:range<TAB>literal. The first TAB splits; the literal may contain spaces.
 # The key is the resolved reference (a basename is enough when it is unique); the literal must appear in the range (+- --slack).
 # A literal shorter than 6 chars or on more than 3 lines of the target is a WEAK_ANCHOR; one no reference uses is an UNUSED_ANCHOR.
-README.md:841	ブラシを持つクリップの RenderInPlace
+README.md:842	ブラシを持つクリップの RenderInPlace
 src/AudioExportMix.cpp:297	audioexport::sortedDedupedEnvelope(
 src/AudioExportMix.cpp:309	audio::clampClipGain(point.gain)
 src/AudioExportMix.cpp:323	audioexport::mergeDuckingEnvelope(
 src/AudioExportMix.cpp:480-488	const auto trackAudible = [&](int track)
 src/AudioExportMix.cpp:51	audio::clampClipGain(entry.volume)
-src/AudioMixer.cpp:934	double gain = audio::clampClipGain(clipGain);
+src/AudioMixer.cpp:935	double gain = audio::clampClipGain(clipGain);
 src/AudioMixerDock.cpp:198-203	m_timeline->toggleMuteTrack(i);
 src/AutoSave.cpp:88-99	project_autosave_utc_%1_
 src/Camera3D.cpp:325	layer3D.isDefaultIgnoringWorld()
@@ -29,7 +29,7 @@ src/MainWindow.cpp:10159	active.layer.layer3D = clipanim::layer3DAt(
 src/MainWindow.cpp:10201	activeLayers[a].layer.zOrder < activeLayers[b].layer.zOrder
 src/MainWindow.cpp:10248-10255	if (!hasTrackMatteLayer)
 src/PlanarTrackerDialog.cpp:920	m_cameraFovWarning->setText(
-src/ProjectFile.cpp:1713	clip.dynamicTimeOffsetSec != 0.0
+src/ProjectFile.cpp:1725	clip.dynamicTimeOffsetSec != 0.0
 src/RenderInPlace.cpp:27-29	The brush (brushData, brush_progress) is drawn
 src/RenderInPlace.cpp:393-404	overlayShiftTimelineSec = prefix - videoStart;
 src/RenderInPlace.cpp:45	to.text3DConfig = from.text3DConfig;
@@ -47,9 +47,9 @@ src/Timeline.cpp:2049	clip.timeRemapCurve.sliced(fromSec, toSec, mn)
 src/Timeline.cpp:2199-2202	secondHalf.timeRemapCurve = timeremap::TimeRemapCurve{};
 src/Timeline.cpp:2207	secondHalf.leadIn = Transition{};
 src/Timeline.cpp:2280	secondHalf.dynamicTimeOffsetSec += cutLocalSec;
-src/TimelineFrameRenderer.cpp:1904	bool timelineBrushWantsSpecialPath(
-src/TimelineFrameRenderer.cpp:2384-2387	hit.decodable = clipgeom::isNullObjectFilePath(
-src/TimelineFrameRenderer.cpp:3502	V1 base painted last
+src/TimelineFrameRenderer.cpp:1905	bool timelineBrushWantsSpecialPath(
+src/TimelineFrameRenderer.cpp:2392-2395	hit.decodable = clipgeom::isNullObjectFilePath(
+src/TimelineFrameRenderer.cpp:3510	V1 base painted last
 src/VideoPlayer.cpp:4519	tlrender::EchoFrameProvider echoFrameProvider;
 src/VideoPlayer.cpp:4606	return VideoEffectProcessor::applyEffectStack(
 src/clipanim/ClipAnim.cpp:712	Layer3DTransform layer3DAt(
