@@ -36,27 +36,29 @@ int runWave63McpProToolsSelftest()
     MainWindow mw;
     mcp::McpToolRegistry registry;
     mcp::McpEditorTools tools(&mw, &registry);
-    tools.registerAll();
+    tools.registerReadTools();
+    tools.registerWriteTools();
 
     auto callTool = [&](const QString &name, const QJsonObject &args, bool *isErrorOut = nullptr) -> QJsonObject {
-        const auto res = registry.invoke(name, args);
-        if (isErrorOut) *isErrorOut = res.isError;
-        return res.structured;
+        bool found = false;
+        QString errStr;
+        const QJsonObject out = registry.callTool(name, args, &found, &errStr);
+        if (isErrorOut) *isErrorOut = (!found || !errStr.isEmpty());
+        return out;
     };
 
     // ── G1: All 6 tools registered ───────────────────────────────────────────
     {
-        const auto defs = registry.listTools();
-        QSet<QString> names;
-        for (const auto &d : defs) names.insert(d.name);
+        const auto toolNameList = registry.toolNames();
+        QSet<QString> names(toolNameList.begin(), toolNameList.end());
         const bool allPresent = names.contains(QStringLiteral("get_clip_camera_raw"))
                              && names.contains(QStringLiteral("set_clip_camera_raw"))
                              && names.contains(QStringLiteral("get_surround_state"))
                              && names.contains(QStringLiteral("set_track_surround_pan"))
                              && names.contains(QStringLiteral("get_external_plugin_chains"))
                              && names.contains(QStringLiteral("set_external_plugin_chain"));
-        gate("G1_Wave63McpToolsRegistered", allPresent && defs.size() >= 72,
-             QStringLiteral("total=%1 allPresent=%2").arg(defs.size()).arg(allPresent));
+        gate("G1_Wave63McpToolsRegistered", allPresent && toolNameList.size() >= 72,
+             QStringLiteral("total=%1 allPresent=%2").arg(toolNameList.size()).arg(allPresent));
     }
 
     // Add a clip to V1 for Camera RAW tests
