@@ -373,6 +373,8 @@ add_executable(${PROJECT_NAME} ${APP_EXECUTABLE_TYPE}
     src/color/ProRawFormatBridge.h
     src/audio/VoiceIsolationDsp.cpp
     src/audio/VoiceIsolationDsp.h
+    src/audio/SpatialAudio714.cpp
+    src/audio/SpatialAudio714.h
     src/ai/TranscriptTextEditor.cpp
     src/ai/TranscriptTextEditor.h
     src/CameraRawPanel.cpp
@@ -450,6 +452,7 @@ add_executable(${PROJECT_NAME} ${APP_EXECUTABLE_TYPE}
     src/selftests/wave85_gpu_playback_cache_selftest.cpp
     src/selftests/wave86_pro_raw_bridge_selftest.cpp
     src/selftests/wave87_ai_voice_transcript_selftest.cpp
+    src/selftests/wave88_spatial_audio_714_selftest.cpp
     src/StreamingAuthHarness.h
     src/StreamingAuthHarness.cpp
     src/selftests/platform_loudness_selftest.cpp
