@@ -242,6 +242,7 @@ int runWave79MainWindowHealthMenuSelftest();
 int runWave80RealHwProbeSelftest();
 int runWave81GpuSettingsToggleSelftest();
 int runWave82SurroundLufsUiSelftest();
+int runWave84OopPluginScannerSelftest();
 int runLoudnessExportWireSelftest();
 int runLoudnessPersistSelftest();
 int runLoudnessSelftest();
@@ -1128,6 +1129,8 @@ const ArgvSelftestEntry kArgvSelftests[] = {
       "Wave 81 GPU Shader Pipeline GUI Toggle & QSettings Persistence (env override, MainWindow Tools action, TimelineFrameRenderer activation, 0 shortcut conflicts) (8 gates)" },
     { "wave82-surround-lufs-ui", "VEDITOR_WAVE82_SURROUND_LUFS_UI_SELFTEST", runWave82SurroundLufsUiSelftest, true,
       "Wave 82 SurroundPannerDialog BS.1770-4 LUFS Normalization UI: target LUFS presets (-24/-14/-16/custom), live readout, normalized 5.1ch WAV export (8 gates)" },
+    { "wave84-oop-plugin-scanner", "VEDITOR_WAVE84_OOP_PLUGIN_SCANNER_SELFTEST", runWave84OopPluginScannerSelftest, true,
+      "Wave 84 Out-of-Process Sandboxed VST3/OFX Plugin Scanner: timeout kill, crash quarantine, mtime JSON cache & real system VST3 OOP scan (8 gates)" },
     { "gpu-composite-flag", "VEDITOR_GPU_COMPOSITE_FLAG_SELFTEST", runGpuCompositeFlagSelftest, false,
       "GPU合成フラグ解決(env OR settings)の純粋リゾルバ検証" },
     { "gpu-composite-math", "VEDITOR_GPU_COMPOSITE_MATH_SELFTEST", runGpuCompositeMathSelftest, false,
