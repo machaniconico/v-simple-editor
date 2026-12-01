@@ -71,9 +71,9 @@ QByteArray GpuSmartRenderCache::computeFrameKey(const Timeline *tl, qint64 timeU
                     continue;
                 ds << ti << ci << c.filePath << c.inPoint << c.outPoint << c.duration
                    << c.speed << c.opacity << c.lutFilePath << c.lutIntensity
-                   << c.cameraRaw.enabled << c.cameraRaw.exposureEv << c.cameraRaw.temperatureK
-                   << c.cameraRaw.tint << c.cameraRaw.contrast << c.cameraRaw.highlights
-                   << c.cameraRaw.shadows << c.cameraRaw.saturation
+                   << c.cameraRaw.enabled << c.cameraRaw.exposureEv << c.cameraRaw.colorTempK
+                   << c.cameraRaw.tint << c.cameraRaw.contrast << c.cameraRaw.highlightRecovery
+                   << c.cameraRaw.shadowLift << c.cameraRaw.saturation
                    << static_cast<int>(c.shapes.size())
                    << static_cast<int>(c.effects.size());
             }
