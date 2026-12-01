@@ -5,6 +5,7 @@
 #include <QPainter>
 #include <QPen>
 #include <algorithm>
+#include <cmath>
 
 namespace celanim {
 
@@ -29,18 +30,46 @@ QImage tintNonTransparent(const QImage &src, const QColor &tintColor)
     return out;
 }
 
+double clampFps(double frameRate)
+{
+    return std::isfinite(frameRate) ? std::clamp(frameRate, kMinFps, kMaxFps) : 12.0;
+}
+
 } // namespace
 
+QString sanitizeFilePrefix(const QString &prefix)
+{
+    QString out;
+    out.reserve(prefix.size());
+    for (const QChar ch : prefix) {
+        const ushort u = ch.unicode();
+        if (u < 0x20 || u == 0x7f)
+            continue;
+        if (QStringLiteral("/\\:*?\"<>|").contains(ch))
+            continue;
+        out += ch;
+    }
+    // Leading dots ("..", ".hidden") are dropped; the frame number and ".png" follow.
+    while (out.startsWith(QChar('.')))
+        out.remove(0, 1);
+    out = out.trimmed();
+    if (out.size() > 64)
+        out.truncate(64);
+    return out.isEmpty() ? QStringLiteral("cel_") : out;
+}
+
 CelAnimationDocument::CelAnimationDocument(int w, int h, double frameRate)
-    : width(qMax(32, w))
-    , height(qMax(32, h))
-    , fps(qMax(1.0, frameRate))
+    : width(std::clamp(w, kMinCanvasDimension, kMaxCanvasDimension))
+    , height(std::clamp(h, kMinCanvasDimension, kMaxCanvasDimension))
+    , fps(clampFps(frameRate))
 {
     frames.append(CelFrame{});
 }
 
 int CelAnimationDocument::addFrame(int insertAfter)
 {
+    if (!canAddFrame())
+        return -1;
     int idx = frames.size();
     if (insertAfter >= 0 && insertAfter < frames.size()) {
         idx = insertAfter + 1;
@@ -53,7 +82,7 @@ int CelAnimationDocument::addFrame(int insertAfter)
 
 int CelAnimationDocument::duplicateFrame(int frameIndex)
 {
-    if (frameIndex < 0 || frameIndex >= frames.size())
+    if (frameIndex < 0 || frameIndex >= frames.size() || !canAddFrame())
         return -1;
     const CelFrame copy = frames.at(frameIndex);
     const int idx = frameIndex + 1;
@@ -165,14 +194,18 @@ QStringList CelAnimationDocument::exportPngSequence(const QString &outputDir,
                                                     QString *errorOut) const
 {
     QStringList written;
-    if (outputDir.isEmpty()) {
+    if (outputDir.trimmed().isEmpty()) {
         if (errorOut) *errorOut = QStringLiteral("outputDir is empty");
         return written;
     }
-    QDir().mkpath(outputDir);
+    if (!QDir().mkpath(outputDir)) {
+        if (errorOut) *errorOut = QStringLiteral("Failed to create outputDir: %1").arg(outputDir);
+        return written;
+    }
+    const QString safePrefix = sanitizeFilePrefix(prefix);
     QDir dir(outputDir);
     for (int i = 0; i < frames.size(); ++i) {
-        const QString name = QStringLiteral("%1%2.png").arg(prefix).arg(i + 1, 4, 10, QChar('0'));
+        const QString name = QStringLiteral("%1%2.png").arg(safePrefix).arg(i + 1, 4, 10, QChar('0'));
         const QString fullPath = dir.filePath(name);
         const QImage img = renderFrame(i, true);
         if (!img.save(fullPath, "PNG")) {
@@ -222,23 +255,33 @@ CelAnimationDocument CelAnimationDocument::fromJson(const QJsonObject &obj)
     doc.frames.clear();
     const QJsonArray frameArr = obj.value(QStringLiteral("frames")).toArray();
     for (const QJsonValue &fv : frameArr) {
+        if (doc.frames.size() >= kMaxFrameCount)
+            break;
         CelFrame fr;
         const QJsonArray strokeArr = fv.toObject().value(QStringLiteral("strokes")).toArray();
         for (const QJsonValue &sv : strokeArr) {
             const QJsonObject so = sv.toObject();
             CelStroke st;
-            st.width = so.value(QStringLiteral("width")).toDouble(4.0);
+            const double w = so.value(QStringLiteral("width")).toDouble(4.0);
+            st.width = std::isfinite(w) ? std::clamp(w, 0.5, 512.0) : 4.0;
             st.isEraser = so.value(QStringLiteral("isEraser")).toBool(false);
             const QColor c(so.value(QStringLiteral("color")).toString());
             if (c.isValid()) st.color = c;
             for (const QJsonValue &pv : so.value(QStringLiteral("points")).toArray()) {
                 const QJsonArray pair = pv.toArray();
-                if (pair.size() >= 2)
-                    st.points.append(QPointF(pair[0].toDouble(), pair[1].toDouble()));
+                if (pair.size() < 2)
+                    continue;
+                const double x = pair[0].toDouble();
+                const double y = pair[1].toDouble();
+                if (std::isfinite(x) && std::isfinite(y))
+                    st.points.append(QPointF(x, y));
             }
-            for (const QJsonValue &pr : so.value(QStringLiteral("pressures")).toArray())
-                st.pressures.append(pr.toDouble(1.0));
-            fr.strokes.append(st);
+            for (const QJsonValue &pr : so.value(QStringLiteral("pressures")).toArray()) {
+                const double p = pr.toDouble(1.0);
+                st.pressures.append(std::isfinite(p) ? std::clamp(p, 0.1, 1.0) : 1.0);
+            }
+            if (!st.points.isEmpty())
+                fr.strokes.append(st);
         }
         doc.frames.append(fr);
     }

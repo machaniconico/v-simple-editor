@@ -1,6 +1,7 @@
 #include "BlenderBpyBridge.h"
 
 #include <QProcess>
+#include <QDir>
 #include <QFileInfo>
 #include <QTemporaryFile>
 #include <QTextStream>
@@ -51,7 +52,7 @@ BridgeResult runBpyScript(const QString &blenderExePath,
         return result;
     }
 
-    result.exitCode    = proc.exitCode();
+    result.exitCode    = (proc.exitStatus() == QProcess::NormalExit) ? proc.exitCode() : -1;
     result.stdoutData  = QString::fromLocal8Bit(proc.readAllStandardOutput());
     result.stderrData  = QString::fromLocal8Bit(proc.readAllStandardError());
     return result;
@@ -74,7 +75,7 @@ BridgeResult convertBlendToGltf(const QString &blendPath,
 {
     // Write the embedded script to a temporary file
     QTemporaryFile tmpScript;
-    tmpScript.setFileTemplate(QStringLiteral("/tmp/veditor_bpy_XXXXXX.py"));
+    tmpScript.setFileTemplate(QDir::temp().filePath(QStringLiteral("veditor_bpy_XXXXXX.py")));
     tmpScript.setAutoRemove(true);
 
     if (!tmpScript.open()) {

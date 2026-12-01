@@ -40,6 +40,7 @@ public:
     }
 
 signals:
+    void strokeStarted();
     void strokeCommitted();
 
 protected:
@@ -114,8 +115,11 @@ private:
 
     void beginStroke(const QPointF &pos, double pressure)
     {
-        if (!m_doc) return;
+        if (!m_doc || m_frameIndex < 0 || m_frameIndex >= m_doc->frames.size()) return;
+        // Stop playback first so the frame cannot advance underneath an active stroke.
+        emit strokeStarted();
         m_drawing = true;
+        m_strokeFrameIndex = m_frameIndex;
         celanim::CelStroke st;
         st.color = m_color;
         st.width = m_width;
@@ -128,9 +132,12 @@ private:
 
     void continueStroke(const QPointF &pos, double pressure)
     {
-        if (!m_doc || m_frameIndex < 0 || m_frameIndex >= m_doc->frames.size())
+        // Points always go to the frame the stroke started on, even if the visible
+        // frame changed meanwhile.
+        const int frame = m_strokeFrameIndex;
+        if (!m_doc || frame < 0 || frame >= m_doc->frames.size())
             return;
-        auto &strokes = m_doc->frames[m_frameIndex].strokes;
+        auto &strokes = m_doc->frames[frame].strokes;
         if (strokes.isEmpty()) return;
         strokes.last().points.append(mapToDoc(pos));
         strokes.last().pressures.append(pressure);
@@ -140,12 +147,14 @@ private:
     void endStroke()
     {
         m_drawing = false;
+        m_strokeFrameIndex = -1;
         update();
         emit strokeCommitted();
     }
 
     celanim::CelAnimationDocument *m_doc = nullptr;
     int m_frameIndex = 0;
+    int m_strokeFrameIndex = -1;
     bool m_onionSkin = true;
     bool m_drawing = false;
     QColor m_color = Qt::black;
@@ -237,6 +246,7 @@ CelAnimationDialog::CelAnimationDialog(QWidget *parent)
 
     m_playTimer = new QTimer(this);
     connect(m_playTimer, &QTimer::timeout, this, &CelAnimationDialog::onPlayTick);
+    connect(m_canvas, &CelCanvasWidget::strokeStarted, m_playTimer, &QTimer::stop);
 
     connect(prevBtn, &QPushButton::clicked, this, &CelAnimationDialog::onPrevFrame);
     connect(nextBtn, &QPushButton::clicked, this, &CelAnimationDialog::onNextFrame);
@@ -281,13 +291,24 @@ QStringList CelAnimationDialog::exportSequenceToDir(const QString &dirPath, QStr
 
 void CelAnimationDialog::onAddFrame()
 {
-    m_currentFrame = m_doc.addFrame(m_currentFrame);
+    const int next = m_doc.addFrame(m_currentFrame);
+    if (next < 0) {
+        QMessageBox::information(this, QStringLiteral("コマ数の上限"),
+                                 QStringLiteral("コマ数は最大 %1 までです。").arg(celanim::kMaxFrameCount));
+        return;
+    }
+    m_currentFrame = next;
     refreshCanvasAndLabel();
 }
 
 void CelAnimationDialog::onDuplicateFrame()
 {
     const int next = m_doc.duplicateFrame(m_currentFrame);
+    if (next < 0 && !m_doc.canAddFrame()) {
+        QMessageBox::information(this, QStringLiteral("コマ数の上限"),
+                                 QStringLiteral("コマ数は最大 %1 までです。").arg(celanim::kMaxFrameCount));
+        return;
+    }
     if (next >= 0)
         m_currentFrame = next;
     refreshCanvasAndLabel();
@@ -350,8 +371,12 @@ void CelAnimationDialog::onExportPngSequence()
 
 void CelAnimationDialog::onToolParamsChanged()
 {
-    if (m_fpsCombo)
-        m_doc.fps = m_fpsCombo->currentData().toDouble();
+    if (m_fpsCombo) {
+        m_doc.fps = std::clamp(m_fpsCombo->currentData().toDouble(), celanim::kMinFps, celanim::kMaxFps);
+        // Keep an active playback in step with the newly chosen frame rate.
+        if (m_playTimer && m_playTimer->isActive())
+            m_playTimer->setInterval(qMax(16, static_cast<int>(std::llround(1000.0 / m_doc.fps))));
+    }
     if (m_canvas) {
         m_canvas->setOnionSkin(onionSkinEnabled());
         const QColor col = m_colorCombo ? m_colorCombo->currentData().value<QColor>() : QColor(Qt::black);

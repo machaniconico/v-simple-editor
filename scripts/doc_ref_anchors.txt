@@ -1,7 +1,7 @@
 # doc_ref_check anchors (UTF-8): path:range<TAB>literal. The first TAB splits; the literal may contain spaces.
 # The key is the resolved reference (a basename is enough when it is unique); the literal must appear in the range (+- --slack).
 # A literal shorter than 6 chars or on more than 3 lines of the target is a WEAK_ANCHOR; one no reference uses is an UNUSED_ANCHOR.
-README.md:883	ブラシを持つクリップの RenderInPlace
+README.md:881	ブラシを持つクリップの RenderInPlace
 src/AudioExportMix.cpp:298	audioexport::sortedDedupedEnvelope(
 src/AudioExportMix.cpp:310	audio::clampClipGain(point.gain)
 src/AudioExportMix.cpp:324	audioexport::mergeDuckingEnvelope(
@@ -19,15 +19,15 @@ src/GLPreview.cpp:1259	if (m_brushAnimation && !cameraBaked && !specialComposite
 src/GLPreview.cpp:159	clipanim::layer3DAt(clip, clipLocalSeconds)
 src/GLPreview.cpp:2255	m_projectCameraFrame = tlrender::renderFrameAt(
 src/GLPreview.cpp:2998	!m_solvePointOverlay.isEmpty()
-src/MainWindow.cpp:13425	400% = max
-src/MainWindow.cpp:17087	MainWindow::createNullAtSolvePoint(int index)
-src/MainWindow.cpp:17981-17984	applied.poses.cbegin(), applied.poses.cend()
-src/MainWindow.cpp:18001-18009	3D カメラ解析を適用できませんでした
-src/MainWindow.cpp:9754	preview/text3dProxyThreshold
-src/MainWindow.cpp:10158	active.layer.zOrder = trackIdx;
-src/MainWindow.cpp:10159	active.layer.layer3D = clipanim::layer3DAt(
-src/MainWindow.cpp:10201	activeLayers[a].layer.zOrder < activeLayers[b].layer.zOrder
-src/MainWindow.cpp:10248-10255	if (!hasTrackMatteLayer)
+src/MainWindow.cpp:13475	400% = max
+src/MainWindow.cpp:17137	MainWindow::createNullAtSolvePoint(int index)
+src/MainWindow.cpp:18031-18034	applied.poses.cbegin(), applied.poses.cend()
+src/MainWindow.cpp:18051-18059	3D カメラ解析を適用できませんでした
+src/MainWindow.cpp:9792	preview/text3dProxyThreshold
+src/MainWindow.cpp:10196	active.layer.zOrder = trackIdx;
+src/MainWindow.cpp:10197	active.layer.layer3D = clipanim::layer3DAt(
+src/MainWindow.cpp:10239	activeLayers[a].layer.zOrder < activeLayers[b].layer.zOrder
+src/MainWindow.cpp:10286-10293	if (!hasTrackMatteLayer)
 src/PlanarTrackerDialog.cpp:920	m_cameraFovWarning->setText(
 src/ProjectFile.cpp:1725	clip.dynamicTimeOffsetSec != 0.0
 src/RenderInPlace.cpp:27-29	The brush (brushData, brush_progress) is drawn
@@ -54,5 +54,5 @@ src/VideoPlayer.cpp:4519	tlrender::EchoFrameProvider echoFrameProvider;
 src/VideoPlayer.cpp:4606	return VideoEffectProcessor::applyEffectStack(
 src/clipanim/ClipAnim.cpp:712	Layer3DTransform layer3DAt(
 src/clipanim/ClipAnim.cpp:739	clipLocalSeconds + clip.dynamicTimeOffsetSec
-src/mcp/McpEditorTools.cpp:3239-3249	windowGuard->prepareExportAudioMix(
-src/mcp/McpEditorTools.cpp:3249	RenderQueue::setIntermediateProjectFile(job, audioMixPath)
+src/mcp/McpEditorTools.cpp:3241-3251	windowGuard->prepareExportAudioMix(
+src/mcp/McpEditorTools.cpp:3251	RenderQueue::setIntermediateProjectFile(job, audioMixPath)

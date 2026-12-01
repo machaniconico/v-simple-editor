@@ -7,6 +7,7 @@
 #include <QSettings>
 #include <QMutexLocker>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 
@@ -61,7 +62,8 @@ struct alignas(16) GradeCB {
 
     float liftR, liftG, liftB, lutIntensity;
     float gammaR, gammaG, gammaB, lutGridSize;
-    float gainR, gainG, gainB, pad0;
+    float gainR, gainG, gainB;
+    uint32_t decodeGamma;
 };
 
 struct alignas(16) BlendCB {
@@ -106,7 +108,8 @@ cbuffer GradeCB : register(b0) {
     float saturation;
     float liftR, liftG, liftB, lutIntensity;
     float gammaR, gammaG, gammaB, lutGridSize;
-    float gainR, gainG, gainB, pad0;
+    float gainR, gainG, gainB;
+    uint decodeGamma;
 };
 
 Texture2D<float4> srcTex : register(t0);
@@ -117,6 +120,28 @@ RWTexture2D<unorm float4> dstTex : register(u0);
 float srgbToLinear(float c) {
     c = clamp(c, 0.0, 1.0);
     return (c <= 0.04045) ? (c / 12.92) : pow((c + 0.055) / 1.055, 2.4);
+}
+
+float decodeRawGamma(float v, uint gammaMode) {
+    v = clamp(v, 0.0, 1.0);
+    if (gammaMode == 1u) { // Linear
+        return v;
+    }
+    if (gammaMode == 2u) { // ARRI LogC3
+        if (v > 0.1496582)
+            return max(0.0, (pow(10.0, (v - 0.385537) / 0.2471896) - 0.052272) / 5.555556);
+        return max(0.0, (v - 0.092809) / 5.367655);
+    }
+    if (gammaMode == 3u) { // Sony S-Log3
+        float cut = 171.2102946929 / 1023.0;
+        if (v >= cut)
+            return max(0.0, pow(10.0, (v * 1023.0 - 420.0) / 261.5) * 0.19 - 0.01);
+        return max(0.0, (v * 1023.0 - 95.0) * 0.01125000 / (171.2102946929 - 95.0));
+    }
+    if (gammaMode == 4u) { // RED Log3G10
+        return max(0.0, (pow(10.0, v / 0.224282) - 1.0) / 155.975327 - 0.01);
+    }
+    return srgbToLinear(v);
 }
 
 float linearToSrgb(float c) {
@@ -142,7 +167,9 @@ void main(uint3 tid : SV_DispatchThreadID) {
     float3 rgb = px.rgb;
 
     if (rawEnabled != 0) {
-        float3 lin = float3(srgbToLinear(rgb.r), srgbToLinear(rgb.g), srgbToLinear(rgb.b));
+        float3 lin = float3(decodeRawGamma(rgb.r, decodeGamma),
+                            decodeRawGamma(rgb.g, decodeGamma),
+                            decodeRawGamma(rgb.b, decodeGamma));
         lin *= float3(wbR, wbG, wbB) * evGain;
 
         lin.r = softKneeHighlight(lin.r, highlightRecovery);
@@ -155,8 +182,10 @@ void main(uint3 tid : SV_DispatchThreadID) {
             lin = max(lin + liftAmt * w, 0.0);
         }
         if (abs(contrast) > 1e-6) {
-            float slope = 1.0 + contrast;
-            lin = max(0.18 + (lin - 0.18) * slope, 0.0);
+            float expPower = pow(2.0, clamp(contrast, -1.0, 1.0) * 0.8);
+            lin.r = (lin.r > 1e-7) ? (0.18 * pow(max(lin.r / 0.18, 1e-7), expPower)) : 0.0;
+            lin.g = (lin.g > 1e-7) ? (0.18 * pow(max(lin.g / 0.18, 1e-7), expPower)) : 0.0;
+            lin.b = (lin.b > 1e-7) ? (0.18 * pow(max(lin.b / 0.18, 1e-7), expPower)) : 0.0;
         }
         if (abs(saturation - 1.0) > 1e-6) {
             float luma = dot(lin, float3(0.2126, 0.7152, 0.0722));
@@ -541,9 +570,9 @@ struct GpuShaderPipeline::Impl {
         cb.height = static_cast<uint32_t>(h);
         cb.rawEnabled = (params.raw.enabled && !params.raw.isDefault()) ? 1u : 0u;
         cb.lutEnabled = (lutSrv && lutGridSize >= 2 && params.lutIntensity > 1e-6f) ? 1u : 0u;
-        const double isoRatio = static_cast<double>(std::max(100, params.raw.iso))
-                              / static_cast<double>(std::max(100, params.raw.baseIso));
-        cb.evGain = static_cast<float>(std::pow(2.0, params.raw.exposureEv) * isoRatio);
+        const double isoRatio = static_cast<double>(std::max(1, params.raw.iso))
+                              / static_cast<double>(std::max(1, params.raw.baseIso));
+        cb.evGain = static_cast<float>(std::pow(2.0, std::clamp(params.raw.exposureEv, -5.0, 5.0)) * isoRatio);
         computeWbMultipliers(params.raw.colorTempK, params.raw.tint, cb.wbR, cb.wbG, cb.wbB);
         cb.highlightRecovery = static_cast<float>(std::clamp(params.raw.highlightRecovery, 0.0, 1.0));
         cb.shadowLift = static_cast<float>(std::clamp(params.raw.shadowLift, -1.0, 1.0));
@@ -554,6 +583,9 @@ struct GpuShaderPipeline::Impl {
         cb.gammaR = params.gamma[0]; cb.gammaG = params.gamma[1]; cb.gammaB = params.gamma[2];
         cb.lutGridSize = static_cast<float>(lutGridSize);
         cb.gainR = params.gain[0]; cb.gainG = params.gain[1]; cb.gainB = params.gain[2];
+        const int gIdx = static_cast<int>(params.raw.decodeGamma);
+        cb.decodeGamma = (gIdx >= 0 && gIdx <= static_cast<int>(cameraraw::RawGammaSpace::RedLog3G10))
+            ? static_cast<uint32_t>(gIdx) : 0u;
 
         context->UpdateSubresource(gradeCB.Get(), 0, nullptr, &cb, 0, 0);
         ID3D11Buffer *cbs[1] = {gradeCB.Get()};
@@ -972,6 +1004,10 @@ QImage GpuShaderPipeline::processFx(const QImage &src, const GpuFxParams &fx,
 #endif
 }
 
+namespace {
+std::atomic<int> g_cachedShaderPipeSetting{-1}; // -1 = uninitialized, 0 = false, 1 = true
+} // namespace
+
 bool gpuShaderPipeEnabledFromEnv()
 {
     const QByteArray v = qgetenv("VEDITOR_GPU_SHADER_PIPE").trimmed().toLower();
@@ -981,11 +1017,14 @@ bool gpuShaderPipeEnabledFromEnv()
 bool gpuShaderPipeSettingEnabled()
 {
     QSettings settings(QStringLiteral("VSimpleEditor"), QStringLiteral("VSimpleEditor"));
-    return settings.value(QStringLiteral("gpu/shaderPipelineEnabled"), false).toBool();
+    const bool enabled = settings.value(QStringLiteral("gpu/shaderPipelineEnabled"), false).toBool();
+    g_cachedShaderPipeSetting.store(enabled ? 1 : 0, std::memory_order_release);
+    return enabled;
 }
 
 void setGpuShaderPipeSettingEnabled(bool enabled)
 {
+    g_cachedShaderPipeSetting.store(enabled ? 1 : 0, std::memory_order_release);
     QSettings settings(QStringLiteral("VSimpleEditor"), QStringLiteral("VSimpleEditor"));
     settings.setValue(QStringLiteral("gpu/shaderPipelineEnabled"), enabled);
     settings.sync();
@@ -996,7 +1035,18 @@ bool gpuShaderPipeEnabled()
     const QByteArray v = qgetenv("VEDITOR_GPU_SHADER_PIPE").trimmed().toLower();
     if (!v.isEmpty())
         return v == "1" || v == "true" || v == "on";
+    const int cached = g_cachedShaderPipeSetting.load(std::memory_order_acquire);
+    if (cached >= 0)
+        return cached != 0;
     return gpuShaderPipeSettingEnabled();
+}
+
+bool canGpuAccelerateCameraRaw(const cameraraw::CameraRawParams &params)
+{
+    const int g = static_cast<int>(params.decodeGamma);
+    const int cs = static_cast<int>(params.colorSpace);
+    return g >= 0 && g <= static_cast<int>(cameraraw::RawGammaSpace::RedLog3G10)
+        && cs >= 0 && cs <= static_cast<int>(cameraraw::RawColorSpace::ACEScg);
 }
 
 namespace {
@@ -1027,6 +1077,8 @@ QImage tryGpuDevelopCameraRaw(const QImage &src, const cameraraw::CameraRawParam
 {
     if (src.isNull() || params.isDefault())
         return src;
+    if (!canGpuAccelerateCameraRaw(params))
+        return {};
     // Preserve 16-bit RGBA64 precision on CPU path; GPU path accelerates 8-bit SDR frames.
     if (src.format() == QImage::Format_RGBA64 || src.format() == QImage::Format_RGBA64_Premultiplied)
         return {};
@@ -1056,6 +1108,8 @@ QImage tryGpuDevelopAndLut3D(const QImage &src, const cameraraw::CameraRawParams
     const bool wantLut = !cubeFilePath.isEmpty() && intensity > 1e-4f;
     if (!wantRaw && !wantLut)
         return src;
+    if (wantRaw && !canGpuAccelerateCameraRaw(params))
+        return {};
     if (src.format() == QImage::Format_RGBA64 || src.format() == QImage::Format_RGBA64_Premultiplied)
         return {};
 
@@ -1120,6 +1174,7 @@ QImage tryGpuApplyFx(const QImage &src, const GpuFxParams &fx)
 
 void clearGpuLutCache()
 {
+    g_cachedShaderPipeSetting.store(-1, std::memory_order_release);
     QMutexLocker lock(&sharedGpuMutex());
     sharedLutKey() = CachedLutKey{};
     if (sharedGpuPipeline().isInitialized())

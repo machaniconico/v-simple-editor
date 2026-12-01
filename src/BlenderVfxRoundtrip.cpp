@@ -1,5 +1,4 @@
 #include "BlenderVfxRoundtrip.h"
-#include "BlenderBpyBridge.h"
 #include "Timeline.h"
 
 #include <QDir>
@@ -17,12 +16,53 @@ namespace blender::vfx {
 
 namespace {
 
+// Escapes a string for a double-quoted Python literal. Line breaks / control
+// characters must be escaped too: a raw '\n' would end the literal and turn the
+// rest of a user-supplied path into Python source.
 QString pyEscape(const QString &s)
 {
-    QString out = s;
-    out.replace('\\', QStringLiteral("\\\\"));
-    out.replace('"', QStringLiteral("\\\""));
+    QString out;
+    out.reserve(s.size() + 8);
+    for (const QChar ch : s) {
+        switch (ch.unicode()) {
+        case '\\': out += QStringLiteral("\\\\"); break;
+        case '"':  out += QStringLiteral("\\\""); break;
+        case '\'': out += QStringLiteral("\\'"); break;
+        case '\n': out += QStringLiteral("\\n"); break;
+        case '\r': out += QStringLiteral("\\r"); break;
+        case '\t': out += QStringLiteral("\\t"); break;
+        default:
+            if (ch.unicode() < 0x20 || ch.unicode() == 0x7f
+                || ch.unicode() == 0x2028 || ch.unicode() == 0x2029)
+                out += QStringLiteral("\\u%1").arg(static_cast<uint>(ch.unicode()), 4, 16, QChar('0'));
+            else
+                out += ch;
+            break;
+        }
+    }
     return out;
+}
+
+struct ClampedRange {
+    int width = 1920;
+    int height = 1080;
+    double fps = 30.0;
+    int startFrame = 1;
+    int endFrame = 1;
+};
+
+// Single source of truth for the resolution / frame range clamps shared by the
+// script generator and the rendered-file collector.
+ClampedRange clampSpec(const BlenderRenderSpec &spec)
+{
+    ClampedRange r;
+    r.width = std::clamp(spec.width, kMinRenderDimension, kMaxRenderDimension);
+    r.height = std::clamp(spec.height, kMinRenderDimension, kMaxRenderDimension);
+    r.fps = (std::isfinite(spec.fps) && spec.fps > 1.0) ? std::min(spec.fps, 240.0) : 30.0;
+    r.startFrame = std::clamp(spec.startFrame, 1, kMaxRenderFrameNumber);
+    r.endFrame = std::clamp(spec.endFrame, r.startFrame,
+                            std::min(kMaxRenderFrameNumber, r.startFrame + kMaxRenderFrameSpan - 1));
+    return r;
 }
 
 } // namespace
@@ -71,11 +111,12 @@ QString discoverBlenderExecutable()
 
 QString generateCameraBpyScript(const Camera3D &camera, const BlenderRenderSpec &spec)
 {
-    const int w = qMax(16, spec.width);
-    const int h = qMax(16, spec.height);
-    const double fps = (spec.fps > 1.0) ? spec.fps : 30.0;
-    const int fStart = qMax(1, spec.startFrame);
-    const int fEnd = qMax(fStart, spec.endFrame);
+    const ClampedRange range = clampSpec(spec);
+    const int w = range.width;
+    const int h = range.height;
+    const double fps = range.fps;
+    const int fStart = range.startFrame;
+    const int fEnd = range.endFrame;
     const QString fmt = (spec.imageFormat.compare(QStringLiteral("OPEN_EXR"), Qt::CaseInsensitive) == 0)
         ? QStringLiteral("OPEN_EXR") : QStringLiteral("PNG");
 
@@ -164,12 +205,19 @@ BlenderRenderResult renderCameraToFrames(const Camera3D &camera,
         res.error = QStringLiteral("Blender executable not found (install Blender or set VEDITOR_BLENDER_EXE)");
         return res;
     }
-    if (spec.outputDir.isEmpty()) {
+    if (spec.outputDir.trimmed().isEmpty()) {
         res.error = QStringLiteral("outputDir must not be empty");
         return res;
     }
+    if (!spec.blendScenePath.isEmpty() && !QFileInfo(spec.blendScenePath).isFile()) {
+        res.error = QStringLiteral("blend scene not found: %1").arg(spec.blendScenePath);
+        return res;
+    }
 
-    QDir().mkpath(spec.outputDir);
+    if (!QDir().mkpath(spec.outputDir)) {
+        res.error = QStringLiteral("Failed to create outputDir: %1").arg(spec.outputDir);
+        return res;
+    }
     res.scriptPath = QDir(spec.outputDir).filePath(QStringLiteral("veditor_blender_roundtrip.py"));
     {
         QFile sf(res.scriptPath);
@@ -180,42 +228,67 @@ BlenderRenderResult renderCameraToFrames(const Camera3D &camera,
         sf.write(generateCameraBpyScript(camera, spec).toUtf8());
     }
 
+    const ClampedRange range = clampSpec(spec);
+    const bool exr = spec.imageFormat.compare(QStringLiteral("OPEN_EXR"), Qt::CaseInsensitive) == 0;
+    const QString ext = exr ? QStringLiteral("exr") : QStringLiteral("png");
+    QDir outDir(spec.outputDir);
+    auto expectedFrameFile = [&](int frame) {
+        // Blender appends the frame number zero-padded to 4 digits to scene.render.filepath.
+        return outDir.filePath(QStringLiteral("%1%2.%3")
+                                   .arg(spec.filePrefix)
+                                   .arg(frame, 4, 10, QChar('0'))
+                                   .arg(ext));
+    };
+    // Stale frames from an earlier render in the same folder must not be reported
+    // as this render's output.
+    for (int f = range.startFrame; f <= range.endFrame; ++f) {
+        const QString stale = expectedFrameFile(f);
+        if (QFileInfo::exists(stale))
+            QFile::remove(stale);
+    }
+
     QElapsedTimer timer;
     timer.start();
 
-    if (spec.blendScenePath.isEmpty()) {
-        const auto br = blender::bridge::runBpyScript(res.blenderExeUsed, res.scriptPath, {}, timeoutMs);
-        res.exitCode = br.exitCode;
+    QStringList args{QStringLiteral("--background")};
+    if (!spec.blendScenePath.isEmpty())
+        args << spec.blendScenePath;
+    // --python-exit-code makes an exception inside the script a non-zero exit.
+    args << QStringLiteral("--python-exit-code") << QStringLiteral("1")
+         << QStringLiteral("--python") << res.scriptPath;
+
+    QProcess proc;
+    proc.setProcessChannelMode(QProcess::MergedChannels);
+    proc.start(res.blenderExeUsed, args);
+    if (!proc.waitForStarted(5000)) {
         res.elapsedMs = static_cast<int>(timer.elapsed());
-        if (br.exitCode != 0) {
-            res.error = QStringLiteral("Blender exited with code %1: %2").arg(br.exitCode).arg(br.stderrData.left(400));
-            return res;
-        }
-    } else {
-        QProcess proc;
-        proc.start(res.blenderExeUsed, {QStringLiteral("--background"), spec.blendScenePath,
-                                        QStringLiteral("--python"), res.scriptPath});
-        if (!proc.waitForStarted(5000) || !proc.waitForFinished(qMax(1000, timeoutMs))) {
-            proc.kill();
-            proc.waitForFinished(1500);
-            res.elapsedMs = static_cast<int>(timer.elapsed());
-            res.error = QStringLiteral("Blender background render timed out");
-            return res;
-        }
-        res.exitCode = proc.exitCode();
+        res.error = QStringLiteral("Failed to start Blender: %1").arg(proc.errorString());
+        return res;
+    }
+    if (!proc.waitForFinished(qMax(1000, timeoutMs))) {
+        proc.kill();
+        proc.waitForFinished(1500);
         res.elapsedMs = static_cast<int>(timer.elapsed());
-        if (res.exitCode != 0) {
-            res.error = QStringLiteral("Blender exited with code %1").arg(res.exitCode);
-            return res;
-        }
+        res.error = QStringLiteral("Blender background render timed out after %1 ms").arg(qMax(1000, timeoutMs));
+        return res;
+    }
+    res.elapsedMs = static_cast<int>(timer.elapsed());
+    const QString log = QString::fromLocal8Bit(proc.readAll());
+    if (proc.exitStatus() != QProcess::NormalExit) {
+        res.error = QStringLiteral("Blender crashed: %1").arg(log.right(400));
+        return res;
+    }
+    res.exitCode = proc.exitCode();
+    if (res.exitCode != 0) {
+        res.error = QStringLiteral("Blender exited with code %1: %2").arg(res.exitCode).arg(log.right(400));
+        return res;
     }
 
-    const QString ext = (spec.imageFormat.compare(QStringLiteral("OPEN_EXR"), Qt::CaseInsensitive) == 0)
-        ? QStringLiteral("*.exr") : QStringLiteral("*.png");
-    QDir outDir(spec.outputDir);
-    const QStringList files = outDir.entryList({spec.filePrefix + ext}, QDir::Files, QDir::Name);
-    for (const QString &f : files)
-        res.renderedFiles.append(outDir.filePath(f));
+    for (int f = range.startFrame; f <= range.endFrame; ++f) {
+        const QString path = expectedFrameFile(f);
+        if (QFileInfo(path).isFile())
+            res.renderedFiles.append(path);
+    }
 
     res.ok = !res.renderedFiles.isEmpty();
     if (!res.ok)
@@ -227,29 +300,97 @@ bool importRenderedFramesToTimeline(Timeline *tl,
                                     const QStringList &framePaths,
                                     double insertAtSec,
                                     double fps,
-                                    int videoTrackIndex)
+                                    int videoTrackIndex,
+                                    int *placedTrackIndexOut)
 {
+    if (placedTrackIndexOut)
+        *placedTrackIndexOut = -1;
     if (!tl || framePaths.isEmpty() || videoTrackIndex < 0)
         return false;
-    while (tl->videoTracks().size() <= videoTrackIndex)
-        tl->addVideoTrack();
-    TimelineTrack *track = tl->videoTracks().at(videoTrackIndex);
+
+    const double safeFps = (std::isfinite(fps) && fps > 1.0) ? fps : 30.0;
+    const double frameDur = 1.0 / safeFps;
+    const double startSec = std::isfinite(insertAtSec) ? qMax(0.0, insertAtSec) : 0.0;
+    const double endSec = startSec + frameDur * framePaths.size();
+    constexpr double kEps = 1e-6;
+
+    // Never overwrite or ripple existing material: use the first unlocked track at or
+    // above videoTrackIndex whose [startSec, endSec) range is empty, adding a new
+    // track when none is free.
+    struct Placement { int track = -1; int insertIndex = 0; double prevEnd = 0.0; double nextStart = -1.0; };
+    auto findPlacement = [&](TimelineTrack *track, Placement *out) {
+        if (!track || track->isLocked())
+            return false;
+        const QVector<ClipInfo> &clips = track->clips();
+        double t = 0.0;
+        int idx = 0;
+        double prevEnd = 0.0;
+        for (; idx < clips.size(); ++idx) {
+            const double s = t + qMax(0.0, clips[idx].leadInSec);
+            const double e = s + clips[idx].effectiveDuration();
+            if (e > startSec + kEps) {
+                if (s < endSec - kEps)
+                    return false; // overlaps the insertion range
+                out->insertIndex = idx;
+                out->prevEnd = prevEnd;
+                out->nextStart = s;
+                return true;
+            }
+            prevEnd = e;
+            t = e;
+        }
+        out->insertIndex = idx;
+        out->prevEnd = prevEnd;
+        out->nextStart = -1.0;
+        return true;
+    };
+
+    Placement place;
+    for (int i = videoTrackIndex; i < tl->videoTracks().size(); ++i) {
+        if (findPlacement(tl->videoTracks().at(i), &place)) {
+            place.track = i;
+            break;
+        }
+    }
+
+    // One undo step for the whole import, including any track it had to add.
+    tl->captureExternalTrackStateForCompoundEdit();
+    if (place.track < 0) {
+        const int target = qMax(videoTrackIndex, static_cast<int>(tl->videoTracks().size()));
+        while (tl->videoTracks().size() <= target)
+            tl->addVideoTrack(false);
+        place = Placement{};
+        place.track = target;
+    }
+    TimelineTrack *track = tl->videoTracks().at(place.track);
     if (!track)
         return false;
 
-    const double safeFps = (fps > 1.0) ? fps : 30.0;
-    const double frameDur = 1.0 / safeFps;
-    double cursor = qMax(0.0, insertAtSec);
+    QVector<ClipInfo> clips = track->clips();
+    QVector<ClipInfo> frames;
+    frames.reserve(framePaths.size());
     for (const QString &path : framePaths) {
         ClipInfo clip;
         clip.filePath = path;
-        clip.inPoint = cursor;
-        clip.outPoint = cursor + frameDur;
+        clip.displayName = QFileInfo(path).fileName();
         clip.duration = frameDur;
+        clip.inPoint = 0.0;
+        clip.outPoint = frameDur;
         clip.speed = 1.0;
-        track->addClip(clip);
-        cursor += frameDur;
+        clip.leadInSec = 0.0;
+        frames.append(clip);
     }
+    frames.first().leadInSec = qMax(0.0, startSec - place.prevEnd);
+    if (place.insertIndex < clips.size() && place.nextStart >= 0.0)
+        clips[place.insertIndex].leadInSec = qMax(0.0, place.nextStart - endSec);
+    for (int i = 0; i < frames.size(); ++i)
+        clips.insert(place.insertIndex + i, frames.at(i));
+    track->setClips(clips);
+
+    tl->saveUndoState(QStringLiteral("レンダリング済みフレームを読み込み"));
+    tl->refreshPlaybackSequence();
+    if (placedTrackIndexOut)
+        *placedTrackIndexOut = place.track;
     return true;
 }
 

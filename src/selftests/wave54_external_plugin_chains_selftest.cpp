@@ -121,25 +121,38 @@ int runWave54ExternalPluginChainsSelftest()
              QStringLiteral("defEmpty=%1 eq=%2").arg(defEmpty).arg(restored == st));
     }
 
-    // ── G2: ProjectFile .veditor persistence (sparse) ────────────────────────
+    // ── G2: ProjectFile .veditor persistence (sparse & isolated) ─────────────
     {
         mgr.clear();
         ProjectData defProj;
         const QString defJson = ProjectFile::toJsonString(defProj);
         const bool omitDefault = !defJson.contains(QStringLiteral("\"externalPlugins\""));
 
-        mgr.addOfxSlot(QStringLiteral("clip_b.mp4"), {QStringLiteral("Wave54AddRed"), {50.0}, true});
-        mgr.addVst3Slot(1, {QStringLiteral("com.veditor.wave54.vst3gain"), QStringLiteral("Wave54Vst3Gain"), {0.75}, true});
-        const auto savedState = mgr.state();
+        extplugin::ExternalPluginProjectState savedState;
+        savedState.ofxClipChains[QStringLiteral("clip_b.mp4")].append({QStringLiteral("Wave54AddRed"), {50.0}, true});
+        savedState.vst3TrackChains[1].append({QStringLiteral("com.veditor.wave54.vst3gain"), QStringLiteral("Wave54Vst3Gain"), {0.75}, true});
 
-        const QString json = ProjectFile::toJsonString(defProj);
-        mgr.clear();
+        ProjectData withPlugins;
+        withPlugins.externalPlugins = savedState;
+        withPlugins.hasExternalPlugins = true;
+        const QString json = ProjectFile::toJsonString(withPlugins);
+
+        // Seed a distinct live singleton state to prove fromJsonString does NOT clobber it
+        mgr.addOfxSlot(QStringLiteral("live_only.mp4"), {QStringLiteral("Wave54AddRed"), {12.0}, true});
+        const auto liveSentinel = mgr.state();
+
         ProjectData loaded;
         const bool parsed = ProjectFile::fromJsonString(json, loaded);
         const bool ok = omitDefault && parsed && json.contains(QStringLiteral("\"externalPlugins\""))
-                     && (mgr.state() == savedState);
+                     && loaded.hasExternalPlugins
+                     && (loaded.externalPlugins == savedState)
+                     && (mgr.state() == liveSentinel);
+        mgr.clear();
         gate("G2_ProjectFileExternalPluginsJson", ok,
-             QStringLiteral("omit=%1 parsed=%2 eq=%3").arg(omitDefault).arg(parsed).arg(mgr.state() == savedState));
+             QStringLiteral("omit=%1 parsed=%2 eq=%3 unclobbered=%4")
+                 .arg(omitDefault).arg(parsed)
+                 .arg(loaded.externalPlugins == savedState)
+                 .arg(mgr.state() == liveSentinel));
     }
 
     // ── G3: OpenFX clip chain -> SSOT tlrender::renderFrameAt ────────────────
@@ -240,14 +253,25 @@ int runWave54ExternalPluginChainsSelftest()
              QStringLiteral("before=%1 after=%2 lblOk=%3").arg(countBefore).arg(countAfter).arg(lblOk));
     }
 
-    // ── G7: Legacy .veditor load without externalPlugins resets cleanly ──────
+    // ── G7: Legacy .veditor load without externalPlugins resets ProjectData cleanly without clobbering singleton ──
     {
+        mgr.clear();
         mgr.addVst3Slot(0, {QStringLiteral("com.veditor.wave54.vst3gain"), QStringLiteral("Wave54Vst3Gain"), {0.5}, true});
+        const auto liveBefore = mgr.state();
         ProjectData legacy;
+        legacy.externalPlugins = liveBefore;
         const QString legacyJson = QStringLiteral("{\"version\":1,\"config\":{\"width\":1920,\"height\":1080,\"fps\":30}}");
-        const bool ok = ProjectFile::fromJsonString(legacyJson, legacy) && mgr.state().isDefault();
+        const bool parsed = ProjectFile::fromJsonString(legacyJson, legacy);
+        const bool ok = parsed
+                     && legacy.hasExternalPlugins
+                     && legacy.externalPlugins.isDefault()
+                     && (mgr.state() == liveBefore);
+        mgr.clear();
         gate("G7_LegacyProjectResetClean", ok,
-             QStringLiteral("isDefault=%1").arg(mgr.state().isDefault()));
+             QStringLiteral("hasExt=%1 isDefault=%2 unclobbered=%3")
+                 .arg(legacy.hasExternalPlugins)
+                 .arg(legacy.externalPlugins.isDefault())
+                 .arg(mgr.state() == liveBefore));
     }
 
     // ── G8: Global cleanup ───────────────────────────────────────────────────

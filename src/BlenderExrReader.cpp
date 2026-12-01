@@ -64,10 +64,12 @@ static QString patternToRegex(const QString &filePattern)
 
 static bool exrSupported()
 {
-    // Qt6 EXR plugin returns "exr" as the format for files with that extension.
-    // We probe with a dummy filename; if the format string is non-empty the
-    // plugin is present.
-    return !QImageReader::imageFormat("test.exr").isEmpty();
+    const QList<QByteArray> formats = QImageReader::supportedImageFormats();
+    for (const QByteArray &fmt : formats) {
+        if (fmt.compare("exr", Qt::CaseInsensitive) == 0)
+            return true;
+    }
+    return false;
 }
 
 // ---------------------------------------------------------------------------

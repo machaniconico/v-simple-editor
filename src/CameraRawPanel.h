@@ -35,6 +35,7 @@ private slots:
 
 private:
     bool m_updating = false;
+    int m_baseIso = 800;
     QString m_sourceFilePath;
     QCheckBox *m_enabledCheck = nullptr;
     QComboBox *m_gammaCombo = nullptr;

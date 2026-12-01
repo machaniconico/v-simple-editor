@@ -6,6 +6,8 @@
 #include <QCryptographicHash>
 #include <QDataStream>
 #include <QIODevice>
+#include <QJsonDocument>
+#include <algorithm>
 #include <cmath>
 
 namespace gpupipe {
@@ -54,28 +56,97 @@ QByteArray GpuSmartRenderCache::computeFrameKey(const Timeline *tl, qint64 timeU
 
     if (tl) {
         const double tSec = static_cast<double>(timeUs) / 1e6;
+        const Camera3DState cam = tl->projectCameraAt(tSec);
+        ds << cam.position.x() << cam.position.y() << cam.position.z()
+           << cam.target.x() << cam.target.y() << cam.target.z()
+           << cam.fov << cam.roll << cam.trueProjection;
+
         const auto &tracks = tl->videoTracks();
-        ds << static_cast<int>(tracks.size());
+        bool anySolo = false;
+        for (const TimelineTrack *trk : tracks) {
+            if (trk && trk->isSolo()) {
+                anySolo = true;
+                break;
+            }
+        }
+        ds << static_cast<int>(tracks.size()) << anySolo;
+
         for (int ti = 0; ti < tracks.size(); ++ti) {
             const TimelineTrack *trk = tracks.at(ti);
-            if (!trk || trk->isMuted())
+            if (!trk || trk->isHidden() || (anySolo && !trk->isSolo()))
                 continue;
             const auto &clips = trk->clips();
+            double cursorSec = 0.0;
             for (int ci = 0; ci < clips.size(); ++ci) {
                 const ClipInfo &c = clips.at(ci);
+                const double cStart = cursorSec + qMax(0.0, c.leadInSec);
+                const double effDur = qMax(0.0, c.effectiveDuration());
+                const double cEnd = cStart + effDur;
+                cursorSec = cEnd;
                 if (!c.visible)
                     continue;
-                const double cStart = c.inPoint;
-                const double cEnd = c.inPoint + c.duration;
-                if (tSec < cStart - 1e-4 || tSec > cEnd + 1e-4)
+                const double margin = std::max({1e-3, c.leadIn.duration, c.trailOut.duration});
+                if (tSec < cStart - margin || tSec > cEnd + margin)
                     continue;
-                ds << ti << ci << c.filePath << c.inPoint << c.outPoint << c.duration
-                   << c.speed << c.opacity << c.lutFilePath << c.lutIntensity
-                   << c.cameraRaw.enabled << c.cameraRaw.exposureEv << c.cameraRaw.colorTempK
-                   << c.cameraRaw.tint << c.cameraRaw.contrast << c.cameraRaw.highlightRecovery
+
+                ds << ti << ci << cStart << cEnd
+                   << c.filePath << c.sequenceRefId
+                   << c.inPoint << c.outPoint << c.duration << c.leadInSec
+                   << c.speed << c.reversed << c.isAdjustment
+                   << c.opacity << static_cast<int>(c.blendMode)
+                   << c.isVfxFootage << c.vfxIntensity << c.vfxBlackLevel
+                   << c.videoScale << c.videoDx << c.videoDy << c.rotation2DDegrees
+                   << c.fitContain << c.fitCover
+                   << c.is3DLayer << c.autoOrientToCamera
+                   << c.layer3D.positionZ << c.layer3D.rotationX
+                   << c.layer3D.rotationY << c.layer3D.rotationZ
+                   << c.layer3D.worldX << c.layer3D.worldY
+                   << c.lutFilePath << c.lutIntensity
+                   << c.cameraRaw.enabled << c.cameraRaw.exposureEv
+                   << c.cameraRaw.iso << c.cameraRaw.baseIso
+                   << c.cameraRaw.colorTempK << c.cameraRaw.tint
+                   << c.cameraRaw.contrast << c.cameraRaw.highlightRecovery
                    << c.cameraRaw.shadowLift << c.cameraRaw.saturation
+                   << static_cast<int>(c.cameraRaw.decodeGamma)
+                   << static_cast<int>(c.cameraRaw.colorSpace)
+                   << c.colorCorrection.brightness << c.colorCorrection.contrast
+                   << c.colorCorrection.saturation << c.colorCorrection.hue
+                   << c.colorCorrection.temperature << c.colorCorrection.tint
+                   << c.colorCorrection.gamma << c.colorCorrection.highlights
+                   << c.colorCorrection.shadows << c.colorCorrection.exposure
+                   << c.colorCorrection.offsetR << c.colorCorrection.offsetG << c.colorCorrection.offsetB
+                   << c.colorCorrection.liftR << c.colorCorrection.liftG << c.colorCorrection.liftB
+                   << c.colorCorrection.gammaR << c.colorCorrection.gammaG << c.colorCorrection.gammaB
+                   << c.colorCorrection.gainR << c.colorCorrection.gainG << c.colorCorrection.gainB
+                   << c.hslSecondary.enabled << c.hslSecondary.hueCenter << c.hslSecondary.hueRange
+                   << c.hslSecondary.liftR << c.hslSecondary.liftG << c.hslSecondary.liftB
+                   << c.hslSecondary.gammaR << c.hslSecondary.gammaG << c.hslSecondary.gammaB
+                   << c.hslSecondary.gainR << c.hslSecondary.gainG << c.hslSecondary.gainB
+                   << c.colorCurves.hasCurves()
+                   << static_cast<int>(c.leadIn.type) << c.leadIn.duration
+                   << static_cast<int>(c.trailOut.type) << c.trailOut.duration
                    << static_cast<int>(c.shapes.size())
-                   << static_cast<int>(c.effects.size());
+                   << static_cast<int>(c.effects.size())
+                   << c.textManager.count();
+
+                if (c.colorCurves.hasCurves())
+                    ds << c.colorCurves.points;
+
+                for (const Shape &sh : c.shapes) {
+                    ds << static_cast<int>(sh.type) << sh.position << sh.rotation << sh.scale
+                       << sh.properties.size << sh.properties.cornerRadius
+                       << sh.fill.enabled << sh.fill.color.rgba() << sh.fill.opacity
+                       << sh.stroke.enabled << sh.stroke.color.rgba() << sh.stroke.width;
+                }
+                for (const VideoEffect &fx : c.effects) {
+                    ds << static_cast<int>(fx.type) << fx.enabled
+                       << fx.param1 << fx.param2 << fx.param3
+                       << fx.keyColor.rgba() << fx.startSec << fx.endSec;
+                }
+                if (c.textManager.count() > 0)
+                    ds << QJsonDocument(TextManager::toJson(c.textManager.overlays())).toJson(QJsonDocument::Compact);
+                if (c.keyframes.hasAnyKeyframes())
+                    ds << QJsonDocument(c.keyframes.toJson()).toJson(QJsonDocument::Compact);
             }
         }
     }

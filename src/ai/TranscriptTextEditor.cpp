@@ -30,10 +30,11 @@ double parseSrtTime(const QString &ts)
     const auto m = re.match(ts.trimmed());
     if (!m.hasMatch())
         return 0.0;
+    const double frac = (QStringLiteral("0.") + m.captured(4)).toDouble();
     return m.captured(1).toDouble() * 3600.0
          + m.captured(2).toDouble() * 60.0
          + m.captured(3).toDouble()
-         + m.captured(4).toDouble() / 1000.0;
+         + frac;
 }
 
 } // namespace
@@ -76,34 +77,65 @@ int TranscriptDocument::markPhraseDeleted(const QString &substring)
 
 QVector<CutInterval> TranscriptDocument::computeCutIntervals(double minPauseSec, double padSec) const
 {
+    const double safePause = std::isfinite(minPauseSec) ? std::max(0.0, minPauseSec) : 0.0;
+    const double safePad = std::isfinite(padSec) ? std::max(0.0, padSec) : 0.0;
+
     QVector<CutInterval> raw;
     for (const auto &w : words) {
+        if (!std::isfinite(w.startSec) || !std::isfinite(w.endSec))
+            continue;
         if (w.deleted && w.endSec > w.startSec) {
             CutInterval ci;
-            ci.startSec = qMax(0.0, w.startSec - padSec);
-            ci.endSec = w.endSec + padSec;
+            ci.startSec = qMax(0.0, w.startSec - safePad);
+            ci.endSec = w.endSec + safePad;
             ci.reason = QStringLiteral("deleted_word:%1").arg(w.text);
             raw.append(ci);
         }
     }
 
-    if (minPauseSec > 0.0 && words.size() >= 2) {
+    if (safePause > 0.0 && words.size() >= 2) {
+        // 1. Any individual inter-word silence gap (including adjacent to deleted fillers)
         for (int i = 0; i + 1 < words.size(); ++i) {
-            if (words[i].deleted || words[i + 1].deleted)
+            if (!std::isfinite(words[i].endSec) || !std::isfinite(words[i + 1].startSec))
                 continue;
             const double gap = words[i + 1].startSec - words[i].endSec;
-            if (gap >= minPauseSec) {
+            if (gap >= safePause) {
                 CutInterval ci;
-                ci.startSec = words[i].endSec;
+                ci.startSec = qMax(0.0, words[i].endSec);
                 ci.endSec = words[i + 1].startSec;
                 ci.reason = QStringLiteral("silence_gap");
                 raw.append(ci);
             }
         }
+        // 2. Combined non-speech silence between consecutive surviving (!deleted) words
+        int prevKept = -1;
+        for (int i = 0; i < words.size(); ++i) {
+            if (!std::isfinite(words[i].startSec) || !std::isfinite(words[i].endSec))
+                continue;
+            if (words[i].deleted)
+                continue;
+            if (prevKept >= 0 && i > prevKept + 1) {
+                double silenceSum = 0.0;
+                for (int k = prevKept; k < i; ++k) {
+                    if (std::isfinite(words[k].endSec) && std::isfinite(words[k + 1].startSec))
+                        silenceSum += std::max(0.0, words[k + 1].startSec - words[k].endSec);
+                }
+                if (silenceSum >= safePause && words[i].startSec > words[prevKept].endSec) {
+                    CutInterval ci;
+                    ci.startSec = qMax(0.0, words[prevKept].endSec);
+                    ci.endSec = words[i].startSec;
+                    ci.reason = QStringLiteral("silence_gap");
+                    raw.append(ci);
+                }
+            }
+            prevKept = i;
+        }
     }
 
     std::sort(raw.begin(), raw.end(), [](const CutInterval &a, const CutInterval &b) {
-        return a.startSec < b.startSec;
+        if (a.startSec != b.startSec)
+            return a.startSec < b.startSec;
+        return a.endSec < b.endSec;
     });
 
     QVector<CutInterval> merged;
@@ -221,9 +253,12 @@ TranscriptDocument TranscriptDocument::fromJson(const QJsonObject &obj)
         const QJsonObject o = v.toObject();
         TranscriptWord w;
         w.text = o.value(QStringLiteral("text")).toString();
-        w.startSec = o.value(QStringLiteral("startSec")).toDouble();
-        w.endSec = o.value(QStringLiteral("endSec")).toDouble();
-        w.confidence = o.value(QStringLiteral("confidence")).toDouble(1.0);
+        const double rawStart = o.value(QStringLiteral("startSec")).toDouble(0.0);
+        const double rawEnd = o.value(QStringLiteral("endSec")).toDouble(0.0);
+        const double rawConf = o.value(QStringLiteral("confidence")).toDouble(1.0);
+        w.startSec = std::isfinite(rawStart) ? std::max(0.0, rawStart) : 0.0;
+        w.endSec = std::isfinite(rawEnd) ? std::max(w.startSec, rawEnd) : w.startSec;
+        w.confidence = std::isfinite(rawConf) ? std::clamp(rawConf, 0.0, 1.0) : 1.0;
         w.deleted = o.value(QStringLiteral("deleted")).toBool(false);
         doc.words.append(w);
     }

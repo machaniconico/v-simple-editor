@@ -203,7 +203,7 @@ bool gate3UnifiedProjectPersistence(const QString &tmpDir)
     sp.lfeSend = 0.5;
     pd.surroundState.setTrackParams(0, sp);
 
-    // External plugin chains (OFX + VST3) via ExternalPluginChainManager singleton
+    // External plugin chains (OFX + VST3) persisted in ProjectData (isolated from global singleton)
     extplugin::ExternalPluginProjectState expectedExt;
     extplugin::OfxClipPluginSlot ofx;
     ofx.pluginName = QStringLiteral("OFXFilmGrain");
@@ -217,16 +217,23 @@ bool gate3UnifiedProjectPersistence(const QString &tmpDir)
     vst.enabled = true;
     vst.params = {-12.0, 4.0, 0.01};
     expectedExt.vst3TrackChains.insert(0, {vst});
-    extplugin::ExternalPluginChainManager::instance().setState(expectedExt);
+    pd.externalPlugins = expectedExt;
+    pd.hasExternalPlugins = true;
+
+    // Seed a distinct sentinel in ExternalPluginChainManager to verify save/load does NOT clobber it
+    extplugin::ExternalPluginProjectState sentinelExt;
+    extplugin::OfxClipPluginSlot sentinelOfx;
+    sentinelOfx.pluginName = QStringLiteral("LiveSessionOnlyOFX");
+    sentinelOfx.enabled = true;
+    sentinelOfx.params = {99.0};
+    sentinelExt.ofxClipChains.insert(QStringLiteral("live_session.mov"), {sentinelOfx});
+    extplugin::ExternalPluginChainManager::instance().setState(sentinelExt);
 
     const QString path = tmpDir + QStringLiteral("/wave65_unified.veditor");
     if (!ProjectFile::save(path, pd)) {
         qWarning() << "[wave65] G3 fail: ProjectFile::save";
         return false;
     }
-
-    // Clear global external plugin manager before load to prove restoration from .veditor
-    extplugin::ExternalPluginChainManager::instance().clear();
 
     ProjectData loaded;
     QString err;
@@ -247,10 +254,15 @@ bool gate3UnifiedProjectPersistence(const QString &tmpDir)
         qWarning() << "[wave65] G3 fail: SurroundProjectState mismatch after round-trip";
         return false;
     }
-    if (!(extplugin::ExternalPluginChainManager::instance().state() == expectedExt)) {
-        qWarning() << "[wave65] G3 fail: ExternalPluginProjectState mismatch after round-trip";
+    if (!loaded.hasExternalPlugins || !(loaded.externalPlugins == expectedExt)) {
+        qWarning() << "[wave65] G3 fail: loaded.externalPlugins mismatch after round-trip";
         return false;
     }
+    if (!(extplugin::ExternalPluginChainManager::instance().state() == sentinelExt)) {
+        qWarning() << "[wave65] G3 fail: ProjectFile::load clobbered ExternalPluginChainManager singleton";
+        return false;
+    }
+    extplugin::ExternalPluginChainManager::instance().clear();
 
     qInfo() << "[wave65] G3 PASS: unified .veditor round-trip (CameraRAW + Surround5.1 + OFX/VST3)";
     return true;

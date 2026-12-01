@@ -87,6 +87,7 @@ bool gpuShaderPipeEnabledFromEnv();
 bool gpuShaderPipeSettingEnabled();
 void setGpuShaderPipeSettingEnabled(bool enabled);
 bool gpuShaderPipeEnabled();
+bool canGpuAccelerateCameraRaw(const cameraraw::CameraRawParams &params);
 QImage tryGpuDevelopCameraRaw(const QImage &src, const cameraraw::CameraRawParams &params);
 QImage tryGpuApplyLut3D(const QImage &src, const QString &cubeFilePath, float intensity);
 QImage tryGpuDevelopAndLut3D(const QImage &src, const cameraraw::CameraRawParams &params,

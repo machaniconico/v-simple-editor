@@ -39,7 +39,21 @@ SmartCacheDialog::SmartCacheDialog(Timeline *timeline, QWidget *parent)
     m_budgetCombo->addItem(QStringLiteral("512 MB (推奨)"), 512);
     m_budgetCombo->addItem(QStringLiteral("1024 MB (1 GB)"), 1024);
     m_budgetCombo->addItem(QStringLiteral("2048 MB (2 GB)"), 2048);
-    m_budgetCombo->setCurrentIndex(1);
+    {
+        const int curMb = budgetMb();
+        int initialIdx = -1;
+        for (int i = 0; i < m_budgetCombo->count(); ++i) {
+            if (m_budgetCombo->itemData(i).toInt() == curMb) {
+                initialIdx = i;
+                break;
+            }
+        }
+        if (initialIdx < 0 && curMb > 0) {
+            m_budgetCombo->addItem(QStringLiteral("%1 MB").arg(curMb), curMb);
+            initialIdx = m_budgetCombo->count() - 1;
+        }
+        m_budgetCombo->setCurrentIndex(initialIdx >= 0 ? initialIdx : 1);
+    }
 
     form->addRow(QStringLiteral("GPU シェーダーパイプライン:"), m_gpuStatusLabel);
     form->addRow(QStringLiteral("キャッシュ済みフレーム:"), m_entriesLabel);

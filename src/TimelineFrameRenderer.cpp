@@ -502,23 +502,23 @@ QImage gradeClipNativeFrame(const QImage &native,
 
     // Stage 0 (Wave 48/75/81) — Camera RAW (+ fused 3D LUT single-pass when no mid-stages).
     QImage img = native;
-    if (hasRaw && hasLut && !hasHsl && !hasColor && !hasCurves && gpupipe::gpuShaderPipeEnabled()) {
+    const bool gpuPipeOn = gpupipe::gpuShaderPipeEnabled();
+    const bool gpuRawOk = gpuPipeOn && gpupipe::canGpuAccelerateCameraRaw(clip.cameraRaw);
+    if (hasRaw && hasLut && !hasHsl && !hasColor && !hasCurves && gpuRawOk) {
         if (const QImage fused = gpupipe::tryGpuDevelopAndLut3D(native, clip.cameraRaw, clip.lutFilePath, static_cast<float>(clip.lutIntensity)); !fused.isNull())
             return roto::clampAlphaToInput(native, fused.convertToFormat(QImage::Format_RGBA8888));
     }
     if (hasRaw) {
-        const QImage gpuImg = gpupipe::gpuShaderPipeEnabled() ? gpupipe::tryGpuDevelopCameraRaw(native, clip.cameraRaw) : QImage();
+        const QImage gpuImg = gpuRawOk ? gpupipe::tryGpuDevelopCameraRaw(native, clip.cameraRaw) : QImage();
         img = gpuImg.isNull() ? cameraraw::developFrame(native, clip.cameraRaw) : gpuImg;
     }
     // Stage 1 — HSL secondary via the CPU twin of GLPreview's uHslq* shader
-    // block. Runs before the primary grade, matching the preview order.
+    // block (runs before the primary grade, matching the preview order).
     if (hasHsl)
         img = VideoEffectProcessor::applyHslSecondary(img, effectiveHsl);
 
-    // Stage 2 — colour correction via the genuine CPU SSOT (the very function
-    // the task names as the comparator). isDefault() short-circuits inside
-    // applyColorCorrection too, but the hasColor guard keeps the RGB888
-    // round-trip out of the LUT-only path.
+    // Stage 2 — colour correction via CPU SSOT (isDefault() short-circuits inside
+    // applyColorCorrection; hasColor avoids RGB888 round-trip on LUT-only clips).
     if (hasColor)
         img = VideoEffectProcessor::applyColorCorrection(img, effectiveColor);
 
@@ -529,7 +529,7 @@ QImage gradeClipNativeFrame(const QImage &native,
 
     // Stage 4 — 3D LUT via opt-in GPU VRAM cache (GUI toggle or VEDITOR_GPU_SHADER_PIPE=1) or CPU SSOT.
     if (hasLut) {
-        const QImage gpuLut = gpupipe::gpuShaderPipeEnabled()
+        const QImage gpuLut = gpuPipeOn
             ? gpupipe::tryGpuApplyLut3D(img, clip.lutFilePath, static_cast<float>(clip.lutIntensity)) : QImage();
         if (!gpuLut.isNull()) img = gpuLut;
         else if (const LutData lut = LutImporter::loadCubeFile(clip.lutFilePath); lut.isValid())
