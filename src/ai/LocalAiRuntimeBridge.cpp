@@ -158,7 +158,7 @@ WhisperTranscribeResult transcribeAudioWithWhisperCli(const QString &audioPath,
 #ifdef Q_OS_WIN
     if (program.endsWith(QStringLiteral(".bat"), Qt::CaseInsensitive)
         || program.endsWith(QStringLiteral(".cmd"), Qt::CaseInsensitive)) {
-        args.prepend(program);
+        args.prepend(QDir::toNativeSeparators(program));
         args.prepend(QStringLiteral("/c"));
         program = QStringLiteral("cmd.exe");
     }

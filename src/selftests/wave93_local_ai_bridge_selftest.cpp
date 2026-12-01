@@ -74,9 +74,9 @@ int runWave93LocalAiBridgeSelftest()
             ts << "@echo off\r\n"
                << "set \"OUT=%~9\"\r\n"
                << "set \"OUT=%OUT:/=\\%\"\r\n"
-               << "echo 1>\"%OUT%.srt\"\r\n"
-               << "echo 00:00:00,000 --^> 00:00:01,200>>\"%OUT%.srt\"\r\n"
-               << "echo Hello um Whisper>>\"%OUT%.srt\"\r\n"
+               << "(echo 1)>\"%OUT%.srt\"\r\n"
+               << "(echo 00:00:00,000 --^> 00:00:01,200)>>\"%OUT%.srt\"\r\n"
+               << "(echo Hello um Whisper)>>\"%OUT%.srt\"\r\n"
                << "exit /b 0\r\n";
             f.close();
         }
