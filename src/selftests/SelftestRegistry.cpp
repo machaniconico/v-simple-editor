@@ -245,6 +245,7 @@ int runWave82SurroundLufsUiSelftest();
 int runWave84OopPluginScannerSelftest();
 int runWave85GpuPlaybackCacheSelftest();
 int runWave86ProRawBridgeSelftest();
+int runWave87AiVoiceTranscriptSelftest();
 int runLoudnessExportWireSelftest();
 int runLoudnessPersistSelftest();
 int runLoudnessSelftest();
@@ -1137,6 +1138,8 @@ const ArgvSelftestEntry kArgvSelftests[] = {
       "Wave 85 Full-Stage GPU Smart Render Cache & 60fps Playback: content-addressed LRU, dirty-range invalidation, 1080p/4K prefetch & MT stress (8 gates)" },
     { "wave86-pro-raw-bridge", "VEDITOR_WAVE86_PRO_RAW_BRIDGE_SELFTEST", runWave86ProRawBridgeSelftest, false,
       "Wave 86 Pro Camera RAW Format Bridge & Color Science Presets: BRAW/R3D/ProRes RAW/ARRI RAW/CinemaDNG container detection, dynamic SDK probe & 16-bit Gen5/IPP2/LogC4/AppleLog (8 gates)" },
+    { "wave87-ai-voice-transcript", "VEDITOR_WAVE87_AI_VOICE_TRANSCRIPT_SELFTEST", runWave87AiVoiceTranscriptSelftest, false,
+      "Wave 87 AI Studio Voice Isolation DSP (STFT Wiener >=10dB SNR gain) & Text-Based Transcript Editing (JP/EN filler removal, ripple cuts, SRT/JSON) (8 gates)" },
     { "gpu-composite-flag", "VEDITOR_GPU_COMPOSITE_FLAG_SELFTEST", runGpuCompositeFlagSelftest, false,
       "GPU合成フラグ解決(env OR settings)の純粋リゾルバ検証" },
     { "gpu-composite-math", "VEDITOR_GPU_COMPOSITE_MATH_SELFTEST", runGpuCompositeMathSelftest, false,

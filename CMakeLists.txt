@@ -371,6 +371,10 @@ add_executable(${PROJECT_NAME} ${APP_EXECUTABLE_TYPE}
     src/color/CameraRawDevelop.h
     src/color/ProRawFormatBridge.cpp
     src/color/ProRawFormatBridge.h
+    src/audio/VoiceIsolationDsp.cpp
+    src/audio/VoiceIsolationDsp.h
+    src/ai/TranscriptTextEditor.cpp
+    src/ai/TranscriptTextEditor.h
     src/CameraRawPanel.cpp
     src/CameraRawPanel.h
     src/selftests/camera_raw_selftest.cpp
@@ -445,6 +449,7 @@ add_executable(${PROJECT_NAME} ${APP_EXECUTABLE_TYPE}
     src/selftests/wave84_oop_plugin_scanner_selftest.cpp
     src/selftests/wave85_gpu_playback_cache_selftest.cpp
     src/selftests/wave86_pro_raw_bridge_selftest.cpp
+    src/selftests/wave87_ai_voice_transcript_selftest.cpp
     src/StreamingAuthHarness.h
     src/StreamingAuthHarness.cpp
     src/selftests/platform_loudness_selftest.cpp
