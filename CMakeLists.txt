@@ -377,10 +377,16 @@ add_executable(${PROJECT_NAME} ${APP_EXECUTABLE_TYPE}
     src/audio/SpatialAudio714.h
     src/ai/TranscriptTextEditor.cpp
     src/ai/TranscriptTextEditor.h
+    src/ai/TranscriptEditorDialog.cpp
+    src/ai/TranscriptEditorDialog.h
     src/collab/ReviewCommentExchange.cpp
     src/collab/ReviewCommentExchange.h
+    src/collab/ReviewCommentDialog.cpp
+    src/collab/ReviewCommentDialog.h
     src/templates/MotionTemplateLibrary.cpp
     src/templates/MotionTemplateLibrary.h
+    src/templates/MotionTemplateBrowserDialog.cpp
+    src/templates/MotionTemplateBrowserDialog.h
     src/CameraRawPanel.cpp
     src/CameraRawPanel.h
     src/selftests/camera_raw_selftest.cpp
@@ -459,6 +465,7 @@ add_executable(${PROJECT_NAME} ${APP_EXECUTABLE_TYPE}
     src/selftests/wave88_spatial_audio_714_selftest.cpp
     src/selftests/wave89_collab_mogrt_pack_selftest.cpp
     src/selftests/wave90_final_parity_e2e_selftest.cpp
+    src/selftests/wave91_pro_gui_panels_selftest.cpp
     src/StreamingAuthHarness.h
     src/StreamingAuthHarness.cpp
     src/selftests/platform_loudness_selftest.cpp
