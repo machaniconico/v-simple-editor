@@ -59,8 +59,8 @@ double exporter_loudnessGainDb();
 #include "../color/ProRawFormatBridge.h"
 #include "../templates/MotionTemplateLibrary.h"
 #include "../ai/TranscriptTextEditor.h"
+#include "../ai/LocalAiRuntimeBridge.h"
 namespace mcp {
-
 namespace {
 
 QJsonObject objectSchema(const QJsonObject& properties = {})
@@ -6814,6 +6814,17 @@ void McpEditorTools::registerWriteTools()
                     {QStringLiteral("cuts"), cutArr},
                     {QStringLiteral("editedText"), doc.editedTranscriptText()}
                 };
+            }
+        });
+        // 11. Wave 93: get_local_ai_status (83 tools total)
+        reg->registerTool({
+            QStringLiteral("get_local_ai_status"),
+            QStringLiteral("ローカル Whisper.cpp CLI / GGML モデルおよび ONNX Runtime / 音声分離バックエンドの稼働状況を返す。"),
+            schemaWithRequired(QJsonObject{}, {}),
+            [](const QJsonObject &, QString *) -> QJsonObject {
+                QJsonObject out = localai::probeLocalAiEnvironment().toJson();
+                out[QStringLiteral("ok")] = true;
+                return out;
             }
         });
     };
