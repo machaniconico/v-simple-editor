@@ -156,8 +156,15 @@ WhisperTranscribeResult transcribeAudioWithWhisperCli(const QString &audioPath,
     };
 
 #ifdef Q_OS_WIN
-    if (program.endsWith(QStringLiteral(".bat"), Qt::CaseInsensitive)
-        || program.endsWith(QStringLiteral(".cmd"), Qt::CaseInsensitive)) {
+    if (program.endsWith(QStringLiteral(".ps1"), Qt::CaseInsensitive)) {
+        args.prepend(QDir::toNativeSeparators(program));
+        args.prepend(QStringLiteral("-File"));
+        args.prepend(QStringLiteral("Bypass"));
+        args.prepend(QStringLiteral("-ExecutionPolicy"));
+        args.prepend(QStringLiteral("-NoProfile"));
+        program = QStringLiteral("powershell.exe");
+    } else if (program.endsWith(QStringLiteral(".bat"), Qt::CaseInsensitive)
+               || program.endsWith(QStringLiteral(".cmd"), Qt::CaseInsensitive)) {
         args.prepend(QDir::toNativeSeparators(program));
         args.prepend(QStringLiteral("/c"));
         program = QStringLiteral("cmd.exe");
@@ -181,7 +188,8 @@ WhisperTranscribeResult transcribeAudioWithWhisperCli(const QString &audioPath,
 
     res.elapsedMs = static_cast<int>(timer.elapsed());
     if (proc.exitStatus() != QProcess::NormalExit || proc.exitCode() != 0) {
-        res.error = QStringLiteral("Whisper CLI failed (exit=%1)").arg(proc.exitCode());
+        const QString stderrStr = QString::fromLocal8Bit(proc.readAllStandardError()).trimmed();
+        res.error = QStringLiteral("Whisper CLI failed (exit=%1): %2").arg(proc.exitCode()).arg(stderrStr);
         return res;
     }
 

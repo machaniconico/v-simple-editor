@@ -65,19 +65,14 @@ int runWave93LocalAiBridgeSelftest()
     // G3: Discovering whisper-cli + ggml-*.bin model activates "whisper_cpp_local" backend
     const QString ggmlModel = tmpDir.path() + QStringLiteral("/ggml-base.bin");
     { QFile f(ggmlModel); if (f.open(QIODevice::WriteOnly)) { f.write("GGML"); f.close(); } }
-    const QString mockWhisper = tmpDir.path() + QStringLiteral("/mock_whisper.bat");
+    const QString mockWhisper = tmpDir.path() + QStringLiteral("/mock_whisper.ps1");
     {
         QFile f(mockWhisper);
         if (f.open(QIODevice::WriteOnly | QIODevice::Text)) {
             QTextStream ts(&f);
-            // Args: -m %2 -f %4 -l %6 -osrt -of %9
-            ts << "@echo off\r\n"
-               << "set \"OUT=%~9\"\r\n"
-               << "set \"OUT=%OUT:/=\\%\"\r\n"
-               << "(echo 1)>\"%OUT%.srt\"\r\n"
-               << "(echo 00:00:00,000 --^> 00:00:01,200)>>\"%OUT%.srt\"\r\n"
-               << "(echo Hello um Whisper)>>\"%OUT%.srt\"\r\n"
-               << "exit /b 0\r\n";
+            ts << "param([string]$m, [string]$f, [string]$l, [switch]$osrt, [string]$of)\n"
+               << "\"1`n00:00:00,000 --> 00:00:01,200`nHello um Whisper`n\" | Set-Content -Path \"$of.srt\" -Encoding UTF8\n"
+               << "exit 0\n";
             f.close();
         }
     }
