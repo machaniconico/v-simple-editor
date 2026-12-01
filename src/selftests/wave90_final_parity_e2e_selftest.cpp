@@ -21,7 +21,7 @@ int runWave90FinalParityE2eSelftest()
     MainWindow win;
     mcp::McpToolRegistry registry;
     mcp::McpEditorTools editorTools(&win, &registry);
-    Q_UNUSED(editorTools);
+    editorTools.registerAll();
 
     int passed = 0;
 
