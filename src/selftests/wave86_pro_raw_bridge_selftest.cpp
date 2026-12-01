@@ -62,7 +62,7 @@ int runWave86ProRawBridgeSelftest()
         const QString p = tmpDir.path() + QStringLiteral("/clip_prores_raw.mov");
         QFile f(p);
         if (f.open(QIODevice::WriteOnly)) {
-            const char hdr[] = "\x00\x00\x00\x14" "ftypqt  \x00\x00\x00\x00qt  " "stsd\x00\x00\x00\x00aprh";
+            const char hdr[] = "\x00\x00\x00\x14" "ftypqt  \x00\x00\x00\x00" "qt  stsd\x00\x00\x00\x00" "aprh";
             f.write(hdr, sizeof(hdr) - 1);
             f.close();
         }
