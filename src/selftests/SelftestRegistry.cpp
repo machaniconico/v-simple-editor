@@ -250,6 +250,7 @@ int runWave88SpatialAudio714Selftest();
 int runWave89CollabMogrtPackSelftest();
 int runWave90FinalParityE2eSelftest();
 int runWave91ProGuiPanelsSelftest();
+int runWave92SmartCacheUiSelftest();
 int runLoudnessExportWireSelftest();
 int runLoudnessPersistSelftest();
 int runLoudnessSelftest();
@@ -1152,6 +1153,8 @@ const ArgvSelftestEntry kArgvSelftests[] = {
       "Wave 90 Final Full-Stack Parity MCP Tools (82 Total: sandboxed plugin scan, GPU cache stats, Pro RAW inspect, MOGRT templates, transcript cuts) & E2E (8 gates)" },
     { "wave91-pro-gui-panels", "VEDITOR_WAVE91_PRO_GUI_PANELS_SELFTEST", runWave91ProGuiPanelsSelftest, true,
       "Wave 91 Pro GUI Panels: TranscriptEditorDialog, MotionTemplateBrowserDialog (10 presets + PNG export), ReviewCommentDialog (JSON merge + EDL) & MainWindow Tools wiring (8 gates)" },
+    { "wave92-smart-cache-ui", "VEDITOR_WAVE92_SMART_CACHE_UI_SELFTEST", runWave92SmartCacheUiSelftest, true,
+      "Wave 92 GPU Smart Render Cache Manager UI: live telemetry, budget selector, prefetch/clear & MainWindow Tools wiring (8 gates)" },
     { "gpu-composite-flag", "VEDITOR_GPU_COMPOSITE_FLAG_SELFTEST", runGpuCompositeFlagSelftest, false,
       "GPU合成フラグ解決(env OR settings)の純粋リゾルバ検証" },
     { "gpu-composite-math", "VEDITOR_GPU_COMPOSITE_MATH_SELFTEST", runGpuCompositeMathSelftest, false,

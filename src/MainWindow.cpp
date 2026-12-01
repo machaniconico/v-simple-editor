@@ -202,6 +202,7 @@ double exporter_loudnessGainDb();
 #include "templates/MotionTemplateBrowserDialog.h"
 #include "collab/ReviewCommentDialog.h"
 #include "gpu/GpuShaderPipeline.h"
+#include "gpu/SmartCacheDialog.h"
 #include "EdlExport.h"
 #include "OtioExport.h"
 #include "EdlImport.h"
@@ -6926,11 +6927,10 @@ void MainWindow::setupMenuBar()
     auto *transcriptEditAction = toolsMenu->addAction("文字起こしテキスト編集..."); transcriptEditAction->setObjectName(QStringLiteral("action_transcript_editor")); connect(transcriptEditAction, &QAction::triggered, this, [this]() { TranscriptEditorDialog dlg(this); dlg.exec(); });
     auto *mogrtBrowserAction = toolsMenu->addAction("MOGRT テンプレートブラウザ..."); mogrtBrowserAction->setObjectName(QStringLiteral("action_motion_template_browser")); connect(mogrtBrowserAction, &QAction::triggered, this, [this]() { MotionTemplateBrowserDialog dlg(this); dlg.exec(); });
     auto *reviewCommentsAction = toolsMenu->addAction("協業レビューコメント..."); reviewCommentsAction->setObjectName(QStringLiteral("action_review_comments")); connect(reviewCommentsAction, &QAction::triggered, this, [this]() { ReviewCommentDialog dlg(this); dlg.exec(); });
-    auto *multiCamSetupAction = toolsMenu->addAction("マルチカメラセットアップ...");
-    connect(multiCamSetupAction, &QAction::triggered, this, &MainWindow::multiCamSetup);
+    auto *smartCacheAction = toolsMenu->addAction("GPU スマートキャッシュ管理..."); smartCacheAction->setObjectName(QStringLiteral("action_smart_cache_manager")); connect(smartCacheAction, &QAction::triggered, this, [this]() { SmartCacheDialog dlg(m_timeline, this); dlg.exec(); });
+    auto *multiCamSetupAction = toolsMenu->addAction("マルチカメラセットアップ..."); connect(multiCamSetupAction, &QAction::triggered, this, &MainWindow::multiCamSetup);
     m_menuHelpEntries.append({multiCamSetupAction, QStringLiteral("複数カメラの映像を音で合わせて、切り替え編集できる状態にまとめます。")});
-    auto *multiCamSwitchAction = toolsMenu->addAction("マルチカメラ切替...");
-    connect(multiCamSwitchAction, &QAction::triggered, this, &MainWindow::multiCamSwitch);
+    auto *multiCamSwitchAction = toolsMenu->addAction("マルチカメラ切替..."); connect(multiCamSwitchAction, &QAction::triggered, this, &MainWindow::multiCamSwitch);
     m_menuHelpEntries.append({multiCamSwitchAction, QStringLiteral("再生しながらカメラを切り替えていくと、その通りに編集されます。")});
     toolsMenu->addSeparator();
     // US-EXT-10: Sprint 10 pro extensions — AI upscale / frame interpolation + Plugin browser.
