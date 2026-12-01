@@ -379,6 +379,8 @@ add_executable(${PROJECT_NAME} ${APP_EXECUTABLE_TYPE}
     src/ai/TranscriptTextEditor.h
     src/ai/TranscriptEditorDialog.cpp
     src/ai/TranscriptEditorDialog.h
+    src/ai/LocalAiRuntimeBridge.cpp
+    src/ai/LocalAiRuntimeBridge.h
     src/collab/ReviewCommentExchange.cpp
     src/collab/ReviewCommentExchange.h
     src/collab/ReviewCommentDialog.cpp
@@ -469,6 +471,7 @@ add_executable(${PROJECT_NAME} ${APP_EXECUTABLE_TYPE}
     src/selftests/wave90_final_parity_e2e_selftest.cpp
     src/selftests/wave91_pro_gui_panels_selftest.cpp
     src/selftests/wave92_smart_cache_ui_selftest.cpp
+    src/selftests/wave93_local_ai_bridge_selftest.cpp
     src/StreamingAuthHarness.h
     src/StreamingAuthHarness.cpp
     src/selftests/platform_loudness_selftest.cpp
