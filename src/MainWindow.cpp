@@ -204,6 +204,7 @@ double exporter_loudnessGainDb();
 #include "gpu/GpuShaderPipeline.h"
 #include "gpu/SmartCacheDialog.h"
 #include "BlenderRoundtripDialog.h"
+#include "animation/CelAnimationDialog.h"
 #include "EdlExport.h"
 #include "OtioExport.h"
 #include "EdlImport.h"
@@ -6930,10 +6931,10 @@ void MainWindow::setupMenuBar()
     auto *reviewCommentsAction = toolsMenu->addAction("協業レビューコメント..."); reviewCommentsAction->setObjectName(QStringLiteral("action_review_comments")); connect(reviewCommentsAction, &QAction::triggered, this, [this]() { ReviewCommentDialog dlg(this); dlg.exec(); });
     auto *smartCacheAction = toolsMenu->addAction("GPU スマートキャッシュ管理..."); smartCacheAction->setObjectName(QStringLiteral("action_smart_cache_manager")); connect(smartCacheAction, &QAction::triggered, this, [this]() { SmartCacheDialog dlg(m_timeline, this); dlg.exec(); });
     auto *blenderVfxAction = toolsMenu->addAction("Blender 3D カメラ連携 / VFX レンダリング..."); blenderVfxAction->setObjectName(QStringLiteral("action_blender_roundtrip")); connect(blenderVfxAction, &QAction::triggered, this, [this]() { BlenderRoundtripDialog dlg(&m_projectCamera, this); dlg.exec(); });
+    auto *celAnimAction = toolsMenu->addAction("2D コマ撮り / セル作画 (オニオンスキン)..."); celAnimAction->setObjectName(QStringLiteral("action_cel_animation")); connect(celAnimAction, &QAction::triggered, this, [this]() { CelAnimationDialog dlg(this); dlg.exec(); });
     auto *multiCamSetupAction = toolsMenu->addAction("マルチカメラセットアップ..."); connect(multiCamSetupAction, &QAction::triggered, this, &MainWindow::multiCamSetup); m_menuHelpEntries.append({multiCamSetupAction, QStringLiteral("複数カメラの映像を音で合わせて、切り替え編集できる状態にまとめます。")});
     auto *multiCamSwitchAction = toolsMenu->addAction("マルチカメラ切替..."); connect(multiCamSwitchAction, &QAction::triggered, this, &MainWindow::multiCamSwitch); m_menuHelpEntries.append({multiCamSwitchAction, QStringLiteral("再生しながらカメラを切り替えていくと、その通りに編集されます。")});
     toolsMenu->addSeparator();
-    // US-EXT-10: Sprint 10 pro extensions — AI upscale / frame interpolation + Plugin browser.
     auto *aiProcessingAction = toolsMenu->addAction("AI アップスケール / フレーム補間...");
     aiProcessingAction->setObjectName("action_ai_processing");
     connect(aiProcessingAction, &QAction::triggered, this, &MainWindow::onAIProcessing);
@@ -6943,8 +6944,7 @@ void MainWindow::setupMenuBar()
     auto *pluginBrowserAction = toolsMenu->addAction("プラグインブラウザ...");
     pluginBrowserAction->setObjectName("action_plugin_browser");
     connect(pluginBrowserAction, &QAction::triggered, this, &MainWindow::onPluginBrowser);
-    m_menuHelpEntries.append({pluginBrowserAction,
-        QStringLiteral("OFX 風 plugin manifest を持つプラグインを検出して一覧表示する (実行は将来対応)。")});
+    m_menuHelpEntries.append({pluginBrowserAction, QStringLiteral("OFX 風 plugin manifest を持つプラグインを検出して一覧表示する (実行は将来対応)。")});
 
     // US-WF-D: Sprint 11 workflow — AI auto-mask generation.
     auto *aiMaskAction = toolsMenu->addAction("AI マスクを生成…");

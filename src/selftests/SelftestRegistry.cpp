@@ -253,6 +253,7 @@ int runWave91ProGuiPanelsSelftest();
 int runWave92SmartCacheUiSelftest();
 int runWave93LocalAiBridgeSelftest();
 int runWave94BlenderRoundtripSelftest();
+int runWave95CelAnimationSelftest();
 int runLoudnessExportWireSelftest();
 int runLoudnessPersistSelftest();
 int runLoudnessSelftest();
@@ -1161,6 +1162,8 @@ const ArgvSelftestEntry kArgvSelftests[] = {
       "Wave 93 Local Whisper.cpp / ONNX Runtime AI Bridge: dynamic runtime discovery, OOP whisper-cli SRT transcription, neural/DSP fallback & MCP tool #83 (8 gates)" },
     { "wave94-blender-roundtrip", "VEDITOR_WAVE94_BLENDER_ROUNDTRIP_SELFTEST", runWave94BlenderRoundtripSelftest, true,
       "Wave 94 Blender 3D Camera VFX Round-Trip: auto-discovery, keyframed Camera3D->bpy script, live Blender render, timeline import, GUI dialog & MCP tools #84-85 (8 gates)" },
+    { "wave95-cel-animation", "VEDITOR_WAVE95_CEL_ANIMATION_SELFTEST", runWave95CelAnimationSelftest, true,
+      "Wave 95 Frame-by-Frame 2D Cel Animation Studio: pressure strokes, transparent eraser, red/blue onion skinning, PNG sequence export, Timeline import, GUI & MCP #86 (8 gates)" },
     { "gpu-composite-flag", "VEDITOR_GPU_COMPOSITE_FLAG_SELFTEST", runGpuCompositeFlagSelftest, false,
       "GPU合成フラグ解決(env OR settings)の純粋リゾルバ検証" },
     { "gpu-composite-math", "VEDITOR_GPU_COMPOSITE_MATH_SELFTEST", runGpuCompositeMathSelftest, false,

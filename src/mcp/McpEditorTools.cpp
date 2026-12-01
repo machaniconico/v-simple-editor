@@ -61,10 +61,10 @@ double exporter_loudnessGainDb();
 #include "../ai/TranscriptTextEditor.h"
 #include "../ai/LocalAiRuntimeBridge.h"
 #include "../BlenderVfxRoundtrip.h"
+#include "../animation/CelAnimationEngine.h"
 namespace mcp {
 namespace {
-QJsonObject objectSchema(const QJsonObject& properties = {})
-{
+QJsonObject objectSchema(const QJsonObject& properties = {}) {
     return QJsonObject{
         {QStringLiteral("type"), QStringLiteral("object")},
         {QStringLiteral("properties"), properties},
@@ -6874,6 +6874,33 @@ void McpEditorTools::registerWriteTools()
                     {QStringLiteral("ok"), true},
                     {QStringLiteral("scriptLength"), script.size()},
                     {QStringLiteral("script"), script}
+                };
+            }
+        });
+        // 14. Wave 95: render_cel_animation (86 tools total)
+        reg->registerTool({
+            QStringLiteral("render_cel_animation"),
+            QStringLiteral("2D セル作画ドキュメント（JSON）を連番 PNG へ書き出し、ファイル一覧を返す。"),
+            schemaWithRequired(QJsonObject{
+                {QStringLiteral("document"), QJsonObject{{QStringLiteral("type"), QStringLiteral("object")}}},
+                {QStringLiteral("outputDir"), QJsonObject{{QStringLiteral("type"), QStringLiteral("string")}}},
+                {QStringLiteral("prefix"), QJsonObject{{QStringLiteral("type"), QStringLiteral("string")}, {QStringLiteral("default"), QStringLiteral("cel_")}}}
+            }, {QStringLiteral("document"), QStringLiteral("outputDir")}),
+            [](const QJsonObject &args, QString *err) -> QJsonObject {
+                const auto doc = celanim::CelAnimationDocument::fromJson(args.value(QStringLiteral("document")).toObject());
+                const QString outDir = args.value(QStringLiteral("outputDir")).toString();
+                const QString prefix = args.value(QStringLiteral("prefix")).toString(QStringLiteral("cel_"));
+                QString expErr;
+                const QStringList files = doc.exportPngSequence(outDir, prefix, &expErr);
+                if (files.isEmpty())
+                    return setError(err, expErr.isEmpty() ? QStringLiteral("Cel export failed") : expErr), QJsonObject();
+                QJsonArray arr;
+                for (const QString &f : files) arr.append(f);
+                return QJsonObject{
+                    {QStringLiteral("ok"), true},
+                    {QStringLiteral("frameCount"), files.size()},
+                    {QStringLiteral("fps"), doc.fps},
+                    {QStringLiteral("files"), arr}
                 };
             }
         });

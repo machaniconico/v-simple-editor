@@ -385,6 +385,10 @@ add_executable(${PROJECT_NAME} ${APP_EXECUTABLE_TYPE}
     src/BlenderVfxRoundtrip.h
     src/BlenderRoundtripDialog.cpp
     src/BlenderRoundtripDialog.h
+    src/animation/CelAnimationEngine.cpp
+    src/animation/CelAnimationEngine.h
+    src/animation/CelAnimationDialog.cpp
+    src/animation/CelAnimationDialog.h
     src/collab/ReviewCommentExchange.cpp
     src/collab/ReviewCommentExchange.h
     src/collab/ReviewCommentDialog.cpp
@@ -477,6 +481,7 @@ add_executable(${PROJECT_NAME} ${APP_EXECUTABLE_TYPE}
     src/selftests/wave92_smart_cache_ui_selftest.cpp
     src/selftests/wave93_local_ai_bridge_selftest.cpp
     src/selftests/wave94_blender_roundtrip_selftest.cpp
+    src/selftests/wave95_cel_animation_selftest.cpp
     src/StreamingAuthHarness.h
     src/StreamingAuthHarness.cpp
     src/selftests/platform_loudness_selftest.cpp
