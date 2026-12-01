@@ -458,6 +458,7 @@ add_executable(${PROJECT_NAME} ${APP_EXECUTABLE_TYPE}
     src/selftests/wave87_ai_voice_transcript_selftest.cpp
     src/selftests/wave88_spatial_audio_714_selftest.cpp
     src/selftests/wave89_collab_mogrt_pack_selftest.cpp
+    src/selftests/wave90_final_parity_e2e_selftest.cpp
     src/StreamingAuthHarness.h
     src/StreamingAuthHarness.cpp
     src/selftests/platform_loudness_selftest.cpp
