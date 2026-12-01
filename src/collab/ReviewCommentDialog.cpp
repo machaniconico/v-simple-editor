@@ -1,5 +1,6 @@
 #include "ReviewCommentDialog.h"
 
+#include <QDateTime>
 #include <QDialogButtonBox>
 #include <QFile>
 #include <QFileDialog>
@@ -11,6 +12,7 @@
 #include <QPushButton>
 #include <QTableWidget>
 #include <QVBoxLayout>
+#include <algorithm>
 
 ReviewCommentDialog::ReviewCommentDialog(QWidget *parent)
     : QDialog(parent)
@@ -115,7 +117,9 @@ void ReviewCommentDialog::toggleResolvedAt(int row)
 {
     if (row < 0 || row >= m_session.comments.size())
         return;
-    m_session.comments[row].resolved = !m_session.comments[row].resolved;
+    auto &c = m_session.comments[row];
+    c.resolved = !c.resolved;
+    c.updatedAtMs = std::max<qint64>(c.updatedAtMs + 1, QDateTime::currentMSecsSinceEpoch());
     rebuildTable();
 }
 

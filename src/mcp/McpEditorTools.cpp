@@ -1555,7 +1555,9 @@ bool toolMutatesTimeline(const QString& toolName)
         QStringLiteral("save_project"), QStringLiteral("set_track_locked"),
         QStringLiteral("set_project_option"),
         QStringLiteral("add_caption"),
-        QStringLiteral("remove_caption"), QStringLiteral("clear_captions")
+        QStringLiteral("remove_caption"), QStringLiteral("clear_captions"),
+        // Write files only (bpy script / Blender frames / cel PNG sequence).
+        QStringLiteral("export_blender_camera_script"), QStringLiteral("render_cel_animation")
     };
     return !kNonMutating.contains(toolName);
 }
@@ -6490,6 +6492,9 @@ void McpEditorTools::registerWriteTools()
                 if (args.contains(QStringLiteral("exportSurround51")))
                     st.exportSurround51 = args.value(QStringLiteral("exportSurround51")).toBool();
                 win->setSurroundProjectState(st);
+                // The surround state is saved with the project but is outside undo:
+                // flag the edit so closing the editor asks to save it (GUI parity).
+                win->markProjectDirty();
                 return QJsonObject{
                     {QStringLiteral("ok"), true},
                     {QStringLiteral("trackIndex"), trackIdx},
@@ -6523,9 +6528,12 @@ void McpEditorTools::registerWriteTools()
                 {QStringLiteral("pluginName"), QJsonObject{{QStringLiteral("type"), QStringLiteral("string")}}}
             }, {QStringLiteral("action")}),
             wrap(QStringLiteral("set_external_plugin_chain"),
-                 [](const QJsonObject &args, QString *err) -> QJsonObject {
+                 [win](const QJsonObject &args, QString *err) -> QJsonObject {
                 const QString act = args.value(QStringLiteral("action")).toString();
                 auto &mgr = extplugin::ExternalPluginChainManager::instance();
+                int trackIdx = 0;
+                if (!nonNegativeInteger(args, QStringLiteral("trackIndex"), 0, &trackIdx, err))
+                    return {};
                 if (act == QLatin1String("add_ofx")) {
                     const QString key = args.value(QStringLiteral("clipKey")).toString();
                     const QString name = args.value(QStringLiteral("pluginName")).toString();
@@ -6535,19 +6543,21 @@ void McpEditorTools::registerWriteTools()
                 } else if (act == QLatin1String("clear_ofx")) {
                     mgr.clearOfxSlots(args.value(QStringLiteral("clipKey")).toString());
                 } else if (act == QLatin1String("add_vst3")) {
-                    const int trackIdx = args.value(QStringLiteral("trackIndex")).toInt(0);
                     const QString id = args.value(QStringLiteral("pluginId")).toString();
                     const QString name = args.value(QStringLiteral("pluginName")).toString();
                     if (id.isEmpty())
                         return setError(err, QStringLiteral("pluginId is required")), QJsonObject();
                     mgr.addVst3Slot(trackIdx, {id, name, {}, true});
                 } else if (act == QLatin1String("clear_vst3")) {
-                    mgr.clearVst3Slots(args.value(QStringLiteral("trackIndex")).toInt(0));
+                    mgr.clearVst3Slots(trackIdx);
                 } else if (act == QLatin1String("clear_all")) {
                     mgr.setState(extplugin::ExternalPluginProjectState{});
                 } else {
                     return setError(err, QStringLiteral("unknown action")), QJsonObject();
                 }
+                // Saved with the project, outside undo: mark unsaved (GUI parity).
+                if (win)
+                    win->markProjectDirty();
                 return QJsonObject{
                     {QStringLiteral("ok"), true},
                     {QStringLiteral("externalPlugins"), mgr.state().toJson()}
@@ -6561,7 +6571,8 @@ void McpEditorTools::registerWriteTools()
         [this](const QString &n, ToolHandler h) { return guardedWrite(n, std::move(h)); });
 
     // Wave 70: Diagnostics & Pro Automation MCP tools (4 tools -> 76 total)
-    auto registerWave70Tools = [](MainWindow *win, McpToolRegistry *reg, const std::function<Timeline*()> &getTl) {
+    auto registerWave70Tools = [](MainWindow *win, McpToolRegistry *reg, const std::function<Timeline*()> &getTl,
+                                  const std::function<ToolHandler(const QString &, ToolHandler)> &wrap) {
         // 1. get_gpu_pipeline_info
         reg->registerTool({
             QStringLiteral("get_gpu_pipeline_info"),
@@ -6696,10 +6707,15 @@ void McpEditorTools::registerWriteTools()
             QStringLiteral("scan_plugins_sandboxed"),
             QStringLiteral("別プロセス・サンドボックスでシステム VST3 プラグインを安全スキャンし、タイムアウト/クラッシュ隔離結果を返す。"),
             schemaWithRequired(QJsonObject{
-                {QStringLiteral("timeoutMs"), QJsonObject{{QStringLiteral("type"), QStringLiteral("integer")}, {QStringLiteral("minimum"), 200}, {QStringLiteral("default"), 3000}}}
+                {QStringLiteral("timeoutMs"), QJsonObject{{QStringLiteral("type"), QStringLiteral("integer")}, {QStringLiteral("minimum"), 200}, {QStringLiteral("maximum"), 30000}, {QStringLiteral("default"), 3000}}}
             }, {}),
-            [](const QJsonObject &args, QString *) -> QJsonObject {
-                const int timeoutMs = args.value(QStringLiteral("timeoutMs")).toInt(3000);
+            [](const QJsonObject &args, QString *err) -> QJsonObject {
+                // Per-plugin timeout; the scan blocks the editor thread, so it is bounded.
+                int timeoutMs = 3000;
+                if (!positiveInteger(args, QStringLiteral("timeoutMs"), 3000, &timeoutMs, err))
+                    return {};
+                if (timeoutMs < 200 || timeoutMs > 30000)
+                    return setError(err, QStringLiteral("timeoutMs must be between 200 and 30000")), QJsonObject();
                 vst3com::OutOfProcessPluginScanner scanner;
                 const auto recs = scanner.scanSystemVst3(timeoutMs, true, false);
                 QJsonArray arr;
@@ -6748,8 +6764,17 @@ void McpEditorTools::registerWriteTools()
             schemaWithRequired(QJsonObject{
                 {QStringLiteral("path"), QJsonObject{{QStringLiteral("type"), QStringLiteral("string")}}}
             }, {QStringLiteral("path")}),
-            [](const QJsonObject &args, QString *) -> QJsonObject {
-                const auto info = proraw::inspectProRawFile(args.value(QStringLiteral("path")).toString());
+            [](const QJsonObject &args, QString *err) -> QJsonObject {
+                QString path;
+                if (!requiredString(args, QStringLiteral("path"), &path, err))
+                    return {};
+                if (path.trimmed().isEmpty())
+                    return setError(err, QStringLiteral("path must not be empty")), QJsonObject();
+                const auto info = proraw::inspectProRawFile(path);
+                // Missing / unreadable file is a tool error; a readable non-RAW file is
+                // a normal result with isProRaw=false.
+                if (!info.error.isEmpty())
+                    return setError(err, info.error), QJsonObject();
                 return QJsonObject{
                     {QStringLiteral("ok"), true},
                     {QStringLiteral("isProRaw"), info.isProRaw()},
@@ -6844,54 +6869,140 @@ void McpEditorTools::registerWriteTools()
         // 13. Wave 94: export_blender_camera_script (85 tools total)
         reg->registerTool({
             QStringLiteral("export_blender_camera_script"),
-            QStringLiteral("プロジェクトの 3D カメラを Blender bpy スクリプトとして生成し、任意で出力またはバックグラウンドレンダリングを実行する。"),
+            QStringLiteral("プロジェクトの 3D カメラ（キーフレームアニメーションを含む）を Blender bpy スクリプトとして生成し、render=true のときはバックグラウンドレンダリングまで実行する（最大 90 秒、outputDir 必須）。fps はプロジェクト設定を使う。"),
             schemaWithRequired(QJsonObject{
                 {QStringLiteral("outputDir"), QJsonObject{{QStringLiteral("type"), QStringLiteral("string")}}},
-                {QStringLiteral("width"), QJsonObject{{QStringLiteral("type"), QStringLiteral("integer")}, {QStringLiteral("default"), 1920}}},
-                {QStringLiteral("height"), QJsonObject{{QStringLiteral("type"), QStringLiteral("integer")}, {QStringLiteral("default"), 1080}}},
-                {QStringLiteral("startFrame"), QJsonObject{{QStringLiteral("type"), QStringLiteral("integer")}, {QStringLiteral("default"), 1}}},
-                {QStringLiteral("endFrame"), QJsonObject{{QStringLiteral("type"), QStringLiteral("integer")}, {QStringLiteral("default"), 1}}},
-                {QStringLiteral("imageFormat"), QJsonObject{{QStringLiteral("type"), QStringLiteral("string")}, {QStringLiteral("default"), QStringLiteral("PNG")}}},
+                {QStringLiteral("width"), QJsonObject{{QStringLiteral("type"), QStringLiteral("integer")}, {QStringLiteral("minimum"), 16}, {QStringLiteral("maximum"), 8192}, {QStringLiteral("default"), 1920}}},
+                {QStringLiteral("height"), QJsonObject{{QStringLiteral("type"), QStringLiteral("integer")}, {QStringLiteral("minimum"), 16}, {QStringLiteral("maximum"), 8192}, {QStringLiteral("default"), 1080}}},
+                {QStringLiteral("startFrame"), QJsonObject{{QStringLiteral("type"), QStringLiteral("integer")}, {QStringLiteral("minimum"), 1}, {QStringLiteral("maximum"), 1000000}, {QStringLiteral("default"), 1}}},
+                {QStringLiteral("endFrame"), QJsonObject{{QStringLiteral("type"), QStringLiteral("integer")}, {QStringLiteral("minimum"), 1}, {QStringLiteral("maximum"), 1000000}, {QStringLiteral("default"), 1}}},
+                {QStringLiteral("imageFormat"), QJsonObject{{QStringLiteral("type"), QStringLiteral("string")}, {QStringLiteral("enum"), QJsonArray{QStringLiteral("PNG"), QStringLiteral("OPEN_EXR")}}, {QStringLiteral("default"), QStringLiteral("PNG")}}},
                 {QStringLiteral("render"), QJsonObject{{QStringLiteral("type"), QStringLiteral("boolean")}, {QStringLiteral("default"), false}}}
             }, {}),
-            [getTl](const QJsonObject &args, QString *) -> QJsonObject {
+            wrap(QStringLiteral("export_blender_camera_script"),
+                 [win, getTl](const QJsonObject &args, QString *err) -> QJsonObject {
+                if (!rejectUnknownArguments(args, {QStringLiteral("outputDir"), QStringLiteral("width"), QStringLiteral("height"),
+                                                   QStringLiteral("startFrame"), QStringLiteral("endFrame"),
+                                                   QStringLiteral("imageFormat"), QStringLiteral("render")}, err))
+                    return {};
+                // Bounded so a single call cannot generate an unbounded script / render.
+                constexpr int kMaxMcpFrameSpan = 10000;
+                auto boundedInt = [&](const QString &name, int def, int lo, int hi, int *out) {
+                    if (!positiveInteger(args, name, def, out, err))
+                        return false;
+                    if (*out < lo || *out > hi)
+                        return setError(err, QStringLiteral("%1 must be between %2 and %3").arg(name).arg(lo).arg(hi));
+                    return true;
+                };
                 blender::vfx::BlenderRenderSpec spec;
-                spec.outputDir = args.value(QStringLiteral("outputDir")).toString();
-                spec.width = args.value(QStringLiteral("width")).toInt(1920);
-                spec.height = args.value(QStringLiteral("height")).toInt(1080);
-                spec.startFrame = args.value(QStringLiteral("startFrame")).toInt(1);
-                spec.endFrame = args.value(QStringLiteral("endFrame")).toInt(1);
-                spec.imageFormat = args.value(QStringLiteral("imageFormat")).toString(QStringLiteral("PNG"));
+                if (!boundedInt(QStringLiteral("width"), 1920, 16, 8192, &spec.width)
+                    || !boundedInt(QStringLiteral("height"), 1080, 16, 8192, &spec.height)
+                    || !boundedInt(QStringLiteral("startFrame"), 1, 1, 1000000, &spec.startFrame)
+                    || !boundedInt(QStringLiteral("endFrame"), spec.startFrame, 1, 1000000, &spec.endFrame))
+                    return {};
+                if (spec.endFrame < spec.startFrame)
+                    return setError(err, QStringLiteral("endFrame must be >= startFrame")), QJsonObject();
+                if (spec.endFrame - spec.startFrame + 1 > kMaxMcpFrameSpan)
+                    return setError(err, QStringLiteral("frame range must not exceed %1 frames").arg(kMaxMcpFrameSpan)), QJsonObject();
+                if (args.contains(QStringLiteral("outputDir"))) {
+                    if (!args.value(QStringLiteral("outputDir")).isString())
+                        return setError(err, QStringLiteral("outputDir must be a string")), QJsonObject();
+                    spec.outputDir = args.value(QStringLiteral("outputDir")).toString().trimmed();
+                }
+                if (args.contains(QStringLiteral("imageFormat"))) {
+                    const QString fmt = args.value(QStringLiteral("imageFormat")).toString();
+                    if (fmt != QStringLiteral("PNG") && fmt != QStringLiteral("OPEN_EXR"))
+                        return setError(err, QStringLiteral("imageFormat must be PNG or OPEN_EXR")), QJsonObject();
+                    spec.imageFormat = fmt;
+                }
+                bool render = false;
+                if (args.contains(QStringLiteral("render"))) {
+                    if (!args.value(QStringLiteral("render")).isBool())
+                        return setError(err, QStringLiteral("render must be a boolean")), QJsonObject();
+                    render = args.value(QStringLiteral("render")).toBool();
+                }
+                if (render && spec.outputDir.isEmpty())
+                    return setError(err, QStringLiteral("outputDir is required when render=true")), QJsonObject();
+
+                // Same source as the GUI dialog: the full keyframed project camera and fps.
                 Camera3D cam;
-                if (Timeline *tl = getTl())
+                if (win) {
+                    cam = win->m_projectCamera;
+                    spec.fps = win->m_projectConfig.fps > 0 ? static_cast<double>(win->m_projectConfig.fps) : 30.0;
+                } else if (Timeline *tl = getTl()) {
                     cam.setCamera(tl->projectCamera());
-                if (args.value(QStringLiteral("render")).toBool(false)) {
-                    const auto res = blender::vfx::renderCameraToFrames(cam, spec);
+                }
+                if (render) {
+                    // Below the 120 s stdio-bridge request timeout so the client sees the result.
+                    constexpr int kMcpRenderTimeoutMs = 90000;
+                    const auto res = blender::vfx::renderCameraToFrames(cam, spec, kMcpRenderTimeoutMs);
+                    if (!res.ok)
+                        return setError(err, res.error.isEmpty() ? QStringLiteral("Blender render failed") : res.error), QJsonObject();
                     return res.toJson();
                 }
                 const QString script = blender::vfx::generateCameraBpyScript(cam, spec);
                 return QJsonObject{
                     {QStringLiteral("ok"), true},
+                    {QStringLiteral("fps"), spec.fps},
+                    {QStringLiteral("animated"), cam.hasAnimation()},
                     {QStringLiteral("scriptLength"), script.size()},
                     {QStringLiteral("script"), script}
                 };
-            }
+            })
         });
         // 14. Wave 95: render_cel_animation (86 tools total)
         reg->registerTool({
             QStringLiteral("render_cel_animation"),
-            QStringLiteral("2D セル作画ドキュメント（JSON）を連番 PNG へ書き出し、ファイル一覧を返す。"),
+            QStringLiteral("2D セル作画ドキュメント（JSON）を連番 PNG へ書き出し、ファイル一覧を返す。キャンバスは 32〜8192 px、コマ数は最大 10000、fps は 1〜120。"),
             schemaWithRequired(QJsonObject{
                 {QStringLiteral("document"), QJsonObject{{QStringLiteral("type"), QStringLiteral("object")}}},
                 {QStringLiteral("outputDir"), QJsonObject{{QStringLiteral("type"), QStringLiteral("string")}}},
                 {QStringLiteral("prefix"), QJsonObject{{QStringLiteral("type"), QStringLiteral("string")}, {QStringLiteral("default"), QStringLiteral("cel_")}}}
             }, {QStringLiteral("document"), QStringLiteral("outputDir")}),
-            [](const QJsonObject &args, QString *err) -> QJsonObject {
-                const auto doc = celanim::CelAnimationDocument::fromJson(args.value(QStringLiteral("document")).toObject());
-                const QString outDir = args.value(QStringLiteral("outputDir")).toString();
-                const QString prefix = args.value(QStringLiteral("prefix")).toString(QStringLiteral("cel_"));
+            wrap(QStringLiteral("render_cel_animation"),
+                 [](const QJsonObject &args, QString *err) -> QJsonObject {
+                if (!rejectUnknownArguments(args, {QStringLiteral("document"), QStringLiteral("outputDir"), QStringLiteral("prefix")}, err))
+                    return {};
+                if (!args.value(QStringLiteral("document")).isObject())
+                    return setError(err, QStringLiteral("document must be an object")), QJsonObject();
+                const QJsonObject docJson = args.value(QStringLiteral("document")).toObject();
+                // Reject (rather than silently clamp) out-of-range sizes so the caller
+                // knows the output would differ from the request.
+                for (const QString &dim : {QStringLiteral("width"), QStringLiteral("height")}) {
+                    if (!docJson.contains(dim))
+                        continue;
+                    const QJsonValue v = docJson.value(dim);
+                    const double d = v.toDouble(-1.0);
+                    if (!v.isDouble() || !std::isfinite(d) || std::floor(d) != d
+                        || d < celanim::kMinCanvasDimension || d > celanim::kMaxCanvasDimension)
+                        return setError(err, QStringLiteral("document.%1 must be an integer between %2 and %3")
+                                                 .arg(dim).arg(celanim::kMinCanvasDimension).arg(celanim::kMaxCanvasDimension)),
+                               QJsonObject();
+                }
+                if (docJson.contains(QStringLiteral("fps"))) {
+                    const QJsonValue v = docJson.value(QStringLiteral("fps"));
+                    const double fps = v.toDouble(-1.0);
+                    if (!v.isDouble() || !std::isfinite(fps) || fps < celanim::kMinFps || fps > celanim::kMaxFps)
+                        return setError(err, QStringLiteral("document.fps must be between %1 and %2")
+                                                 .arg(celanim::kMinFps).arg(celanim::kMaxFps)),
+                               QJsonObject();
+                }
+                if (docJson.value(QStringLiteral("frames")).toArray().size() > celanim::kMaxFrameCount)
+                    return setError(err, QStringLiteral("document.frames must not exceed %1 frames").arg(celanim::kMaxFrameCount)), QJsonObject();
+                QString outDir;
+                if (!requiredString(args, QStringLiteral("outputDir"), &outDir, err))
+                    return {};
+                if (outDir.trimmed().isEmpty())
+                    return setError(err, QStringLiteral("outputDir must not be empty")), QJsonObject();
+                QString prefix = QStringLiteral("cel_");
+                if (args.contains(QStringLiteral("prefix"))) {
+                    if (!args.value(QStringLiteral("prefix")).isString())
+                        return setError(err, QStringLiteral("prefix must be a string")), QJsonObject();
+                    prefix = args.value(QStringLiteral("prefix")).toString();
+                }
+                const auto doc = celanim::CelAnimationDocument::fromJson(docJson);
                 QString expErr;
-                const QStringList files = doc.exportPngSequence(outDir, prefix, &expErr);
+                const QStringList files = doc.exportPngSequence(outDir.trimmed(), prefix, &expErr);
                 if (files.isEmpty())
                     return setError(err, expErr.isEmpty() ? QStringLiteral("Cel export failed") : expErr), QJsonObject();
                 QJsonArray arr;
@@ -6900,12 +7011,16 @@ void McpEditorTools::registerWriteTools()
                     {QStringLiteral("ok"), true},
                     {QStringLiteral("frameCount"), files.size()},
                     {QStringLiteral("fps"), doc.fps},
+                    {QStringLiteral("prefix"), celanim::sanitizeFilePrefix(prefix)},
                     {QStringLiteral("files"), arr}
                 };
-            }
+            })
         });
     };
-    registerWave70Tools(m_window, m_registry, [this]() { return timeline(); });
+    registerWave70Tools(
+        m_window, m_registry,
+        [this]() { return timeline(); },
+        [this](const QString &n, ToolHandler h) { return guardedWrite(n, std::move(h)); });
 }
 
 } // namespace mcp

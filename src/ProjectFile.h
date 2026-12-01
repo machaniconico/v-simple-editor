@@ -27,6 +27,7 @@
 #include "MediaPool.h"              // PRD-PHASE1-MEDIA-POOL: mediapool::MediaPool
 #include "AudioBusRouting.h"
 #include "SurroundPanner.h"        // PRD-PHASE2-AUDIO-BUS: audiobus::AudioBusRouting
+#include "ExternalPluginChain.h"   // Wave 54: extplugin::ExternalPluginProjectState
 #include "AcesColor.h"              // PRD-PHASE3-ACES: aces::AcesPipeline
 #include "DolbyVisionMetadata.h"    // PRD-PHASE3-DOLBY-VISION: dolbyvision::DolbyVisionMetadata
 #include "BroadcastCaption.h"       // PRD-PHASE3-BROADCAST-CC: broadcastcc::BroadcastCaptionDoc
@@ -358,6 +359,10 @@ struct ProjectData {
 
     // Wave 52: 5.1ch サラウンドパン状態永続化 (sparse)
     surround::SurroundProjectState surroundState;
+
+    // Wave 54: 外部プラグイン (OFX/VST3) チェーン永続化 (ProjectData 単位で保持)
+    extplugin::ExternalPluginProjectState externalPlugins;
+    bool hasExternalPlugins = false;
 };
 
 class ProjectFile

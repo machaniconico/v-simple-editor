@@ -5,7 +5,7 @@
 #include <complex>
 #include <vector>
 
-namespace voiceiso {
+namespace voiceisodsp {
 
 namespace {
 
@@ -157,20 +157,24 @@ VoiceIsolationReport isolateVoiceMono(float *samples, int numFrames, int sampleR
         }
     }
 
-    double peak = 0.0;
+    double preClampPeak = 0.0;
+    double postClampPeak = 0.0;
     for (int i = 0; i < numFrames; ++i) {
         const double denom = std::max(1e-8, winNorm[i + kN]);
         const double isolated = outBuf[i + kN] / denom;
         double blended = dry[i] * (1.0 - wet) + isolated * wet;
-        blended = std::clamp(blended, -0.99, 0.99);
-        samples[i] = static_cast<float>(blended);
-        peak = std::max(peak, std::abs(blended));
+        if (!std::isfinite(blended))
+            blended = 0.0;
+        preClampPeak = std::max(preClampPeak, std::abs(blended));
+        const double clamped = std::clamp(blended, -0.99, 0.99);
+        samples[i] = static_cast<float>(clamped);
+        postClampPeak = std::max(postClampPeak, std::abs(clamped));
     }
 
     rep.outputRmsDb = computeRmsDb(samples, numFrames);
     rep.noiseReductionDb = std::max(0.0, rep.inputRmsDb - rep.outputRmsDb);
-    rep.peakLinear = peak;
-    rep.clipped = peak > 1.0;
+    rep.peakLinear = postClampPeak;
+    rep.clipped = preClampPeak > 1.0;
     return rep;
 }
 
@@ -178,8 +182,9 @@ VoiceIsolationReport isolateVoiceStereo(float *interleavedStereo, int numFrames,
                                         const VoiceIsolationParams &params)
 {
     VoiceIsolationReport rep;
-    if (!interleavedStereo || numFrames <= 0)
+    if (!interleavedStereo || numFrames <= 0 || sampleRate <= 0)
         return rep;
+    rep.inputRmsDb = computeRmsDb(interleavedStereo, numFrames * 2);
     std::vector<float> left(numFrames), right(numFrames);
     for (int i = 0; i < numFrames; ++i) {
         left[i] = interleavedStereo[i * 2 + 0];
@@ -191,12 +196,11 @@ VoiceIsolationReport isolateVoiceStereo(float *interleavedStereo, int numFrames,
         interleavedStereo[i * 2 + 0] = left[i];
         interleavedStereo[i * 2 + 1] = right[i];
     }
-    rep.inputRmsDb = 0.5 * (rL.inputRmsDb + rR.inputRmsDb);
-    rep.outputRmsDb = 0.5 * (rL.outputRmsDb + rR.outputRmsDb);
-    rep.noiseReductionDb = 0.5 * (rL.noiseReductionDb + rR.noiseReductionDb);
+    rep.outputRmsDb = computeRmsDb(interleavedStereo, numFrames * 2);
+    rep.noiseReductionDb = std::max(0.0, rep.inputRmsDb - rep.outputRmsDb);
     rep.peakLinear = std::max(rL.peakLinear, rR.peakLinear);
     rep.clipped = rL.clipped || rR.clipped;
     return rep;
 }
 
-} // namespace voiceiso
+} // namespace voiceisodsp

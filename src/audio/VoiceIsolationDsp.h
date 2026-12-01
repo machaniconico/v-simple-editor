@@ -1,6 +1,6 @@
 #pragma once
 
-namespace voiceiso {
+namespace voiceisodsp {
 
 struct VoiceIsolationParams {
     double strength = 0.85;       // 0.0 .. 1.0 noise suppression strength
@@ -27,4 +27,4 @@ VoiceIsolationReport isolateVoiceStereo(float *interleavedStereo, int numFrames,
                                         int sampleRate = 48000,
                                         const VoiceIsolationParams &params = {});
 
-} // namespace voiceiso
+} // namespace voiceisodsp

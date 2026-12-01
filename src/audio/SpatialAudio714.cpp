@@ -245,12 +245,18 @@ double normalize714ToTargetLufs(float *interleaved714, int numFrames,
 
 QString generateAdmXml714(const QString &programmeName, double durationSec)
 {
-    const QString safeName = QString(programmeName).replace('<', '_').replace('>', '_').replace('&', '_');
-    const int totalMs = std::max(0, static_cast<int>(std::llround(durationSec * 1000.0)));
-    const int h = totalMs / 3600000;
-    const int m = (totalMs % 3600000) / 60000;
-    const int s = (totalMs % 60000) / 1000;
-    const int ms = totalMs % 1000;
+    QString safeName = programmeName;
+    safeName.replace(QLatin1Char('&'), QStringLiteral("&amp;"));
+    safeName.replace(QLatin1Char('<'), QStringLiteral("&lt;"));
+    safeName.replace(QLatin1Char('>'), QStringLiteral("&gt;"));
+    safeName.replace(QLatin1Char('"'), QStringLiteral("&quot;"));
+    safeName.replace(QLatin1Char('\''), QStringLiteral("&apos;"));
+    const double safeDur = std::isfinite(durationSec) ? std::clamp(durationSec, 0.0, 864000.0) : 0.0;
+    const qint64 totalMs = std::max<qint64>(0, static_cast<qint64>(std::llround(safeDur * 1000.0)));
+    const qint64 h = totalMs / 3600000;
+    const qint64 m = (totalMs % 3600000) / 60000;
+    const qint64 s = (totalMs % 60000) / 1000;
+    const qint64 ms = totalMs % 1000;
     const QString durStr = QStringLiteral("%1:%2:%3.%400")
         .arg(h, 2, 10, QChar('0')).arg(m, 2, 10, QChar('0'))
         .arg(s, 2, 10, QChar('0')).arg(ms, 3, 10, QChar('0'));
@@ -299,15 +305,23 @@ bool writeAdmBwfWav714(const QString &wavPath,
     }
 
     const QByteArray axmlBytes = generateAdmXml714(programmeName, static_cast<double>(numFrames) / sampleRate).toUtf8();
-    const uint32_t axmlPadded = static_cast<uint32_t>(axmlBytes.size() + (axmlBytes.size() & 1));
+    const uint64_t axmlSize64 = static_cast<uint64_t>(axmlBytes.size());
+    const uint64_t axmlPadded64 = axmlSize64 + (axmlSize64 & 1ULL);
 
     const uint16_t channels = kChannelCount;
     const uint16_t bitsPerSample = 32; // IEEE float32
     const uint16_t blockAlign = channels * (bitsPerSample / 8);
-    const uint32_t byteRate = static_cast<uint32_t>(sampleRate) * blockAlign;
-    const uint32_t dataBytes = static_cast<uint32_t>(numFrames) * blockAlign;
+    const uint64_t byteRate64 = static_cast<uint64_t>(sampleRate) * blockAlign;
+    const uint64_t dataBytes64 = static_cast<uint64_t>(numFrames) * blockAlign;
     const uint32_t fmtChunkSize = 40; // WAVEFORMATEXTENSIBLE
-    const uint32_t riffSize = 4 + (8 + fmtChunkSize) + (8 + dataBytes) + (8 + axmlPadded);
+    const uint64_t riffSize64 = 4ULL + (8ULL + fmtChunkSize) + (8ULL + dataBytes64) + (8ULL + axmlPadded64);
+    if (byteRate64 > UINT32_MAX || dataBytes64 > UINT32_MAX || axmlSize64 > UINT32_MAX || riffSize64 > UINT32_MAX) {
+        if (errorOut) *errorOut = QStringLiteral("7.1.4 ADM BWF WAV exceeds 4 GiB 32-bit RIFF size limit");
+        return false;
+    }
+    const uint32_t byteRate = static_cast<uint32_t>(byteRate64);
+    const uint32_t dataBytes = static_cast<uint32_t>(dataBytes64);
+    const uint32_t riffSize = static_cast<uint32_t>(riffSize64);
 
     QByteArray hdr;
     hdr.reserve(128);
@@ -342,17 +356,24 @@ bool writeAdmBwfWav714(const QString &wavPath,
         if (errorOut) *errorOut = QStringLiteral("Failed to open WAV for writing: %1").arg(f.errorString());
         return false;
     }
-    f.write(hdr);
-    f.write(reinterpret_cast<const char *>(interleaved714), static_cast<qint64>(dataBytes));
+    if (f.write(hdr) != hdr.size()
+        || f.write(reinterpret_cast<const char *>(interleaved714), static_cast<qint64>(dataBytes)) != static_cast<qint64>(dataBytes)) {
+        if (errorOut) *errorOut = QStringLiteral("Short write on 7.1.4 WAV audio payload: %1").arg(f.errorString());
+        return false;
+    }
 
     // Embedded ADM `axml` chunk
     QByteArray axmlHdr;
     axmlHdr.append("axml", 4);
     appendU32(axmlHdr, static_cast<uint32_t>(axmlBytes.size()));
-    f.write(axmlHdr);
-    f.write(axmlBytes);
-    if (axmlBytes.size() & 1)
-        f.putChar('\0');
+    if (f.write(axmlHdr) != axmlHdr.size() || f.write(axmlBytes) != axmlBytes.size()) {
+        if (errorOut) *errorOut = QStringLiteral("Short write on 7.1.4 ADM axml chunk: %1").arg(f.errorString());
+        return false;
+    }
+    if ((axmlBytes.size() & 1) && !f.putChar('\0')) {
+        if (errorOut) *errorOut = QStringLiteral("Failed to write ADM axml pad byte: %1").arg(f.errorString());
+        return false;
+    }
 
     f.close();
     return true;

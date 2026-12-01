@@ -39,10 +39,10 @@ int runWave87AiVoiceTranscriptSelftest()
         const double noiseBefore = rmsRange(2000, 12000);
         const double voiceBefore = rmsRange(20000, 32000);
 
-        voiceiso::VoiceIsolationParams vp;
+        voiceisodsp::VoiceIsolationParams vp;
         vp.strength = 0.90;
         vp.wetMix = 1.0;
-        const auto rep = voiceiso::isolateVoiceMono(buf.data(), kFrames, kSr, vp);
+        const auto rep = voiceisodsp::isolateVoiceMono(buf.data(), kFrames, kSr, vp);
 
         const double noiseAfter = rmsRange(2000, 12000);
         const double voiceAfter = rmsRange(20000, 32000);
@@ -63,9 +63,9 @@ int runWave87AiVoiceTranscriptSelftest()
     {
         std::vector<float> orig = {0.1f, -0.25f, 0.5f, -0.125f, 0.33f};
         auto copy = orig;
-        voiceiso::VoiceIsolationParams vp;
+        voiceisodsp::VoiceIsolationParams vp;
         vp.wetMix = 0.0;
-        voiceiso::isolateVoiceMono(copy.data(), static_cast<int>(copy.size()), 48000, vp);
+        voiceisodsp::isolateVoiceMono(copy.data(), static_cast<int>(copy.size()), 48000, vp);
         if (copy == orig) {
             qInfo() << "[wave87] G2 PASS: wetMix=0.0 strict bit-exact bypass";
             ++passed;
@@ -79,7 +79,7 @@ int runWave87AiVoiceTranscriptSelftest()
         std::vector<float> st(4096 * 2, 0.05f);
         st[10] = std::numeric_limits<float>::quiet_NaN();
         st[21] = std::numeric_limits<float>::infinity();
-        const auto rep = voiceiso::isolateVoiceStereo(st.data(), 4096, 48000);
+        const auto rep = voiceisodsp::isolateVoiceStereo(st.data(), 4096, 48000);
         bool allFinite = true;
         for (float v : st) if (!std::isfinite(v)) allFinite = false;
         if (allFinite && !rep.clipped) {

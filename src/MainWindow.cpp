@@ -2797,11 +2797,6 @@ MainWindow::MainWindow(QWidget *parent)
     qInfo() << "MainWindow::ctor begin";
     resize(1280, 720);
 
-    m_supportedFormats = {
-        "MP4 (*.mp4)", "MKV (*.mkv)", "MOV (*.mov)",
-        "WebM (*.webm)", "FLV (*.flv)"
-    };
-
     m_exporter = new Exporter(this);
 
     // Recent files setup (must be before setupMenuBar which uses m_recentFilesManager)
@@ -6926,12 +6921,55 @@ void MainWindow::setupMenuBar()
     connect(scriptAction, &QAction::triggered, this, &MainWindow::openScriptConsole);
     m_menuHelpEntries.append({scriptAction, QStringLiteral("Python のプログラムで編集作業を自動化します。プログラミングに詳しい人向けです。")});
     toolsMenu->addSeparator();
-    auto *transcriptEditAction = toolsMenu->addAction("文字起こしテキスト編集..."); transcriptEditAction->setObjectName(QStringLiteral("action_transcript_editor")); connect(transcriptEditAction, &QAction::triggered, this, [this]() { TranscriptEditorDialog dlg(this); dlg.exec(); });
-    auto *mogrtBrowserAction = toolsMenu->addAction("MOGRT テンプレートブラウザ..."); mogrtBrowserAction->setObjectName(QStringLiteral("action_motion_template_browser")); connect(mogrtBrowserAction, &QAction::triggered, this, [this]() { MotionTemplateBrowserDialog dlg(this); dlg.exec(); });
-    auto *reviewCommentsAction = toolsMenu->addAction("協業レビューコメント..."); reviewCommentsAction->setObjectName(QStringLiteral("action_review_comments")); connect(reviewCommentsAction, &QAction::triggered, this, [this]() { ReviewCommentDialog dlg(this); dlg.exec(); });
-    auto *smartCacheAction = toolsMenu->addAction("GPU スマートキャッシュ管理..."); smartCacheAction->setObjectName(QStringLiteral("action_smart_cache_manager")); connect(smartCacheAction, &QAction::triggered, this, [this]() { SmartCacheDialog dlg(m_timeline, this); dlg.exec(); });
-    auto *blenderVfxAction = toolsMenu->addAction("Blender 3D カメラ連携 / VFX レンダリング..."); blenderVfxAction->setObjectName(QStringLiteral("action_blender_roundtrip")); connect(blenderVfxAction, &QAction::triggered, this, [this]() { BlenderRoundtripDialog dlg(&m_projectCamera, this); dlg.exec(); });
-    auto *celAnimAction = toolsMenu->addAction("2D コマ撮り / セル作画 (オニオンスキン)..."); celAnimAction->setObjectName(QStringLiteral("action_cel_animation")); connect(celAnimAction, &QAction::triggered, this, [this]() { CelAnimationDialog dlg(this); dlg.exec(); });
+    auto *transcriptEditAction = toolsMenu->addAction("文字起こしテキスト編集...");
+    transcriptEditAction->setObjectName(QStringLiteral("action_transcript_editor"));
+    connect(transcriptEditAction, &QAction::triggered, this, [this]() {
+        TranscriptEditorDialog dlg(this);
+        connect(&dlg, &TranscriptEditorDialog::cutsReady, this,
+                [this](const QVector<transcript::CutInterval> &cuts) { applyTranscriptCuts(cuts); });
+        dlg.exec();
+    });
+    m_menuHelpEntries.append({transcriptEditAction, QStringLiteral("文字起こしの単語を消すと、その区間をタイムラインから詰めて削除します（取り消し可能）。")});
+    auto *mogrtBrowserAction = toolsMenu->addAction("MOGRT テンプレートブラウザ...");
+    mogrtBrowserAction->setObjectName(QStringLiteral("action_motion_template_browser"));
+    connect(mogrtBrowserAction, &QAction::triggered, this, [this]() {
+        MotionTemplateBrowserDialog dlg(this);
+        connect(&dlg, &MotionTemplateBrowserDialog::templateApplied, this,
+                [this](const mogrtpack::MotionTemplateParams &params) { insertMotionTemplate(params); });
+        dlg.exec();
+    });
+    m_menuHelpEntries.append({mogrtBrowserAction, QStringLiteral("テロップなどの動くテンプレートを選び、再生ヘッドの位置に挿入します（取り消し可能）。")});
+    auto *reviewCommentsAction = toolsMenu->addAction("協業レビューコメント...");
+    reviewCommentsAction->setObjectName(QStringLiteral("action_review_comments"));
+    connect(reviewCommentsAction, &QAction::triggered, this, [this]() { ReviewCommentDialog dlg(this); dlg.exec(); });
+    m_menuHelpEntries.append({reviewCommentsAction, QStringLiteral("共同作業者とのレビューコメントを読み込み・書き出しします。")});
+    auto *smartCacheAction = toolsMenu->addAction("GPU スマートキャッシュ管理...");
+    smartCacheAction->setObjectName(QStringLiteral("action_smart_cache_manager"));
+    connect(smartCacheAction, &QAction::triggered, this, [this]() { SmartCacheDialog dlg(m_timeline, this); dlg.exec(); });
+    m_menuHelpEntries.append({smartCacheAction, QStringLiteral("GPU レンダーキャッシュの使用量確認と解放を行います。")});
+    auto *blenderVfxAction = toolsMenu->addAction("Blender 3D カメラ連携 / VFX レンダリング...");
+    blenderVfxAction->setObjectName(QStringLiteral("action_blender_roundtrip"));
+    connect(blenderVfxAction, &QAction::triggered, this, [this]() {
+        BlenderRoundtripDialog dlg(&m_projectCamera, this);
+        dlg.setProjectFps(m_projectConfig.fps);
+        connect(&dlg, &BlenderRoundtripDialog::framesRendered, this,
+                [this](const QStringList &frames, double fps) {
+                    importFrameSequenceAtPlayhead(frames, fps, QStringLiteral("Blender レンダリング"));
+                });
+        dlg.exec();
+    });
+    m_menuHelpEntries.append({blenderVfxAction, QStringLiteral("3D カメラの動きを Blender へ渡してレンダリングし、結果を再生ヘッドの位置に読み込みます。")});
+    auto *celAnimAction = toolsMenu->addAction("2D コマ撮り / セル作画 (オニオンスキン)...");
+    celAnimAction->setObjectName(QStringLiteral("action_cel_animation"));
+    connect(celAnimAction, &QAction::triggered, this, [this]() {
+        CelAnimationDialog dlg(this);
+        connect(&dlg, &CelAnimationDialog::sequenceExported, this,
+                [this](const QStringList &frames, double fps) {
+                    importFrameSequenceAtPlayhead(frames, fps, QStringLiteral("セル作画"));
+                });
+        dlg.exec();
+    });
+    m_menuHelpEntries.append({celAnimAction, QStringLiteral("1 コマずつ絵を描いてアニメーションを作り、書き出した連番を再生ヘッドの位置に読み込みます。")});
     auto *multiCamSetupAction = toolsMenu->addAction("マルチカメラセットアップ..."); connect(multiCamSetupAction, &QAction::triggered, this, &MainWindow::multiCamSetup); m_menuHelpEntries.append({multiCamSetupAction, QStringLiteral("複数カメラの映像を音で合わせて、切り替え編集できる状態にまとめます。")});
     auto *multiCamSwitchAction = toolsMenu->addAction("マルチカメラ切替..."); connect(multiCamSwitchAction, &QAction::triggered, this, &MainWindow::multiCamSwitch); m_menuHelpEntries.append({multiCamSwitchAction, QStringLiteral("再生しながらカメラを切り替えていくと、その通りに編集されます。")});
     toolsMenu->addSeparator();
@@ -10533,6 +10571,11 @@ void MainWindow::populateProjectData(ProjectData &data)
     // Wave 52: 5.1ch サラウンドパン状態を保存。
     data.surroundState = m_surroundState;
 
+    // Wave 54: 外部プラグイン (OFX/VST3) チェーン。ProjectFile はシングルトンへ触れず
+    // ProjectData 経由で往復させる (ネスト/差分/レンダー読込が現在の状態を壊さない)。
+    data.externalPlugins = extplugin::ExternalPluginChainManager::instance().state();
+    data.hasExternalPlugins = true;
+
     // AC-4: ACES カラーマネジメント パイプライン設定を保存。
     data.acesPipeline = m_acesPipeline;
 
@@ -10890,6 +10933,11 @@ void MainWindow::applyLoadedProjectData(const ProjectData &loadedData,
 
     // Wave 52: 5.1ch サラウンドパン状態を復元し AudioMixer へ反映。
     setSurroundProjectState(data.surroundState);
+
+    // Wave 54: 外部プラグイン (OFX/VST3) チェーンを全体読込 (開く / 新規 / 復旧) でのみ
+    // シングルトンへ反映する。キーの無い旧プロジェクトや新規 (resetProject) は既定状態に戻す。
+    extplugin::ExternalPluginChainManager::instance().setState(
+        data.hasExternalPlugins ? data.externalPlugins : extplugin::ExternalPluginProjectState{});
 
     // AC-4: ACES カラーマネジメント パイプライン設定を復元 (SSOT)。
     // ダイアログを次に開いたときにこの状態が初期値となる。
@@ -11751,6 +11799,8 @@ void MainWindow::newProject()
 // US-2001: a new project is an empty project loaded with the chosen config. The
 // load resets the timeline clips, the file path, the camera / lights / overlays /
 // particles / burn-in / storyline and lays the undo baseline with the project size.
+// The OFX/VST3 chain singleton is reset too: `fresh` carries a default
+// ExternalPluginProjectState that applyLoadedProjectData() applies.
 void MainWindow::resetProject(const ProjectConfig &config)
 {
     ProjectData fresh;
@@ -24360,4 +24410,142 @@ void MainWindow::openExternalPluginHostDialog()
 {
     ExternalPluginHostDialog dlg(&m_externalPluginHost, this);
     dlg.exec();
+}
+
+// ---------------------------------------------------------------------------
+// Wave 91 / 94 / 95 dialog -> timeline bridges
+// ---------------------------------------------------------------------------
+
+QString MainWindow::generatedMediaDirectory(const QString &subdir) const
+{
+    QString base;
+    if (!m_projectFilePath.isEmpty()) {
+        const QFileInfo fi(m_projectFilePath);
+        base = QDir(fi.absolutePath()).filePath(fi.completeBaseName() + QStringLiteral("_generated"));
+    } else {
+        base = QDir(QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation))
+                   .filePath(QStringLiteral("generated"));
+    }
+    return subdir.isEmpty() ? base : QDir(base).filePath(subdir);
+}
+
+int MainWindow::applyTranscriptCuts(const QVector<transcript::CutInterval> &cuts)
+{
+    if (!m_timeline)
+        return 0;
+    // Sanitize and merge overlapping intervals so each range is removed exactly once.
+    QVector<QPair<double, double>> ranges;
+    ranges.reserve(cuts.size());
+    for (const transcript::CutInterval &cut : cuts) {
+        if (!std::isfinite(cut.startSec) || !std::isfinite(cut.endSec))
+            continue;
+        const double start = qMax(0.0, cut.startSec);
+        if (cut.endSec <= start + 1e-4)
+            continue;
+        ranges.append({start, cut.endSec});
+    }
+    std::sort(ranges.begin(), ranges.end());
+    QVector<QPair<double, double>> merged;
+    for (const auto &range : ranges) {
+        if (!merged.isEmpty() && range.first <= merged.last().second + 1e-6)
+            merged.last().second = qMax(merged.last().second, range.second);
+        else
+            merged.append(range);
+    }
+    if (merged.isEmpty()) {
+        statusBar()->showMessage(QStringLiteral("適用できるカット区間がありません。"), 4000);
+        return 0;
+    }
+
+    // Remove from the end backwards so earlier ranges keep their timeline positions.
+    int applied = 0;
+    for (int i = merged.size() - 1; i >= 0; --i) {
+        bool removed = false;
+        for (TimelineTrack *track : m_timeline->videoTracks()) {
+            if (track && !track->isLocked())
+                removed = track->rippleDeleteTimeRange(merged[i].first, merged[i].second, false) || removed;
+        }
+        for (TimelineTrack *track : m_timeline->audioTracks()) {
+            if (track && !track->isLocked())
+                removed = track->rippleDeleteTimeRange(merged[i].first, merged[i].second, false) || removed;
+        }
+        if (removed)
+            ++applied;
+    }
+    if (applied > 0) {
+        m_timeline->saveUndoState(QStringLiteral("文字起こしのカットを適用"));
+        m_timeline->refreshPlaybackSequence();
+        updateEditActions();
+        statusBar()->showMessage(
+            QStringLiteral("文字起こしのカット %1 区間をタイムラインから削除しました（元に戻す で復元できます）。").arg(applied),
+            5000);
+    } else {
+        statusBar()->showMessage(QStringLiteral("カット区間にクリップがないため、タイムラインは変更されませんでした。"), 5000);
+    }
+    return applied;
+}
+
+bool MainWindow::importFrameSequenceAtPlayhead(const QStringList &framePaths, double fps, const QString &label)
+{
+    if (!m_timeline || framePaths.isEmpty())
+        return false;
+    int placedTrack = -1;
+    const bool ok = blender::vfx::importRenderedFramesToTimeline(
+        m_timeline, framePaths, m_timeline->playheadPosition(), fps, 0, &placedTrack);
+    if (!ok) {
+        statusBar()->showMessage(QStringLiteral("%1 をタイムラインへ読み込めませんでした。").arg(label), 5000);
+        return false;
+    }
+    updateEditActions();
+    statusBar()->showMessage(QStringLiteral("%1: %2 フレームを V%3 に読み込みました（元に戻す で取り消せます）。")
+                                 .arg(label)
+                                 .arg(framePaths.size())
+                                 .arg(placedTrack + 1),
+                             5000);
+    return true;
+}
+
+bool MainWindow::insertMotionTemplate(const mogrtpack::MotionTemplateParams &params)
+{
+    if (!m_timeline)
+        return false;
+    const mogrtpack::MotionTemplatePreset preset = mogrtpack::findPreset(params.templateId);
+    const double durationSec = std::clamp(preset.id.isEmpty() ? 4.0 : preset.defaultDurationSec, 0.5, 30.0);
+    const double fps = static_cast<double>(qBound(1, m_projectConfig.fps, 240));
+    const int frameCount = std::clamp(static_cast<int>(std::llround(durationSec * fps)), 1, 7200);
+    const QSize canvas(qBound(16, m_projectConfig.width, 8192), qBound(16, m_projectConfig.height, 8192));
+
+    QString safeId;
+    for (const QChar ch : params.templateId)
+        safeId += (ch.isLetterOrNumber() && ch.unicode() < 0x80) || ch == QChar('_') || ch == QChar('-')
+            ? ch : QChar('_');
+    const QString outDir = QDir(generatedMediaDirectory(QStringLiteral("mogrt")))
+        .filePath(QStringLiteral("%1_%2")
+                      .arg(safeId.isEmpty() ? QStringLiteral("template") : safeId)
+                      .arg(QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd_HHmmss_zzz"))));
+    if (!QDir().mkpath(outDir)) {
+        QMessageBox::warning(this, QStringLiteral("テンプレート挿入失敗"),
+                             QStringLiteral("出力フォルダを作成できませんでした:\n%1").arg(outDir));
+        return false;
+    }
+
+    QStringList frames;
+    frames.reserve(frameCount);
+    QApplication::setOverrideCursor(Qt::WaitCursor);
+    for (int i = 0; i < frameCount; ++i) {
+        const double t = frameCount > 1 ? static_cast<double>(i) / (frameCount - 1) : 0.0;
+        const QImage img = mogrtpack::renderTemplateFrame(params, canvas, t);
+        const QString path = QDir(outDir).filePath(QStringLiteral("mogrt_%1.png").arg(i + 1, 4, 10, QChar('0')));
+        if (img.isNull() || !img.save(path, "PNG")) {
+            QApplication::restoreOverrideCursor();
+            QMessageBox::warning(this, QStringLiteral("テンプレート挿入失敗"),
+                                 QStringLiteral("テンプレートのフレームを書き出せませんでした:\n%1").arg(path));
+            return false;
+        }
+        frames.append(path);
+    }
+    QApplication::restoreOverrideCursor();
+    const QString label = preset.displayName.isEmpty() ? QStringLiteral("MOGRT テンプレート")
+                                                       : QStringLiteral("MOGRT「%1」").arg(preset.displayName);
+    return importFrameSequenceAtPlayhead(frames, fps, label);
 }

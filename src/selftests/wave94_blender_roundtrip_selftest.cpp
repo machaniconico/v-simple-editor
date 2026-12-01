@@ -127,16 +127,29 @@ int runWave94BlenderRoundtripSelftest()
         }
     }
 
-    // G5: importRenderedFramesToTimeline adds rendered frame(s) to Timeline V1
+    // G5: importRenderedFramesToTimeline places frame(s) at 2.50s on V1 as valid still clips
+    //     (source trim 0..1/fps, timeline offset in leadInSec) and never overwrites:
+    //     a second import over the same range lands on a free track instead.
     {
         Timeline tl;
-        const bool ok = blender::vfx::importRenderedFramesToTimeline(&tl, renderedForTimeline, 2.5, 30.0, 0);
-        if (ok && tl.videoTracks().first()->clips().size() == renderedForTimeline.size()
-            && std::abs(tl.videoTracks().first()->clips().first().inPoint - 2.5) < 1e-4) {
-            qInfo() << "[wave94] G5 PASS: rendered Blender frame imported onto Timeline V1 at 2.50s";
+        int placed1 = -1, placed2 = -1;
+        const bool ok = blender::vfx::importRenderedFramesToTimeline(&tl, renderedForTimeline, 2.5, 30.0, 0, &placed1);
+        const auto &v1 = tl.videoTracks().first()->clips();
+        const bool firstOk = ok && placed1 == 0 && v1.size() == renderedForTimeline.size()
+            && std::abs(v1.first().leadInSec - 2.5) < 1e-4
+            && std::abs(v1.first().inPoint) < 1e-9
+            && std::abs(v1.first().outPoint - 1.0 / 30.0) < 1e-6
+            && std::abs(v1.first().effectiveDuration() - 1.0 / 30.0) < 1e-6;
+        const bool ok2 = blender::vfx::importRenderedFramesToTimeline(&tl, renderedForTimeline, 2.5, 30.0, 0, &placed2);
+        const bool secondOk = ok2 && placed2 >= 1 && tl.videoTracks().size() > placed2
+            && tl.videoTracks().first()->clips().size() == renderedForTimeline.size()
+            && tl.videoTracks().at(placed2)->clips().size() == renderedForTimeline.size()
+            && std::abs(tl.videoTracks().at(placed2)->clips().first().leadInSec - 2.5) < 1e-4;
+        if (firstOk && secondOk) {
+            qInfo() << "[wave94] G5 PASS: rendered frame placed at 2.50s on V1 (leadIn, inPoint=0); overlapping import went to V" << placed2 + 1;
             ++passed;
         } else {
-            qWarning() << "[wave94] G5 fail";
+            qWarning() << "[wave94] G5 fail: first=" << firstOk << "second=" << secondOk << "placed=" << placed1 << placed2;
         }
     }
 
@@ -173,14 +186,21 @@ int runWave94BlenderRoundtripSelftest()
         const QJsonObject r2 = reg.callTool(QStringLiteral("export_blender_camera_script"),
                                             QJsonObject{{QStringLiteral("outputDir"), tmpDir.path()}, {QStringLiteral("endFrame"), 2}},
                                             &f2, &e2);
+        // Bounds / render preconditions are reported as tool errors (isError), not ok:false.
+        bool f3 = false, f4 = false; QString e3, e4;
+        reg.callTool(QStringLiteral("export_blender_camera_script"),
+                     QJsonObject{{QStringLiteral("startFrame"), 1}, {QStringLiteral("endFrame"), 2000000}}, &f3, &e3);
+        reg.callTool(QStringLiteral("export_blender_camera_script"),
+                     QJsonObject{{QStringLiteral("render"), true}}, &f4, &e4);
         if (reg.toolNames().size() >= 85 && f1 && f2 && e1.isEmpty() && e2.isEmpty()
             && r1.value(QStringLiteral("ok")).toBool()
             && r2.value(QStringLiteral("ok")).toBool()
-            && r2.value(QStringLiteral("scriptLength")).toInt() > 200) {
+            && r2.value(QStringLiteral("scriptLength")).toInt() > 200
+            && f3 && !e3.isEmpty() && f4 && !e4.isEmpty()) {
             qInfo() << "[wave94] G8 PASS: MCP get_blender_status & export_blender_camera_script verified (85 tools total)";
             ++passed;
         } else {
-            qWarning() << "[wave94] G8 fail: tools=" << reg.toolNames().size() << e1 << e2;
+            qWarning() << "[wave94] G8 fail: tools=" << reg.toolNames().size() << e1 << e2 << e3 << e4;
         }
     }
 

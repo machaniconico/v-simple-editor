@@ -51,14 +51,28 @@ MeshData makeEmpty(SourceFormat fmt)
     return m;
 }
 
-// Ensure index array length is a multiple of 3 by trimming trailing partial
-// triangles. Used as a final guard so AC #6 holds on every code path.
+// Ensure index array length is a multiple of 3 and drop any triangle with
+// out-of-range vertex indices. Used as a final guard so AC #6 holds on every code path.
 void normaliseTriangleIndices(MeshData &m)
 {
     const int rem = m.triangleIndices.size() % 3;
     if (rem != 0) {
         m.triangleIndices.resize(m.triangleIndices.size() - rem);
     }
+    const int vCount = m.vertices.size();
+    QVector<int> validTris;
+    validTris.reserve(m.triangleIndices.size());
+    for (int t = 0; t + 2 < m.triangleIndices.size(); t += 3) {
+        const int i0 = m.triangleIndices[t + 0];
+        const int i1 = m.triangleIndices[t + 1];
+        const int i2 = m.triangleIndices[t + 2];
+        if (i0 >= 0 && i0 < vCount && i1 >= 0 && i1 < vCount && i2 >= 0 && i2 < vCount) {
+            validTris.append(i0);
+            validTris.append(i1);
+            validTris.append(i2);
+        }
+    }
+    m.triangleIndices = std::move(validTris);
 }
 
 // ---------- OBJ parser --------------------------------------------------------
@@ -235,24 +249,42 @@ QByteArray readAccessorBytes(const QJsonObject &gltf,
     const int bufferIdx    = view.value(QStringLiteral("buffer")).toInt(-1);
     const int viewByteOff  = view.value(QStringLiteral("byteOffset")).toInt(0);
     const int viewByteLen  = view.value(QStringLiteral("byteLength")).toInt(0);
-    if (bufferIdx < 0 || bufferIdx >= buffers.data.size()) return {};
+    const int byteStride   = view.value(QStringLiteral("byteStride")).toInt(0);
+    if (bufferIdx < 0 || bufferIdx >= buffers.data.size() || accByteOff < 0 || viewByteOff < 0) return {};
+
+    const int elemBytes = compCount * compSize;
+    if (byteStride != 0 && (byteStride < elemBytes || byteStride > 252)) return {};
+    const int stride = (byteStride > 0) ? byteStride : elemBytes;
 
     const QByteArray &buf = buffers.data[bufferIdx];
-    const qint64 needed = qint64(count) * compCount * compSize;
-    const qint64 start  = qint64(viewByteOff) + accByteOff;
-    if (start < 0 || needed <= 0
-        || needed > std::numeric_limits<qsizetype>::max()
+    const qint64 packedNeeded = qint64(count) * elemBytes;
+    const qint64 spanNeeded   = qint64(count - 1) * stride + elemBytes;
+    const qint64 start        = qint64(viewByteOff) + accByteOff;
+    if (start < 0 || packedNeeded <= 0 || spanNeeded <= 0
+        || packedNeeded > std::numeric_limits<qsizetype>::max()
         || start > buf.size()
-        || needed > qint64(buf.size()) - start) {
+        || spanNeeded > qint64(buf.size()) - start
+        || (viewByteLen > 0 && (qint64(accByteOff) + spanNeeded > viewByteLen
+                                || qint64(viewByteOff) + viewByteLen > buf.size()))) {
         return {};
     }
-    Q_UNUSED(viewByteLen);
 
     if (outCount)          *outCount = count;
     if (outComponentType)  *outComponentType = compType;
     if (outComponentCount) *outComponentCount = compCount;
-    return QByteArray(buf.constData() + static_cast<qsizetype>(start),
-                      static_cast<qsizetype>(needed));
+
+    if (stride == elemBytes) {
+        return QByteArray(buf.constData() + static_cast<qsizetype>(start),
+                          static_cast<qsizetype>(packedNeeded));
+    }
+
+    QByteArray packed(static_cast<qsizetype>(packedNeeded), Qt::Uninitialized);
+    char *dst = packed.data();
+    const char *srcBase = buf.constData() + static_cast<qsizetype>(start);
+    for (int i = 0; i < count; ++i) {
+        std::memcpy(dst + qint64(i) * elemBytes, srcBase + qint64(i) * stride, static_cast<size_t>(elemBytes));
+    }
+    return packed;
 }
 
 bool checkedAccessorElementCount(int count, int componentCount, int *out)
@@ -331,7 +363,12 @@ QVector<int> decodeIntIndices(const QByteArray &raw, int compType, int count)
             for (int i = 0; i < count; ++i) out.append(static_cast<int>(le16(p + i * 2)));
             break;
         case 5125: // UNSIGNED_INT
-            for (int i = 0; i < count; ++i) out.append(static_cast<int>(le32(p + i * 4)));
+            for (int i = 0; i < count; ++i) {
+                const quint32 u = le32(p + i * 4);
+                out.append(u <= static_cast<quint32>(std::numeric_limits<int>::max())
+                               ? static_cast<int>(u)
+                               : -1);
+            }
             break;
         default:
             break;

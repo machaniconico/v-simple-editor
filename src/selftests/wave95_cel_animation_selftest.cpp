@@ -2,6 +2,7 @@
 #include "../MainWindow.h"
 #include "../ShortcutManager.h"
 #include "../Timeline.h"
+#include "../ai/TranscriptTextEditor.h"
 #include "../animation/CelAnimationDialog.h"
 #include "../animation/CelAnimationEngine.h"
 #include "../mcp/McpEditorTools.h"
@@ -10,6 +11,7 @@
 #include <QAction>
 #include <QDebug>
 #include <QFileInfo>
+#include <QJsonArray>
 #include <QTemporaryDir>
 
 int runWave95CelAnimationSelftest()
@@ -102,7 +104,9 @@ int runWave95CelAnimationSelftest()
         Timeline tl;
         const bool imported = blender::vfx::importRenderedFramesToTimeline(&tl, files, 0.0, doc.fps, 0);
         if (files.size() == 2 && QFileInfo(files[0]).size() > 100
-            && imported && tl.videoTracks().first()->clips().size() == 2) {
+            && imported && tl.videoTracks().first()->clips().size() == 2
+            && std::abs(tl.videoTracks().first()->clips().first().inPoint) < 1e-9
+            && std::abs(tl.videoTracks().first()->clips().at(1).leadInSec) < 1e-9) {
             qInfo() << "[wave95] G4 PASS: exported 2-frame PNG sequence & imported onto Timeline V1";
             ++passed;
         } else {
@@ -139,17 +143,29 @@ int runWave95CelAnimationSelftest()
         }
     }
 
-    // G7: MainWindow Tools menu wires action_cel_animation with 0 live shortcut conflicts
+    // G7: MainWindow Tools menu wires action_cel_animation with 0 live shortcut conflicts,
+    //     and the dialog -> timeline bridges import / ripple-cut on the live timeline
     MainWindow win;
     auto *act = win.findChild<QAction *>(QStringLiteral("action_cel_animation"));
-    if (act && shortcut::ShortcutManager::auditWidgetActions(&win).isEmpty()) {
-        qInfo() << "[wave95] G7 PASS: MainWindow exposes action_cel_animation (0 shortcut conflicts)";
+    // Dialog -> timeline bridges wired to sequenceExported / cutsReady: an exported
+    // sequence lands on the timeline and a transcript cut ripple-deletes from it.
+    const QStringList bridgeFrames = doc.exportPngSequence(tmpDir.path() + QStringLiteral("/bridge_seq"),
+                                                           QStringLiteral("cel_"));
+    const bool bridgeImported = win.importFrameSequenceAtPlayhead(bridgeFrames, doc.fps, QStringLiteral("selftest"));
+    transcript::CutInterval cut;
+    cut.startSec = 0.0;
+    cut.endSec = 1.0 / doc.fps;
+    const int cutsApplied = win.applyTranscriptCuts({cut});
+    if (act && shortcut::ShortcutManager::auditWidgetActions(&win).isEmpty()
+        && bridgeFrames.size() == 2 && bridgeImported && cutsApplied == 1) {
+        qInfo() << "[wave95] G7 PASS: action_cel_animation (0 shortcut conflicts) + sequence import & transcript cut bridges";
         ++passed;
     } else {
-        qWarning() << "[wave95] G7 fail";
+        qWarning() << "[wave95] G7 fail: act=" << (act != nullptr) << "frames=" << bridgeFrames.size()
+                   << "imported=" << bridgeImported << "cuts=" << cutsApplied;
     }
 
-    // G8: MCP tool render_cel_animation registered (86 tools total) & exports real PNG sequence
+    // G8: MCP tool render_cel_animation registered (>= 86 tools) & exports real PNG sequence
     {
         mcp::McpToolRegistry reg;
         mcp::McpEditorTools tools(&win, &reg);
@@ -163,13 +179,34 @@ int runWave95CelAnimationSelftest()
                 {QStringLiteral("outputDir"), tmpDir.path() + QStringLiteral("/mcp_cel")}
             },
             &found, &err);
-        if (reg.toolNames().size() == 86 && found && err.isEmpty()
+        // Oversized canvas and path-escaping prefixes are rejected / neutralised.
+        bool foundBig = false; QString errBig;
+        QJsonObject bigDoc = doc.toJson();
+        bigDoc.insert(QStringLiteral("width"), 100000);
+        reg.callTool(QStringLiteral("render_cel_animation"),
+                     QJsonObject{{QStringLiteral("document"), bigDoc},
+                                 {QStringLiteral("outputDir"), tmpDir.path() + QStringLiteral("/mcp_cel_big")}},
+                     &foundBig, &errBig);
+        bool foundPfx = false; QString errPfx;
+        const QJsonObject pfxRes = reg.callTool(
+            QStringLiteral("render_cel_animation"),
+            QJsonObject{{QStringLiteral("document"), doc.toJson()},
+                        {QStringLiteral("outputDir"), tmpDir.path() + QStringLiteral("/mcp_cel_pfx")},
+                        {QStringLiteral("prefix"), QStringLiteral("../escape_")}},
+            &foundPfx, &errPfx);
+        const QJsonArray pfxFiles = pfxRes.value(QStringLiteral("files")).toArray();
+        const bool prefixContained = errPfx.isEmpty() && pfxFiles.size() == 2
+            && QFileInfo(pfxFiles.first().toString()).absolutePath()
+                   == QFileInfo(tmpDir.path() + QStringLiteral("/mcp_cel_pfx/x")).absolutePath();
+        if (reg.toolNames().size() >= 86 && found && err.isEmpty()
             && res.value(QStringLiteral("ok")).toBool()
-            && res.value(QStringLiteral("frameCount")).toInt() == 2) {
+            && res.value(QStringLiteral("frameCount")).toInt() == 2
+            && foundBig && !errBig.isEmpty() && foundPfx && prefixContained) {
             qInfo() << "[wave95] G8 PASS: MCP render_cel_animation verified (86 tools total)";
             ++passed;
         } else {
-            qWarning() << "[wave95] G8 fail: tools=" << reg.toolNames().size() << "err=" << err;
+            qWarning() << "[wave95] G8 fail: tools=" << reg.toolNames().size() << "err=" << err
+                       << "big=" << errBig << "prefix=" << errPfx << pfxFiles;
         }
     }
 

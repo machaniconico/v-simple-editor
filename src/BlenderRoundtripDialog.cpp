@@ -1,5 +1,6 @@
 #include "BlenderRoundtripDialog.h"
 
+#include <QApplication>
 #include <QComboBox>
 #include <QDialogButtonBox>
 #include <QDir>
@@ -13,6 +14,8 @@
 #include <QPushButton>
 #include <QSpinBox>
 #include <QVBoxLayout>
+
+#include <cmath>
 
 BlenderRoundtripDialog::BlenderRoundtripDialog(const Camera3D *camera, QWidget *parent)
     : QDialog(parent)
@@ -98,7 +101,13 @@ blender::vfx::BlenderRenderSpec BlenderRoundtripDialog::currentSpec() const
     spec.startFrame = m_startFrameSpin ? m_startFrameSpin->value() : 1;
     spec.endFrame = m_endFrameSpin ? m_endFrameSpin->value() : 1;
     spec.imageFormat = m_formatCombo ? m_formatCombo->currentData().toString() : QStringLiteral("PNG");
+    spec.fps = m_fps;
     return spec;
+}
+
+void BlenderRoundtripDialog::setProjectFps(double fps)
+{
+    m_fps = (std::isfinite(fps) && fps > 1.0) ? fps : 30.0;
 }
 
 QString BlenderRoundtripDialog::generatedScriptPreview() const
@@ -138,11 +147,24 @@ void BlenderRoundtripDialog::onExportScript()
 
 void BlenderRoundtripDialog::onRunRender()
 {
-    const auto res = blender::vfx::renderCameraToFrames(m_camera, currentSpec());
+    const blender::vfx::BlenderRenderSpec spec = currentSpec();
+    if (spec.outputDir.isEmpty()) {
+        QMessageBox::warning(this, QStringLiteral("出力フォルダ未指定"),
+                             QStringLiteral("レンダリング結果を保存する出力フォルダを指定してください。"));
+        return;
+    }
+    // The render is synchronous (Blender runs headless); show a busy cursor and the
+    // state so the dialog does not look frozen.
+    m_resultLabel->setText(QStringLiteral("Blender でレンダリング中... (最大 120 秒)"));
+    m_resultLabel->repaint();
+    QApplication::setOverrideCursor(Qt::WaitCursor);
+    const auto res = blender::vfx::renderCameraToFrames(m_camera, spec);
+    QApplication::restoreOverrideCursor();
     if (res.ok) {
         m_resultLabel->setText(QStringLiteral("レンダリング完了: %1 フレーム (%2 ms)")
                                    .arg(res.renderedFiles.size())
                                    .arg(res.elapsedMs));
+        emit framesRendered(res.renderedFiles, spec.fps);
     } else {
         m_resultLabel->setText(QStringLiteral("失敗: %1").arg(res.error));
     }

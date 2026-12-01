@@ -10,6 +10,17 @@
 
 namespace celanim {
 
+// Resource limits shared by the GUI, JSON loader and the MCP render tool.
+inline constexpr int kMinCanvasDimension = 32;
+inline constexpr int kMaxCanvasDimension = 8192;
+inline constexpr int kMaxFrameCount = 10000;
+inline constexpr double kMinFps = 1.0;
+inline constexpr double kMaxFps = 120.0;
+
+// Strips directory components / reserved characters from a file-name prefix so it
+// can never escape the export folder (e.g. "../x" -> "x"). Empty -> "cel_".
+QString sanitizeFilePrefix(const QString &prefix);
+
 struct CelStroke {
     QVector<QPointF> points;
     QVector<double> pressures; // 0.1 .. 1.0 per point (optional, defaults to 1.0)
@@ -35,6 +46,8 @@ public:
     QVector<CelFrame> frames;
 
     int frameCount() const { return frames.size(); }
+    bool canAddFrame() const { return frames.size() < kMaxFrameCount; }
+    // Both return the new frame index, or -1 when kMaxFrameCount is reached.
     int addFrame(int insertAfter = -1);
     int duplicateFrame(int frameIndex);
     bool deleteFrame(int frameIndex);
@@ -51,11 +64,15 @@ public:
                                     double baseOpacity = 0.35,
                                     bool whitePaperBg = true) const;
 
+    // Writes <prefix>0001.png ... into outputDir. The prefix is passed through
+    // sanitizeFilePrefix(). Returns the written paths (empty on failure).
     QStringList exportPngSequence(const QString &outputDir,
                                   const QString &prefix = QStringLiteral("cel_"),
                                   QString *errorOut = nullptr) const;
 
     QJsonObject toJson() const;
+    // Untrusted input: dimensions / fps are clamped, frames are capped at
+    // kMaxFrameCount and non-finite points / widths are dropped.
     static CelAnimationDocument fromJson(const QJsonObject &obj);
 };
 

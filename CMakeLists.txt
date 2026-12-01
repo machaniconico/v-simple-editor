@@ -782,7 +782,6 @@ add_executable(${PROJECT_NAME} ${APP_EXECUTABLE_TYPE}
     src/MultiCamDialog.h
     src/TextManager.cpp
     src/TitlePresetDialog.cpp
-    src/TextInteractive.cpp
     src/GradientStopBar.cpp
     src/EffectPreset.cpp
     src/EffectLibraryModel.h
@@ -991,8 +990,6 @@ add_executable(${PROJECT_NAME} ${APP_EXECUTABLE_TYPE}
     src/VfxControlsPanel.cpp
     src/VariableFontAxis.h
     src/VariableFontAxis.cpp
-    src/TextAnimPresets.h
-    src/TextAnimPresets.cpp
     src/MographText.h
     src/MographText.cpp
     src/TextMaskReveal.h
@@ -1039,7 +1036,6 @@ add_executable(${PROJECT_NAME} ${APP_EXECUTABLE_TYPE}
     src/AudioKeyframes.cpp
     src/selftests/audio_keyframes_selftest.cpp
     src/Expression.cpp
-    src/Precompose.cpp
     src/Rotoscope.cpp
     src/RotoAutoTrace.h
     src/RotoAutoTrace.cpp
@@ -1107,8 +1103,6 @@ add_executable(${PROJECT_NAME} ${APP_EXECUTABLE_TYPE}
     src/MobileDeviceProfile.cpp
     src/MobileCodecConstraints.h
     src/MobileCodecConstraints.cpp
-    src/MobileColorSpace.h
-    src/MobileColorSpace.cpp
     src/MobilePreset.h
     src/MobilePreset.cpp
     src/MobileRotate.h

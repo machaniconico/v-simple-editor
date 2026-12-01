@@ -12,6 +12,7 @@
 #include <QPushButton>
 #include <QSpinBox>
 #include <QVBoxLayout>
+#include <algorithm>
 
 CameraRawPanel::CameraRawPanel(QWidget *parent)
     : QDialog(parent)
@@ -115,6 +116,7 @@ CameraRawPanel::CameraRawPanel(QWidget *parent)
 void CameraRawPanel::setParams(const cameraraw::CameraRawParams &p)
 {
     m_updating = true;
+    m_baseIso = std::clamp(p.baseIso, 100, 12800);
     m_enabledCheck->setChecked(p.enabled);
     m_gammaCombo->setCurrentIndex(static_cast<int>(p.decodeGamma));
     m_colorSpaceCombo->setCurrentIndex(static_cast<int>(p.colorSpace));
@@ -137,6 +139,7 @@ cameraraw::CameraRawParams CameraRawPanel::params() const
     p.colorSpace = static_cast<cameraraw::RawColorSpace>(m_colorSpaceCombo->currentIndex());
     p.exposureEv = m_exposureSpin->value();
     p.iso = m_isoSpin->value();
+    p.baseIso = m_baseIso;
     p.colorTempK = m_tempSpin->value();
     p.tint = m_tintSpin->value();
     p.highlightRecovery = m_highlightSpin->value();

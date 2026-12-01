@@ -2,6 +2,8 @@
 
 #include <QHash>
 #include <QJsonArray>
+#include <QUuid>
+#include <QVariant>
 #include <algorithm>
 #include <cmath>
 
@@ -73,18 +75,25 @@ ReviewSession ReviewSession::fromFrameIoJson(const QJsonObject &obj)
 {
     ReviewSession s;
     s.projectName = obj.value(QStringLiteral("projectName")).toString();
-    s.fps = obj.value(QStringLiteral("fps")).toDouble(30.0);
+    const double rawFps = obj.value(QStringLiteral("fps")).toDouble(30.0);
+    s.fps = (std::isfinite(rawFps) && rawFps > 1.0) ? rawFps : 30.0;
     const QJsonArray arr = obj.value(QStringLiteral("comments")).toArray();
     for (const QJsonValue &v : arr) {
         const QJsonObject o = v.toObject();
         ReviewComment c;
-        c.id = o.value(QStringLiteral("id")).toString();
+        const QJsonValue idVal = o.value(QStringLiteral("id"));
+        if (!idVal.isUndefined() && !idVal.isNull())
+            c.id = idVal.toVariant().toString().trimmed();
+        if (c.id.isEmpty())
+            c.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
         c.author = o.value(QStringLiteral("author")).toString();
-        c.timeSec = o.value(QStringLiteral("timestamp")).toDouble();
+        const double rawTime = o.value(QStringLiteral("timestamp")).toDouble(0.0);
+        c.timeSec = std::isfinite(rawTime) ? std::max(0.0, rawTime) : 0.0;
         c.text = o.value(QStringLiteral("text")).toString();
         c.color = o.value(QStringLiteral("color")).toString(QStringLiteral("#3B82F6"));
         c.resolved = o.value(QStringLiteral("completed")).toBool(false);
-        c.updatedAtMs = static_cast<qint64>(o.value(QStringLiteral("updatedAtMs")).toDouble());
+        const double rawUpd = o.value(QStringLiteral("updatedAtMs")).toDouble(0.0);
+        c.updatedAtMs = std::isfinite(rawUpd) ? static_cast<qint64>(std::llround(rawUpd)) : 0;
         const QJsonArray reps = o.value(QStringLiteral("replies")).toArray();
         for (const QJsonValue &rv : reps)
             c.replies.append(rv.toString());
@@ -115,12 +124,17 @@ ReviewSession ReviewSession::mergeSessions(const ReviewSession &local, const Rev
 {
     ReviewSession out;
     out.projectName = !local.projectName.isEmpty() ? local.projectName : remote.projectName;
-    out.fps = (local.fps > 1.0) ? local.fps : remote.fps;
+    out.fps = (std::isfinite(local.fps) && local.fps > 1.0)
+        ? local.fps
+        : ((std::isfinite(remote.fps) && remote.fps > 1.0) ? remote.fps : 30.0);
 
     QHash<QString, ReviewComment> byId;
-    auto insertOrMerge = [&](const ReviewComment &c) {
+    auto insertOrMerge = [&](const ReviewComment &rawComment) {
+        ReviewComment c = rawComment;
+        if (!std::isfinite(c.timeSec))
+            c.timeSec = 0.0;
         if (c.id.isEmpty())
-            return;
+            c.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
         auto it = byId.find(c.id);
         if (it == byId.end()) {
             byId.insert(c.id, c);
@@ -143,9 +157,17 @@ ReviewSession ReviewSession::mergeSessions(const ReviewSession &local, const Rev
     for (auto it = byId.cbegin(); it != byId.cend(); ++it)
         out.comments.append(it.value());
 
-    std::sort(out.comments.begin(), out.comments.end(), [](const ReviewComment &a, const ReviewComment &b) {
-        if (std::abs(a.timeSec - b.timeSec) > 1e-6)
-            return a.timeSec < b.timeSec;
+    auto timeKeyUs = [](double sec) -> qint64 {
+        if (!std::isfinite(sec))
+            return 0;
+        const double clamped = std::clamp(sec, -1e9, 1e9);
+        return static_cast<qint64>(std::llround(clamped * 1e6));
+    };
+    std::sort(out.comments.begin(), out.comments.end(), [&](const ReviewComment &a, const ReviewComment &b) {
+        const qint64 ta = timeKeyUs(a.timeSec);
+        const qint64 tb = timeKeyUs(b.timeSec);
+        if (ta != tb)
+            return ta < tb;
         return a.id < b.id;
     });
     return out;

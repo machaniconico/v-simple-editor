@@ -1068,7 +1068,7 @@ QJsonDocument ProjectFile::buildProjectDocument(const ProjectData &data)
 
     // Wave 54: 外部プラグイン (OFX/VST3) チェーン永続化 (既定時は省略)
     {
-        const auto extState = extplugin::ExternalPluginChainManager::instance().state();
+        const auto extState = data.hasExternalPlugins ? data.externalPlugins : (!data.externalPlugins.isDefault() ? data.externalPlugins : extplugin::ExternalPluginChainManager::instance().state());
         if (!extState.isDefault())
             root["externalPlugins"] = extState.toJson();
     }
@@ -1546,9 +1546,9 @@ bool ProjectFile::readProjectBytes(const QByteArray &json, ProjectData &data, QS
     // Wave 52: 5.1ch サラウンドパン状態永続化 (キー欠落時は既定)
     data.surroundState = surround::SurroundProjectState::fromJson(root.value("surround").toObject());
 
-    // Wave 54: 外部プラグイン (OFX/VST3) チェーン復元 (キー欠落時は既定リセット)
-    extplugin::ExternalPluginChainManager::instance().setState(
-        extplugin::ExternalPluginProjectState::fromJson(root.value("externalPlugins").toObject()));
+    // Wave 54: 外部プラグイン (OFX/VST3) チェーン復元 (ProjectData に格納しグローバルは変更しない)
+    data.externalPlugins = extplugin::ExternalPluginProjectState::fromJson(root.value("externalPlugins").toObject());
+    data.hasExternalPlugins = true;
 
     return true;
 }

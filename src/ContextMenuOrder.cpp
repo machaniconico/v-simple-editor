@@ -426,12 +426,20 @@ PreviewHit hitTestPreview(const Timeline *timeline,
     if (!hits.isEmpty()) {
         // Prefer transformed PiP / inset clips (smallest area, then higher track),
         // otherwise V1 (track 0) matching V1-wins stacking, otherwise highest V2+ track.
-        std::sort(hits.begin(), hits.end(), [](const VideoHitCandidate &a, const VideoHitCandidate &b) {
+        auto areaKey = [](double area) -> qint64 {
+            if (!std::isfinite(area))
+                return 0;
+            const double clamped = std::clamp(area, -1e6, 1e6);
+            return static_cast<qint64>(std::llround(clamped * 1e6));
+        };
+        std::sort(hits.begin(), hits.end(), [&](const VideoHitCandidate &a, const VideoHitCandidate &b) {
             if (a.isTransformedPip != b.isTransformedPip)
                 return a.isTransformedPip;
             if (a.isTransformedPip) {
-                if (std::abs(a.area - b.area) > 1e-6)
-                    return a.area < b.area;
+                const qint64 aa = areaKey(a.area);
+                const qint64 ab = areaKey(b.area);
+                if (aa != ab)
+                    return aa < ab;
                 return a.trackIdx > b.trackIdx;
             }
             if ((a.trackIdx == 0) != (b.trackIdx == 0))
