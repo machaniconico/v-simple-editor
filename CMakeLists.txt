@@ -423,6 +423,8 @@ add_executable(${PROJECT_NAME} ${APP_EXECUTABLE_TYPE}
     src/gpu/GpuShaderPipeline.h
     src/gpu/GpuSmartRenderCache.cpp
     src/gpu/GpuSmartRenderCache.h
+    src/gpu/SmartCacheDialog.cpp
+    src/gpu/SmartCacheDialog.h
     src/selftests/wave56_gpu_shader_pipeline_selftest.cpp
     src/plugins/OfxFullHost.cpp
     src/plugins/OfxFullHost.h
@@ -466,6 +468,7 @@ add_executable(${PROJECT_NAME} ${APP_EXECUTABLE_TYPE}
     src/selftests/wave89_collab_mogrt_pack_selftest.cpp
     src/selftests/wave90_final_parity_e2e_selftest.cpp
     src/selftests/wave91_pro_gui_panels_selftest.cpp
+    src/selftests/wave92_smart_cache_ui_selftest.cpp
     src/StreamingAuthHarness.h
     src/StreamingAuthHarness.cpp
     src/selftests/platform_loudness_selftest.cpp
