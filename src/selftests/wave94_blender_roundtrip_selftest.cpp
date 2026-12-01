@@ -72,8 +72,10 @@ int runWave94BlenderRoundtripSelftest()
     {
         Camera3D animCam;
         animCam.setCamera(s0);
-        animCam.setKeyframe(Camera3DProperty::PositionX, 0.0, 0.0);
-        animCam.setKeyframe(Camera3DProperty::PositionX, 0.1, 200.0);
+        Camera3DState s1 = s0;
+        s1.position.setX(200.0f);
+        animCam.setCameraKeyframe(0.0, s0);
+        animCam.setCameraKeyframe(0.1, s1);
         blender::vfx::BlenderRenderSpec spec;
         spec.outputDir = tmpDir.path();
         spec.startFrame = 1; spec.endFrame = 4; spec.fps = 30.0;
