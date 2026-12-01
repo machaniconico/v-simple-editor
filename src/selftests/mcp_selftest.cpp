@@ -1270,7 +1270,7 @@ int runMcpSelftest()
             rpcRequest(73, QStringLiteral("tools/list")))))
         .value(QStringLiteral("result")).toObject()
         .value(QStringLiteral("tools")).toArray();
-    constexpr int kExpectedProjectInfoToolCount = 36 + 1 + 2 + 2 + 1 + 2 + 3 + 1 + 2 + 1 + 1 + 2 + 3 /* US-1711 */ + 4 /* US-1911 */ + 2 /* Wave 32: get/set_clip_puppet */ + 3 /* Wave 36: ripple_delete_range / blade_all_tracks / ripple_insert_clip */ + 6 /* Wave 63: camera_raw / surround / external_plugin_chains */ + 4 /* Wave 70: gpu_pipeline / dng_cache / audit_shortcuts / measure_surround_preview */ + 1 /* Wave 74: audit_project_health */;
+    constexpr int kExpectedProjectInfoToolCount = 36 + 1 + 2 + 2 + 1 + 2 + 3 + 1 + 2 + 1 + 1 + 2 + 3 /* US-1711 */ + 4 /* US-1911 */ + 2 /* Wave 32: get/set_clip_puppet */ + 3 /* Wave 36: ripple_delete_range / blade_all_tracks / ripple_insert_clip */ + 6 /* Wave 63: camera_raw / surround / external_plugin_chains */ + 4 /* Wave 70: gpu_pipeline / dng_cache / audit_shortcuts / measure_surround_preview */ + 1 /* Wave 74: audit_project_health */ + 5 /* Wave 90: sandboxed_plugins / gpu_cache / pro_raw / templates / transcript_cuts */;
     bool outputSchemasDeclared = projectInfoToolDescriptors.size()
         == kExpectedProjectInfoToolCount;
     for (const QJsonValue& value : projectInfoToolDescriptors) {

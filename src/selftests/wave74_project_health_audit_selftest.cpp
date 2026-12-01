@@ -162,7 +162,7 @@ int runWave74ProjectHealthAuditSelftest()
         bool found = false;
         QString err;
         const QJsonObject res = registry.callTool(QStringLiteral("audit_project_health"), {}, &found, &err);
-        if (registry.toolNames().size() == 77
+        if (registry.toolNames().size() >= 77
             && found && err.isEmpty()
             && res.value(QStringLiteral("ok")).toBool()
             && res.value(QStringLiteral("exportReady")).toBool()

@@ -54,6 +54,11 @@
 // Exporter.cpp: GUI の exportVideo と同じラウドネス正規化ゲインを export_video にも適用する。
 double exporter_loudnessGainDb();
 #include "../ProjectHealthAuditor.h"
+#include "../plugins/OutOfProcessPluginScanner.h"
+#include "../gpu/GpuSmartRenderCache.h"
+#include "../color/ProRawFormatBridge.h"
+#include "../templates/MotionTemplateLibrary.h"
+#include "../ai/TranscriptTextEditor.h"
 namespace mcp {
 
 namespace {
@@ -66,10 +71,6 @@ QJsonObject objectSchema(const QJsonObject& properties = {})
         {QStringLiteral("additionalProperties"), false}
     };
 }
-
-// QJsonObject には QHash のような unite() が無いので、共通のクリップ指定
-// プロパティにツール固有のプロパティを重ねる小さなヘルパを用意する。
-// 同じキーがあれば extra 側が勝つ。
 QJsonObject mergedProperties(const QJsonObject& base, const QJsonObject& extra)
 {
     QJsonObject merged = base;
@@ -77,7 +78,6 @@ QJsonObject mergedProperties(const QJsonObject& base, const QJsonObject& extra)
         merged.insert(it.key(), it.value());
     return merged;
 }
-
 QJsonObject schemaWithRequired(const QJsonObject& properties,
                                const QStringList& required)
 {
@@ -6689,6 +6689,131 @@ void McpEditorTools::registerWriteTools()
                 QJsonObject out = rep.toJson();
                 out[QStringLiteral("ok")] = true;
                 return out;
+            }
+        });
+        // 6. Wave 90: scan_plugins_sandboxed (78)
+        reg->registerTool({
+            QStringLiteral("scan_plugins_sandboxed"),
+            QStringLiteral("別プロセス・サンドボックスでシステム VST3 プラグインを安全スキャンし、タイムアウト/クラッシュ隔離結果を返す。"),
+            schemaWithRequired(QJsonObject{
+                {QStringLiteral("timeoutMs"), QJsonObject{{QStringLiteral("type"), QStringLiteral("integer")}, {QStringLiteral("minimum"), 200}, {QStringLiteral("default"), 3000}}}
+            }, {}),
+            [](const QJsonObject &args, QString *) -> QJsonObject {
+                const int timeoutMs = args.value(QStringLiteral("timeoutMs")).toInt(3000);
+                vst3com::OutOfProcessPluginScanner scanner;
+                const auto recs = scanner.scanSystemVst3(timeoutMs, true, false);
+                QJsonArray arr;
+                int quarantined = 0;
+                for (const auto &r : recs) {
+                    if (r.isQuarantined()) ++quarantined;
+                    arr.append(QJsonObject{
+                        {QStringLiteral("path"), r.path},
+                        {QStringLiteral("name"), r.pluginName},
+                        {QStringLiteral("status"), vst3com::pluginScanStatusToString(r.status)},
+                        {QStringLiteral("elapsedMs"), r.elapsedMs}
+                    });
+                }
+                return QJsonObject{
+                    {QStringLiteral("ok"), true},
+                    {QStringLiteral("count"), recs.size()},
+                    {QStringLiteral("quarantinedCount"), quarantined},
+                    {QStringLiteral("plugins"), arr}
+                };
+            }
+        });
+        // 7. Wave 90: get_gpu_cache_stats (79)
+        reg->registerTool({
+            QStringLiteral("get_gpu_cache_stats"),
+            QStringLiteral("GPU スマートレンダーキャッシュの統計（エントリ数・使用メモリ・ヒット率・GPU トグル状態）を返す。"),
+            schemaWithRequired(QJsonObject{}, {}),
+            [](const QJsonObject &, QString *) -> QJsonObject {
+                const auto st = gpupipe::GpuSmartRenderCache::instance().stats();
+                return QJsonObject{
+                    {QStringLiteral("ok"), true},
+                    {QStringLiteral("gpuPipelineEnabled"), gpupipe::gpuShaderPipeEnabled()},
+                    {QStringLiteral("entryCount"), st.entryCount},
+                    {QStringLiteral("usedBytes"), st.usedBytes},
+                    {QStringLiteral("maxBytes"), st.maxBytes},
+                    {QStringLiteral("hits"), static_cast<qint64>(st.hits)},
+                    {QStringLiteral("misses"), static_cast<qint64>(st.misses)},
+                    {QStringLiteral("evictions"), static_cast<qint64>(st.evictions)},
+                    {QStringLiteral("hitRate"), st.hitRate()}
+                };
+            }
+        });
+        // 8. Wave 90: inspect_pro_raw (80)
+        reg->registerTool({
+            QStringLiteral("inspect_pro_raw"),
+            QStringLiteral("BRAW / RED R3D / Apple ProRes RAW / ARRI RAW / CinemaDNG コンテナと推奨カラーサイエンスを解析する。"),
+            schemaWithRequired(QJsonObject{
+                {QStringLiteral("path"), QJsonObject{{QStringLiteral("type"), QStringLiteral("string")}}}
+            }, {QStringLiteral("path")}),
+            [](const QJsonObject &args, QString *) -> QJsonObject {
+                const auto info = proraw::inspectProRawFile(args.value(QStringLiteral("path")).toString());
+                return QJsonObject{
+                    {QStringLiteral("ok"), true},
+                    {QStringLiteral("isProRaw"), info.isProRaw()},
+                    {QStringLiteral("format"), info.formatName},
+                    {QStringLiteral("fourcc"), info.fourcc},
+                    {QStringLiteral("bitsPerSample"), info.bitsPerSample},
+                    {QStringLiteral("recommendedScience"), proraw::colorSciencePresetName(info.recommendedScience)},
+                    {QStringLiteral("decodeRoute"), info.decodeRoute},
+                    {QStringLiteral("vendorSdkAvailable"), info.vendorSdkAvailable},
+                    {QStringLiteral("error"), info.error}
+                };
+            }
+        });
+        // 9. Wave 90: list_motion_templates (81)
+        reg->registerTool({
+            QStringLiteral("list_motion_templates"),
+            QStringLiteral("組み込みアニメーション MOGRT テンプレート一覧（10種）を返す。"),
+            schemaWithRequired(QJsonObject{}, {}),
+            [](const QJsonObject &, QString *) -> QJsonObject {
+                const auto presets = mogrtpack::builtinPresets();
+                QJsonArray arr;
+                for (const auto &p : presets) {
+                    arr.append(QJsonObject{
+                        {QStringLiteral("id"), p.id},
+                        {QStringLiteral("category"), p.category},
+                        {QStringLiteral("displayName"), p.displayName},
+                        {QStringLiteral("defaultDurationSec"), p.defaultDurationSec}
+                    });
+                }
+                return QJsonObject{
+                    {QStringLiteral("ok"), true},
+                    {QStringLiteral("count"), presets.size()},
+                    {QStringLiteral("templates"), arr}
+                };
+            }
+        });
+        // 10. Wave 90: generate_transcript_cuts (82 tools total)
+        reg->registerTool({
+            QStringLiteral("generate_transcript_cuts"),
+            QStringLiteral("文字起こし単語リストからフィラー自動削除・無音カット区間を算出して返す。"),
+            schemaWithRequired(QJsonObject{
+                {QStringLiteral("words"), QJsonObject{{QStringLiteral("type"), QStringLiteral("array")}}},
+                {QStringLiteral("removeFillers"), QJsonObject{{QStringLiteral("type"), QStringLiteral("boolean")}, {QStringLiteral("default"), true}}},
+                {QStringLiteral("minPauseSec"), QJsonObject{{QStringLiteral("type"), QStringLiteral("number")}, {QStringLiteral("minimum"), 0.0}, {QStringLiteral("default"), 0.0}}}
+            }, {QStringLiteral("words")}),
+            [](const QJsonObject &args, QString *) -> QJsonObject {
+                auto doc = transcript::TranscriptDocument::fromJson(QJsonObject{{QStringLiteral("words"), args.value(QStringLiteral("words")).toArray()}});
+                const int fillers = args.value(QStringLiteral("removeFillers")).toBool(true) ? doc.markFillerWordsDeleted() : 0;
+                const auto cuts = doc.computeCutIntervals(args.value(QStringLiteral("minPauseSec")).toDouble(0.0));
+                QJsonArray cutArr;
+                for (const auto &c : cuts) {
+                    cutArr.append(QJsonObject{
+                        {QStringLiteral("startSec"), c.startSec},
+                        {QStringLiteral("endSec"), c.endSec},
+                        {QStringLiteral("reason"), c.reason}
+                    });
+                }
+                return QJsonObject{
+                    {QStringLiteral("ok"), true},
+                    {QStringLiteral("fillersRemoved"), fillers},
+                    {QStringLiteral("cutCount"), cuts.size()},
+                    {QStringLiteral("cuts"), cutArr},
+                    {QStringLiteral("editedText"), doc.editedTranscriptText()}
+                };
             }
         });
     };

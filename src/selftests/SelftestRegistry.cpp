@@ -248,6 +248,7 @@ int runWave86ProRawBridgeSelftest();
 int runWave87AiVoiceTranscriptSelftest();
 int runWave88SpatialAudio714Selftest();
 int runWave89CollabMogrtPackSelftest();
+int runWave90FinalParityE2eSelftest();
 int runLoudnessExportWireSelftest();
 int runLoudnessPersistSelftest();
 int runLoudnessSelftest();
@@ -1146,6 +1147,8 @@ const ArgvSelftestEntry kArgvSelftests[] = {
       "Wave 88 7.1.4 Spatial Audio Bed, 3D Elevation Panning, 5.1/Stereo Downmix, 12ch Linked Limiter, BS.1770-4 LUFS & ADM BWF (axml) WAV Export (8 gates)" },
     { "wave89-collab-mogrt-pack", "VEDITOR_WAVE89_COLLAB_MOGRT_PACK_SELFTEST", runWave89CollabMogrtPackSelftest, true,
       "Wave 89 Collaborative Review Comment Exchange (Frame.io JSON, CMX 3600 EDL, LWW 3-way merge) & 10 Built-In Animated MOGRT Presets (8 gates)" },
+    { "wave90-final-parity-e2e", "VEDITOR_WAVE90_FINAL_PARITY_E2E_SELFTEST", runWave90FinalParityE2eSelftest, true,
+      "Wave 90 Final Full-Stack Parity MCP Tools (82 Total: sandboxed plugin scan, GPU cache stats, Pro RAW inspect, MOGRT templates, transcript cuts) & E2E (8 gates)" },
     { "gpu-composite-flag", "VEDITOR_GPU_COMPOSITE_FLAG_SELFTEST", runGpuCompositeFlagSelftest, false,
       "GPU合成フラグ解決(env OR settings)の純粋リゾルバ検証" },
     { "gpu-composite-math", "VEDITOR_GPU_COMPOSITE_MATH_SELFTEST", runGpuCompositeMathSelftest, false,
