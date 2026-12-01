@@ -247,6 +247,7 @@ int runWave85GpuPlaybackCacheSelftest();
 int runWave86ProRawBridgeSelftest();
 int runWave87AiVoiceTranscriptSelftest();
 int runWave88SpatialAudio714Selftest();
+int runWave89CollabMogrtPackSelftest();
 int runLoudnessExportWireSelftest();
 int runLoudnessPersistSelftest();
 int runLoudnessSelftest();
@@ -1143,6 +1144,8 @@ const ArgvSelftestEntry kArgvSelftests[] = {
       "Wave 87 AI Studio Voice Isolation DSP (STFT Wiener >=10dB SNR gain) & Text-Based Transcript Editing (JP/EN filler removal, ripple cuts, SRT/JSON) (8 gates)" },
     { "wave88-spatial-audio-714", "VEDITOR_WAVE88_SPATIAL_AUDIO_714_SELFTEST", runWave88SpatialAudio714Selftest, false,
       "Wave 88 7.1.4 Spatial Audio Bed, 3D Elevation Panning, 5.1/Stereo Downmix, 12ch Linked Limiter, BS.1770-4 LUFS & ADM BWF (axml) WAV Export (8 gates)" },
+    { "wave89-collab-mogrt-pack", "VEDITOR_WAVE89_COLLAB_MOGRT_PACK_SELFTEST", runWave89CollabMogrtPackSelftest, true,
+      "Wave 89 Collaborative Review Comment Exchange (Frame.io JSON, CMX 3600 EDL, LWW 3-way merge) & 10 Built-In Animated MOGRT Presets (8 gates)" },
     { "gpu-composite-flag", "VEDITOR_GPU_COMPOSITE_FLAG_SELFTEST", runGpuCompositeFlagSelftest, false,
       "GPU合成フラグ解決(env OR settings)の純粋リゾルバ検証" },
     { "gpu-composite-math", "VEDITOR_GPU_COMPOSITE_MATH_SELFTEST", runGpuCompositeMathSelftest, false,
