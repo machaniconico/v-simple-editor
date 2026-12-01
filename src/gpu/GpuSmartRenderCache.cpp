@@ -158,10 +158,9 @@ int GpuSmartRenderCache::prefetchFrames(Timeline *tl, qint64 startUs, int frameC
 {
     if (!tl || frameCount <= 0 || fps <= 0.0)
         return 0;
-    const qint64 stepUs = static_cast<qint64>(std::llround(1e6 / fps));
     int newlyCached = 0;
     for (int i = 0; i < frameCount; ++i) {
-        const qint64 tUs = startUs + static_cast<qint64>(i) * stepUs;
+        const qint64 tUs = startUs + static_cast<qint64>(std::llround(static_cast<double>(i) * (1e6 / fps)));
         const QByteArray key = computeFrameKey(tl, tUs, outSize);
         if (lookup(key, nullptr))
             continue;
