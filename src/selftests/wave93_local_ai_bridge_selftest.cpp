@@ -70,21 +70,13 @@ int runWave93LocalAiBridgeSelftest()
         QFile f(mockWhisper);
         if (f.open(QIODevice::WriteOnly | QIODevice::Text)) {
             QTextStream ts(&f);
-            // Parse -of <prefix> from args and emit a valid SRT file!
+            // Args: -m %2 -f %4 -l %6 -osrt -of %9
             ts << "@echo off\r\n"
-               << "setlocal enabledelayedexpansion\r\n"
-               << "set OUT=\r\n"
-               << ":loop\r\n"
-               << "if \"%~1\"==\"\" goto done\r\n"
-               << "if \"%~1\"==\"-of\" (set \"OUT=%~2\" & shift)\r\n"
-               << "shift\r\n"
-               << "goto loop\r\n"
-               << ":done\r\n"
-               << "> \"%OUT%.srt\" (\r\n"
-               << "  echo 1\r\n"
-               << "  echo 00:00:00,000 --^> 00:00:01,200\r\n"
-               << "  echo Hello um Whisper\r\n"
-               << ")\r\n"
+               << "set \"OUT=%~9\"\r\n"
+               << "set \"OUT=%OUT:/=\\%\"\r\n"
+               << "echo 1>\"%OUT%.srt\"\r\n"
+               << "echo 00:00:00,000 --^> 00:00:01,200>>\"%OUT%.srt\"\r\n"
+               << "echo Hello um Whisper>>\"%OUT%.srt\"\r\n"
                << "exit /b 0\r\n";
             f.close();
         }
