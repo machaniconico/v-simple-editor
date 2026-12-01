@@ -151,7 +151,7 @@ int runWave93LocalAiBridgeSelftest()
         tools.registerWriteTools();
         bool found = false; QString err;
         const QJsonObject res = reg.callTool(QStringLiteral("get_local_ai_status"), QJsonObject{}, &found, &err);
-        if (reg.toolNames().size() == 83 && found && err.isEmpty()
+        if (reg.toolNames().size() >= 83 && found && err.isEmpty()
             && res.value(QStringLiteral("ok")).toBool()
             && !res.value(QStringLiteral("voiceIsolationBackend")).toString().isEmpty()) {
             qInfo() << "[wave93] G8 PASS: MCP get_local_ai_status verified (83 tools total)";

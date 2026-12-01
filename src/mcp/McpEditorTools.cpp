@@ -60,9 +60,9 @@ double exporter_loudnessGainDb();
 #include "../templates/MotionTemplateLibrary.h"
 #include "../ai/TranscriptTextEditor.h"
 #include "../ai/LocalAiRuntimeBridge.h"
+#include "../BlenderVfxRoundtrip.h"
 namespace mcp {
 namespace {
-
 QJsonObject objectSchema(const QJsonObject& properties = {})
 {
     return QJsonObject{
@@ -6825,6 +6825,56 @@ void McpEditorTools::registerWriteTools()
                 QJsonObject out = localai::probeLocalAiEnvironment().toJson();
                 out[QStringLiteral("ok")] = true;
                 return out;
+            }
+        });
+        // 12. Wave 94: get_blender_status (84)
+        reg->registerTool({
+            QStringLiteral("get_blender_status"),
+            QStringLiteral("インストール済みの Blender 実行ファイル検出状況を返す。"),
+            schemaWithRequired(QJsonObject{}, {}),
+            [](const QJsonObject &, QString *) -> QJsonObject {
+                const QString exe = blender::vfx::discoverBlenderExecutable();
+                return QJsonObject{
+                    {QStringLiteral("ok"), true},
+                    {QStringLiteral("available"), !exe.isEmpty()},
+                    {QStringLiteral("blenderExePath"), exe}
+                };
+            }
+        });
+        // 13. Wave 94: export_blender_camera_script (85 tools total)
+        reg->registerTool({
+            QStringLiteral("export_blender_camera_script"),
+            QStringLiteral("プロジェクトの 3D カメラを Blender bpy スクリプトとして生成し、任意で出力またはバックグラウンドレンダリングを実行する。"),
+            schemaWithRequired(QJsonObject{
+                {QStringLiteral("outputDir"), QJsonObject{{QStringLiteral("type"), QStringLiteral("string")}}},
+                {QStringLiteral("width"), QJsonObject{{QStringLiteral("type"), QStringLiteral("integer")}, {QStringLiteral("default"), 1920}}},
+                {QStringLiteral("height"), QJsonObject{{QStringLiteral("type"), QStringLiteral("integer")}, {QStringLiteral("default"), 1080}}},
+                {QStringLiteral("startFrame"), QJsonObject{{QStringLiteral("type"), QStringLiteral("integer")}, {QStringLiteral("default"), 1}}},
+                {QStringLiteral("endFrame"), QJsonObject{{QStringLiteral("type"), QStringLiteral("integer")}, {QStringLiteral("default"), 1}}},
+                {QStringLiteral("imageFormat"), QJsonObject{{QStringLiteral("type"), QStringLiteral("string")}, {QStringLiteral("default"), QStringLiteral("PNG")}}},
+                {QStringLiteral("render"), QJsonObject{{QStringLiteral("type"), QStringLiteral("boolean")}, {QStringLiteral("default"), false}}}
+            }, {}),
+            [getTl](const QJsonObject &args, QString *) -> QJsonObject {
+                blender::vfx::BlenderRenderSpec spec;
+                spec.outputDir = args.value(QStringLiteral("outputDir")).toString();
+                spec.width = args.value(QStringLiteral("width")).toInt(1920);
+                spec.height = args.value(QStringLiteral("height")).toInt(1080);
+                spec.startFrame = args.value(QStringLiteral("startFrame")).toInt(1);
+                spec.endFrame = args.value(QStringLiteral("endFrame")).toInt(1);
+                spec.imageFormat = args.value(QStringLiteral("imageFormat")).toString(QStringLiteral("PNG"));
+                Camera3D cam;
+                if (Timeline *tl = getTl())
+                    cam.setCamera(tl->projectCamera());
+                if (args.value(QStringLiteral("render")).toBool(false)) {
+                    const auto res = blender::vfx::renderCameraToFrames(cam, spec);
+                    return res.toJson();
+                }
+                const QString script = blender::vfx::generateCameraBpyScript(cam, spec);
+                return QJsonObject{
+                    {QStringLiteral("ok"), true},
+                    {QStringLiteral("scriptLength"), script.size()},
+                    {QStringLiteral("script"), script}
+                };
             }
         });
     };
