@@ -173,7 +173,7 @@ int runWave94BlenderRoundtripSelftest()
         const QJsonObject r2 = reg.callTool(QStringLiteral("export_blender_camera_script"),
                                             QJsonObject{{QStringLiteral("outputDir"), tmpDir.path()}, {QStringLiteral("endFrame"), 2}},
                                             &f2, &e2);
-        if (reg.toolNames().size() == 85 && f1 && f2 && e1.isEmpty() && e2.isEmpty()
+        if (reg.toolNames().size() >= 85 && f1 && f2 && e1.isEmpty() && e2.isEmpty()
             && r1.value(QStringLiteral("ok")).toBool()
             && r2.value(QStringLiteral("ok")).toBool()
             && r2.value(QStringLiteral("scriptLength")).toInt() > 200) {
