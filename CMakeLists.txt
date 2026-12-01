@@ -409,6 +409,8 @@ add_executable(${PROJECT_NAME} ${APP_EXECUTABLE_TYPE}
     src/selftests/wave57_ofx_full_host_selftest.cpp
     src/plugins/Vst3ComHost.cpp
     src/plugins/Vst3ComHost.h
+    src/plugins/OutOfProcessPluginScanner.cpp
+    src/plugins/OutOfProcessPluginScanner.h
     src/selftests/wave58_vst3_com_host_selftest.cpp
     src/color/BayerDngDecoder.cpp
     src/color/BayerDngDecoder.h
@@ -436,6 +438,7 @@ add_executable(${PROJECT_NAME} ${APP_EXECUTABLE_TYPE}
     src/selftests/wave80_real_hw_probe_selftest.cpp
     src/selftests/wave81_gpu_settings_toggle_selftest.cpp
     src/selftests/wave82_surround_lufs_ui_selftest.cpp
+    src/selftests/wave84_oop_plugin_scanner_selftest.cpp
     src/StreamingAuthHarness.h
     src/StreamingAuthHarness.cpp
     src/selftests/platform_loudness_selftest.cpp

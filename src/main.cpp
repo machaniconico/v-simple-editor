@@ -77,6 +77,7 @@
 #include <QFont>
 #include <QVector3D>
 #include "selftests/SelftestRegistry.h"  // PRD-SPLIT-MAIN-1: selftest dispatch
+#include "plugins/OutOfProcessPluginScanner.h"
 #include "CredentialStore.h"
 #include "CredentialVault.h"
 #include "selftests/oauth_mock_server.h"
@@ -1495,6 +1496,10 @@ int main(int argc, char *argv[])
     installCrashHandling();
     writeLogLine("INFO", "=== V Simple Editor starting ===");
     writeLogLine("INFO", QString("log path: %1").arg(g_logFilePath));
+
+    if (auto rc = vst3com::dispatchPluginProbePreQApplication(argc, argv)) {
+        return *rc;
+    }
 
     if (auto rc = dispatchCredentialStoreCompatPreQApplication(argc, argv)) {
         return *rc;
