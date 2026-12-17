@@ -291,6 +291,7 @@ class MainWindow : public QMainWindow
     friend int runProjectPersistSelftest();
     friend int runStabilizerExportSelftest();
     friend int runRampExportSelftest();
+    friend int runPlaybackSpeedUiSelftest();
 
 public:
     explicit MainWindow(QWidget *parent = nullptr);
@@ -819,6 +820,9 @@ private:
     void setupUI();
     void setupRecentFiles();
     void setupStatusBarWidgets();
+    // ステータスバー左下の再生速度ボタン。
+    void updatePlaybackSpeedIndicator(double speed);
+    void showPlaybackSpeedMenu();
     void saveWindowState();
     void restoreWindowState();
     // WS-3: m_workspaces (toJson) を QSettings に永続化 / 起動時に復元する。
@@ -1443,6 +1447,7 @@ private:
     QAction *m_aiChatAction = nullptr;              // 表示 > AI チャット
     QAction *m_llmAssistantToggleAction = nullptr;  // 表示 > 「LLM に指示を出す」ボタンを表示
     QToolButton *m_llmAssistantButton = nullptr;    // ステータスバー右端の入口
+    QToolButton *m_statusSpeedButton = nullptr;     // ステータスバー左下の再生速度
 
     void ensureMcpServerComponents();
 

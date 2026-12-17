@@ -600,6 +600,7 @@ add_executable(${PROJECT_NAME} ${APP_EXECUTABLE_TYPE}
     src/selftests/otio_export_selftest.cpp
     src/selftests/edl_import_selftest.cpp
     src/selftests/fcpxml_import_selftest.cpp
+    src/selftests/playback_speed_ui_selftest.cpp
     # Phase 1 (P1-1〜P1-7) R3 独立受け入れテスト (実装より先にロックする)。
     src/selftests/phase1_effects_parity_selftest.cpp
     src/selftests/phase1_proxy_selftest.cpp

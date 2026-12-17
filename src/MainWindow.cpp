@@ -297,6 +297,8 @@ double exporter_loudnessGainDb();
   #define HAVE_SPECTRAL_EDIT_DIALOG 1
 #endif
 #include <QApplication>
+#include <QGuiApplication>
+#include <QScreen>
 #include <QMessageBox>
 #include <QMenu>
 #include <QVBoxLayout>
@@ -4657,10 +4659,9 @@ void MainWindow::setupUI()
     auto *lKey = new QShortcut(QKeySequence(Qt::Key_L), this);
     connect(lKey, &QShortcut::activated, m_player, &VideoPlayer::speedUp);
 
-    // Ctrl+Wheel zoom
-    connect(m_player, &VideoPlayer::playbackSpeedChanged, this, [this](double speed) {
-        statusBar()->showMessage(QString("Speed: %1x").arg(speed, 0, 'f', 1));
-    });
+    // 再生速度は左下の常設ボタンへ反映する (J/K/L・メニュー共通の経路)。
+    connect(m_player, &VideoPlayer::playbackSpeedChanged,
+            this, &MainWindow::updatePlaybackSpeedIndicator);
 
     m_player->setMinimumHeight(280); // lowered so the timeline can grow taller
     m_mainSplitter->setSizes({680, 320});
@@ -14620,6 +14621,8 @@ void MainWindow::changeTheme()
     else if (selected == "Ocean")    type = ThemeType::Ocean;
 
     ThemeManager::instance().applyTheme(type, this);
+    if (m_player)
+        updatePlaybackSpeedIndicator(m_player->playbackSpeed());
     statusBar()->showMessage(QString("Theme: %1").arg(selected));
 }
 
@@ -21457,8 +21460,65 @@ void MainWindow::exportToRemotion()
 
 // --- UI/UX improvements ---
 
+namespace {
+
+// 0.25x / 0.75x / 1.25x は 2 桁で正確に、1.0x / 2.0x は 1 桁で表示する。
+QString formatPlaybackSpeed(double speed)
+{
+    const int decimals = std::abs(speed * 10.0 - std::round(speed * 10.0)) > 1e-3 ? 2 : 1;
+    return QString::number(speed, 'f', decimals) + QLatin1Char('x');
+}
+
+// QMenu 内の QDoubleSpinBox は Enter がメニュー側へ抜けるため、ここで確定する。
+class PlaybackSpeedSpinBox : public QDoubleSpinBox
+{
+public:
+    using QDoubleSpinBox::QDoubleSpinBox;
+    std::function<void()> onCommit;
+
+protected:
+    void keyPressEvent(QKeyEvent *event) override
+    {
+        if (event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter) {
+            event->accept();
+            if (onCommit)
+                onCommit();
+            return;
+        }
+        QDoubleSpinBox::keyPressEvent(event);
+    }
+};
+
+} // namespace
+
 void MainWindow::setupStatusBarWidgets()
 {
+    // 左下の再生速度ボタン。QStatusBar の通常ウィジェット (insertWidget) は
+    // showMessage の表示中に隠されるため、先頭の permanent として置き、
+    // メッセージは伸縮ラベルへ写して左寄せを保つ。
+    m_statusSpeedButton = new QToolButton(this);
+    m_statusSpeedButton->setObjectName(QStringLiteral("StatusPlaybackSpeedButton"));
+    m_statusSpeedButton->setCursor(Qt::PointingHandCursor);
+    m_statusSpeedButton->setToolTip(QStringLiteral(
+        "再生速度をクリックして変更（J: 逆再生, K: 再生/一時停止, L: 再生/加速）\n"
+        "K や再生ボタンで再開すると 1.0x に戻ります"));
+    connect(m_statusSpeedButton, &QToolButton::clicked,
+            this, &MainWindow::showPlaybackSpeedMenu);
+    statusBar()->insertPermanentWidget(0, m_statusSpeedButton);
+    updatePlaybackSpeedIndicator(m_player ? m_player->playbackSpeed() : 1.0);
+
+    auto *message = new QLabel(this);
+    message->setObjectName(QStringLiteral("StatusMessageLabel"));
+    message->setTextFormat(Qt::PlainText);
+    // 長いメッセージでウィンドウの最小幅が広がらないようにする。
+    message->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    statusBar()->insertPermanentWidget(1, message, 1);
+    const auto mirrorMessage = [message](const QString &text) {
+        message->setText(QString(text).replace(QLatin1Char('\n'), QLatin1Char(' ')));
+    };
+    mirrorMessage(statusBar()->currentMessage());
+    connect(statusBar(), &QStatusBar::messageChanged, message, mirrorMessage);
+
     auto makeLabel = [this](const QString &text) {
         auto *label = new QLabel(text, this);
         label->setStyleSheet("QLabel { color: #888; padding: 0 8px; font-size: 11px; }");
@@ -21493,6 +21553,176 @@ void MainWindow::setupStatusBarWidgets()
         m_llmAssistantButton->setVisible(
             settings.value(QStringLiteral("llmAssistantButtonVisible"), true).toBool());
     }
+}
+
+void MainWindow::updatePlaybackSpeedIndicator(double speed)
+{
+    if (!m_statusSpeedButton)
+        return;
+
+    const bool reverse = speed < 0.0;
+    const bool normal = !reverse && qFuzzyCompare(speed, 1.0);
+    const bool light = ThemeManager::instance().currentTheme() == ThemeType::Light;
+
+    // 背景 / 文字 / 枠 / hover / pressed
+    QStringList colors;
+    if (reverse) {
+        colors = light
+            ? QStringList{"rgba(217,119,6,0.16)", "#8a4b00", "#c26a00",
+                          "rgba(217,119,6,0.28)", "rgba(217,119,6,0.40)"}
+            : QStringList{"rgba(245,158,11,0.22)", "#ffcf7a", "#d9870b",
+                          "rgba(245,158,11,0.34)", "rgba(245,158,11,0.46)"};
+    } else if (!normal) {
+        colors = light
+            ? QStringList{"rgba(47,111,235,0.14)", "#1c4fae", "#2f6feb",
+                          "rgba(47,111,235,0.24)", "rgba(47,111,235,0.36)"}
+            : QStringList{"rgba(47,111,235,0.30)", "#b3ceff", "#2f6feb",
+                          "rgba(47,111,235,0.44)", "rgba(47,111,235,0.58)"};
+    } else {
+        colors = light
+            ? QStringList{"rgba(0,0,0,0.05)", "#3a3a52", "transparent",
+                          "rgba(0,0,0,0.10)", "rgba(0,0,0,0.16)"}
+            : QStringList{"rgba(255,255,255,0.06)", "#c8d0dc", "transparent",
+                          "rgba(255,255,255,0.14)", "rgba(255,255,255,0.20)"};
+    }
+
+    const QString text = formatPlaybackSpeed(speed);
+    m_statusSpeedButton->setText(QStringLiteral("Speed: %1").arg(text));
+    m_statusSpeedButton->setAccessibleName(QStringLiteral("再生速度 %1").arg(text));
+    m_statusSpeedButton->setProperty("speedState",
+        reverse ? QStringLiteral("reverse")
+                : normal ? QStringLiteral("normal") : QStringLiteral("forward"));
+    // min-width で 1.0x と -16.0x の幅を揃え、レイアウトの揺れを防ぐ。
+    m_statusSpeedButton->setStyleSheet(QStringLiteral(
+        "QToolButton { background: %1; color: %2; border: 1px solid %3; border-radius: 4px;"
+        " padding: 1px 8px; margin: 0 6px; min-width: 82px; font-size: 11px; }"
+        "QToolButton:hover { background: %4; }"
+        "QToolButton:pressed { background: %5; }"
+        "QToolButton:focus { border-color: %6; }")
+        .arg(colors[0], colors[1], colors[2], colors[3], colors[4],
+             light ? QStringLiteral("#1c4fae") : QStringLiteral("#8ab4ff")));
+}
+
+void MainWindow::showPlaybackSpeedMenu()
+{
+    if (!m_player || !m_statusSpeedButton)
+        return;
+
+    // 閉じたメニューは次に開く時に破棄する (同時に存在するのは 1 つだけ)。
+    delete findChild<QMenu *>(QStringLiteral("PlaybackSpeedMenu"), Qt::FindDirectChildrenOnly);
+    auto *menu = new QMenu(this);
+    menu->setObjectName(QStringLiteral("PlaybackSpeedMenu"));
+
+    auto *group = new QActionGroup(menu);
+    QVector<QPair<QAction *, double>> presets;
+    const auto addPreset = [this, group, &presets](QMenu *target, double speed,
+                                                   const QString &suffix) {
+        const QString text = formatPlaybackSpeed(speed);
+        QAction *action = target->addAction(text + suffix);
+        action->setObjectName(QStringLiteral("PlaybackSpeedPreset_") + text);
+        action->setCheckable(true);
+        group->addAction(action);
+        connect(action, &QAction::triggered, this,
+                [this, speed]() {
+                    if (!m_player)
+                        return;
+                    m_player->setPlaybackSpeed(speed);
+                });
+        presets.append({action, speed});
+    };
+    for (double speed : {0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 4.0, 8.0, 16.0})
+        addPreset(menu, speed, speed == 1.0 ? QStringLiteral("（標準）") : QString());
+
+    menu->addSeparator();
+    QMenu *reverseMenu = menu->addMenu(QStringLiteral("逆再生"));
+    for (double speed : {-0.5, -1.0, -2.0, -4.0})
+        addPreset(reverseMenu, speed, QString());
+
+    menu->addSeparator();
+    auto *row = new QWidget(menu);
+    auto *layout = new QHBoxLayout(row);
+    layout->setContentsMargins(12, 4, 12, 6);
+    layout->setSpacing(8);
+    auto *label = new QLabel(row);
+    auto *spin = new PlaybackSpeedSpinBox(row);
+    spin->setObjectName(QStringLiteral("PlaybackSpeedCustomSpin"));
+    spin->setRange(0.25, 16.0);
+    spin->setSingleStep(0.25);
+    spin->setDecimals(2);
+    spin->setSuffix(QStringLiteral("x"));
+    spin->setAccessibleName(QStringLiteral("カスタム再生速度"));
+    spin->setToolTip(QStringLiteral("0.25x〜16.0x。Enter で適用"));
+    label->setBuddy(spin);
+    auto *apply = new QPushButton(QStringLiteral("適用"), row);
+    apply->setObjectName(QStringLiteral("PlaybackSpeedApplyButton"));
+    apply->setAutoDefault(false);
+    auto *reset = new QPushButton(QStringLiteral("1.0x"), row);
+    reset->setObjectName(QStringLiteral("PlaybackSpeedResetButton"));
+    reset->setToolTip(QStringLiteral("標準の速度 (1.0x) に戻す"));
+    reset->setAutoDefault(false);
+    layout->addWidget(label);
+    layout->addWidget(spin);
+    layout->addWidget(apply);
+    layout->addWidget(reset);
+    row->setFocusPolicy(Qt::StrongFocus);
+    row->setFocusProxy(spin);
+    auto *custom = new QWidgetAction(menu);
+    custom->setDefaultWidget(row);
+    menu->addAction(custom);
+
+    // 逆再生中のカスタム値は逆方向のまま適用する。
+    const auto applyCustom = [this, menu, spin]() {
+        if (!m_player)
+            return;
+        spin->interpretText();
+        const double sign = m_player->playbackSpeed() < 0.0 ? -1.0 : 1.0;
+        m_player->setPlaybackSpeed(sign * spin->value());
+        menu->close();
+    };
+    spin->onCommit = applyCustom;
+    connect(apply, &QPushButton::clicked, menu, applyCustom);
+    connect(reset, &QPushButton::clicked, menu, [this, menu]() {
+        if (!m_player)
+            return;
+        m_player->setPlaybackSpeed(1.0);
+        menu->close();
+    });
+
+    // 開いている間に速度が変わってもチェックと入力値を追従させる。
+    const auto sync = [presets, label, spin](double current) {
+        for (const auto &preset : presets)
+            preset.first->setChecked(std::abs(current - preset.second) < 1e-6);
+        label->setText(current < 0.0 ? QStringLiteral("カスタム（逆再生）:")
+                                     : QStringLiteral("カスタム:"));
+        spin->setValue(std::abs(current));
+    };
+    sync(m_player->playbackSpeed());
+    connect(m_player, &VideoPlayer::playbackSpeedChanged, menu, sync);
+
+    // ボタンはウィンドウ下端にあるので上向きに開く。
+    menu->ensurePolished();
+    const QPoint btnTopLeft = m_statusSpeedButton->mapToGlobal(QPoint(0, 0));
+    const QPoint btnBottomLeft =
+        m_statusSpeedButton->mapToGlobal(QPoint(0, m_statusSpeedButton->height()));
+    const QSize menuSize = menu->sizeHint();
+    int x = btnTopLeft.x();
+    int y = btnTopLeft.y() - menuSize.height();
+    // 縦積みモニタでも隣の画面へはみ出さないよう、ボタンのある画面内に収める。
+    // ウィンドウが画面をまたぐと screen() はウィンドウ側の画面を返すため、
+    // ボタン中心のある画面を優先し、取れない時だけ screen() に戻す。
+    const QPoint btnCenter =
+        m_statusSpeedButton->mapToGlobal(m_statusSpeedButton->rect().center());
+    const QScreen *scr = QGuiApplication::screenAt(btnCenter);
+    if (!scr)
+        scr = m_statusSpeedButton->screen();
+    if (scr) {
+        const QRect avail = scr->availableGeometry();
+        if (y < avail.top())
+            y = qMin(avail.bottom() - menuSize.height(), btnBottomLeft.y());
+        y = qMax(avail.top(), qMin(y, avail.bottom() - menuSize.height()));
+        x = qMax(avail.left(), qMin(x, avail.right() - menuSize.width()));
+    }
+    menu->popup(QPoint(x, y));
 }
 
 void MainWindow::openLlmAssistant()
@@ -21664,6 +21894,8 @@ void MainWindow::restoreWindowState()
     if (settings.contains("theme")) {
         auto themeType = (ThemeType)settings.value("theme").toInt();
         ThemeManager::instance().applyTheme(themeType, this);
+        if (m_player)
+            updatePlaybackSpeedIndicator(m_player->playbackSpeed());
     }
     if (m_historyDock) {
         QSettings uiSettings("VSimpleEditor", "UI");

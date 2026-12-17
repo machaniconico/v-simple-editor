@@ -287,6 +287,7 @@ int runMatte16ParitySelftest();
 int runMatteExportSelftest();
 int runMatteSsotSelftest();
 int runMcpSelftest();
+int runPlaybackSpeedUiSelftest();
 int runMediaPoolDragSelftest();
 int runMediaPoolRatingSelftest();
 int runMediaPoolSelftest();
@@ -1404,6 +1405,8 @@ const ArgvSelftestEntry kArgvSelftests[] = {
       "DaVinci Resolve XML round-trip I/O smoke (timeline + grade export)" },
     { "fcpxml-import", "VEDITOR_FCPXML_IMPORT_SELFTEST", runFcpxmlImportSelftest, true,
       "FCPXML roundtrip, rational times, connected-clip lanes (gap children, J-cuts, invalid parents, empty spine), warnings and sequence undo (43 gates)" },
+    { "playback-speed-ui", "VEDITOR_PLAYBACK_SPEED_UI_SELFTEST", runPlaybackSpeedUiSelftest, true,
+      "Status bar playback speed button: default, presets, player-side sync, custom entry and clamping, visibility during status messages (5 gates)" },
     { "effects-ref-parity", "VEDITOR_EFFECTS_REF_PARITY_SELFTEST", runEffectsRefParitySelftest, false,
       "VideoEffectProcessor vs veditor_ref: all effect types, identity parameters, effect masks (3 gates)" },
     { "colorcorrection-fusion-parity", "VEDITOR_COLORCORRECTION_FUSION_PARITY_SELFTEST", runColorCorrectionFusionParitySelftest, false,
