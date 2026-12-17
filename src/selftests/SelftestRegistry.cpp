@@ -32,6 +32,30 @@
 // Forward declarations for the selftest functions implemented in src/main.cpp.
 // Kept alphabetically sorted for ease of maintenance.
 // ---------------------------------------------------------------------------
+int runEffectsRefParitySelftest();
+int runColorCorrectionFusionParitySelftest();
+int runBoxBlurSlidingParitySelftest();
+int runLutCacheConsistencySelftest();
+int runProxyTranscodeParitySelftest();
+int runFrameEncoderAbortSelftest();
+int runProxyCancelSafetySelftest();
+int runProxyStaleAndSnapshotSelftest();
+int runEffectsThreadInvarianceSelftest();
+int runGaussianBlurParitySelftest();
+int runClipFxFormatParitySelftest();
+int runProxyQueueConcurrencySelftest();
+int runProxyAtomicCommitSelftest();
+int runProxyAudioSinglePassSelftest();
+int runRenderExportParallelParitySelftest();
+int runRenderExportCancelSelftest();
+int runFrameKeyCompletenessSelftest();
+int runCacheConcurrencyStressSelftest();
+int runCacheBudgetEvictionSelftest();
+int runGpuChainParitySelftest();
+int runGpuFallbackRobustnessSelftest();
+int runGpuResourceLeakSelftest();
+int runPerfProfileAutoDetectSelftest();
+int runProxyHwFallbackSelftest();
 int runAIHighlightSelftest();
 int runAcesColorSelftest();
 int runAdjustmentLayerSelftest();
@@ -1380,6 +1404,54 @@ const ArgvSelftestEntry kArgvSelftests[] = {
       "DaVinci Resolve XML round-trip I/O smoke (timeline + grade export)" },
     { "fcpxml-import", "VEDITOR_FCPXML_IMPORT_SELFTEST", runFcpxmlImportSelftest, true,
       "FCPXML roundtrip, rational times, connected-clip lanes (gap children, J-cuts, invalid parents, empty spine), warnings and sequence undo (43 gates)" },
+    { "effects-ref-parity", "VEDITOR_EFFECTS_REF_PARITY_SELFTEST", runEffectsRefParitySelftest, false,
+      "VideoEffectProcessor vs veditor_ref: all effect types, identity parameters, effect masks (3 gates)" },
+    { "colorcorrection-fusion-parity", "VEDITOR_COLORCORRECTION_FUSION_PARITY_SELFTEST", runColorCorrectionFusionParitySelftest, false,
+      "applyColorCorrection vs veditor_ref across 40 deterministic stage combinations (1 gates)" },
+    { "box-blur-sliding-parity", "VEDITOR_BOX_BLUR_SLIDING_PARITY_SELFTEST", runBoxBlurSlidingParitySelftest, false,
+      "Blur / Glow / Bloom vs veditor_ref at radius 1-40 (1 gates)" },
+    { "lut-cache-consistency", "VEDITOR_LUT_CACHE_CONSISTENCY_SELFTEST", runLutCacheConsistencySelftest, false,
+      ".cube reload, invalidation, deletion and concurrent loads (4 gates)" },
+    { "proxy-transcode-parity", "VEDITOR_PROXY_TRANSCODE_PARITY_SELFTEST", runProxyTranscodeParitySelftest, false,
+      "In-process proxy transcode frame count, 29.97fps preservation and corrupt input rejection (4 gates)" },
+    { "frame-encoder-abort", "VEDITOR_FRAME_ENCODER_ABORT_SELFTEST", runFrameEncoderAbortSelftest, false,
+      "FrameEncoder::abort() leaves no trailer and finalize() path is unchanged (4 gates)" },
+    { "proxy-cancel-safety", "VEDITOR_PROXY_CANCEL_SAFETY_SELFTEST", runProxyCancelSafetySelftest, false,
+      "Proxy transcode cancel latency and partial file removal (2 gates)" },
+    { "proxy-stale-snapshot", "VEDITOR_PROXY_STALE_SNAPSHOT_SELFTEST", runProxyStaleAndSnapshotSelftest, false,
+      "Proxy config fingerprint staleness and job snapshot determinism (4 gates)" },
+    { "effects-thread-invariance", "VEDITOR_EFFECTS_THREAD_INVARIANCE_SELFTEST", runEffectsThreadInvarianceSelftest, false,
+      "parallelRows thread width invariance, nesting, height boundaries and thread_local flags (4 gates)" },
+    { "gaussian-blur-parity", "VEDITOR_GAUSSIAN_BLUR_PARITY_SELFTEST", runGaussianBlurParitySelftest, false,
+      "Banded parallel GaussianBlur vs veditor_ref bit-exact parity including error diffusion (3 gates)" },
+    { "clip-fx-format-parity", "VEDITOR_CLIP_FX_FORMAT_PARITY_SELFTEST", runClipFxFormatParitySelftest, false,
+      "RGBA8888 straight-alpha FX stack and concurrent caller parity vs veditor_ref (3 gates)" },
+    { "proxy-queue-concurrency", "VEDITOR_PROXY_QUEUE_CONCURRENCY_SELFTEST", runProxyQueueConcurrencySelftest, false,
+      "Multi-job proxy scheduler concurrency, per-job cancel token and playback throttling (5 gates)" },
+    { "proxy-atomic-commit", "VEDITOR_PROXY_ATOMIC_COMMIT_SELFTEST", runProxyAtomicCommitSelftest, false,
+      "Proxy atomic .part commit, failure preservation, corrupt index recovery and truncated proxy detection (4 gates)" },
+    { "proxy-audio-singlepass", "VEDITOR_PROXY_AUDIO_SINGLEPASS_SELFTEST", runProxyAudioSinglePassSelftest, false,
+      "Single-pass interleaved audio passthrough, AAC fallback and mid-flight cancel (3 gates)" },
+    { "render-export-parallel-parity", "VEDITOR_RENDER_EXPORT_PARALLEL_PARITY_SELFTEST", runRenderExportParallelParitySelftest, true,
+      "Bounded render-to-encode export pipeline parity across queue depths 1/2/4/8 (3 gates)" },
+    { "render-export-cancel", "VEDITOR_RENDER_EXPORT_CANCEL_SELFTEST", runRenderExportCancelSelftest, true,
+      "Bounded render-to-encode export mid-flight cancel join and subsequent export recovery (3 gates)" },
+    { "frame-key-completeness", "VEDITOR_FRAME_KEY_COMPLETENESS_SELFTEST", runFrameKeyCompletenessSelftest, true,
+      "Frame cache key determinism, leaf-mutation sensitivity and ClipStageCache parity (3 gates)" },
+    { "cache-concurrency-stress", "VEDITOR_CACHE_CONCURRENCY_STRESS_SELFTEST", runCacheConcurrencyStressSelftest, true,
+      "Multi-threaded cache access, byte accounting and single render on concurrent miss (3 gates)" },
+    { "cache-budget-eviction", "VEDITOR_CACHE_BUDGET_EVICTION_SELFTEST", runCacheBudgetEvictionSelftest, true,
+      "Cache byte budget enforcement, oversized rejection and ClipStageCache eviction (3 gates)" },
+    { "gpu-chain-parity", "VEDITOR_GPU_CHAIN_PARITY_SELFTEST", runGpuChainParitySelftest, false,
+      "GPU effect chain identity, alpha, sequential and CPU 3D LUT parity (4 gates)" },
+    { "gpu-fallback-robustness", "VEDITOR_GPU_FALLBACK_ROBUSTNESS_SELFTEST", runGpuFallbackRobustnessSelftest, false,
+      "GPU decline, device-removed fallback, circuit breaker and WARP guard (5 gates)" },
+    { "gpu-resource-leak", "VEDITOR_GPU_RESOURCE_LEAK_SELFTEST", runGpuResourceLeakSelftest, false,
+      "Repeated GPU chain across sizes and multi-entry LUT cache (2 gates)" },
+    { "perf-profile-autodetect", "VEDITOR_PERF_PROFILE_AUTODETECT_SELFTEST", runPerfProfileAutoDetectSelftest, false,
+      "Performance profile auto decision, override, host detection and quick diagnostic (4 gates)" },
+    { "proxy-hw-fallback", "VEDITOR_PROXY_HW_FALLBACK_SELFTEST", runProxyHwFallbackSelftest, false,
+      "Proxy transcode hardware decode fallback (3 gates)" },
     { "fcpxml",            "VEDITOR_FCPXML_SELFTEST",             runFcpxmlSelftest,             true,
       "FCPXML import/export round-trip smoke (Final Cut Pro X interchange)" },
     { "smartedit",         "VEDITOR_SMARTEDIT_SELFTEST",          runSmartEditSelftest,          true,

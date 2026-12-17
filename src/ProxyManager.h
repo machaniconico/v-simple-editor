@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ProxyTranscoder.h"
+
 #include <atomic>
 
 #include <QObject>
@@ -17,20 +19,6 @@ enum class ProxyStatus {
     Stale
 };
 
-enum class QualityPreset {
-    High = 0,
-    Medium = 1,
-    Low = 2
-};
-
-struct ProxyConfig {
-    int proxyWidth = 640;
-    int proxyHeight = 360;
-    int quality = 23;          // CRF value
-    QString format = "mp4";
-    bool enabled = true;
-};
-
 struct ProxyEntry {
     QString originalPath;
     QString proxyPath;
@@ -43,15 +31,15 @@ struct ProxyEntry {
 
 // Thread-safety contract:
 //   - Static helpers (proxyDir, setProxyStorageDir, normalizePath,
-//     ffmpegHasEncoder, ffmpegHasDecoder, probeDurationUs,
+//     ffmpegHasEncoder, ffmpegHasDecoder,
 //     probeSourceCodec) protect their own state
 //     and are safe to call from any thread.
 //   - All non-static methods (generateProxy, getProxyPath, hasProxy,
 //     deleteProxy, isEntryStale, …) and the m_* members they touch
-//     (m_entries, m_queue, m_thread, …) are MAIN-THREAD ONLY. The
+//     (m_entries, m_queue, m_activeJobs, …) are MAIN-THREAD ONLY. The
 //     in-process transcoder runs on a worker QThread and must marshal
 //     all entry updates and signals back through queued invocations.
-//     m_cancelRequested is the only worker-readable member.
+//     Workers receive immutable snapshots and individual cancellation tokens.
 class ProxyManager : public QObject
 {
     Q_OBJECT
@@ -61,6 +49,15 @@ public:
 
     void setConfig(const ProxyConfig &config);
     ProxyConfig config() const { return m_config; }
+
+    void setPlaybackActive(bool active);
+    bool isPlaybackActive() const { return m_playbackActive; }
+    void setMaxConcurrentJobsForTest(int maxJobs);
+    int maxConcurrentJobsForTest() const { return m_maxConcurrentJobsForTest; }
+    int effectiveThreadBudget() const;
+    int peakConcurrentJobsForTest() const { return m_peakConcurrentJobs; }
+    void resetMetricsForTest();
+    void cancelJob(const QString &originalPath);
 
     void generateProxy(const QString &originalFilePath);
     void generateAllProxies(const QStringList &filePaths);
@@ -116,7 +113,7 @@ public:
 
     // True iff entry was generated under a different (encoder, preset, size)
     // tuple OR the source file has been modified since the proxy was made.
-    // Legacy entries (empty fingerprint) always return false for back-compat.
+    // Entries predating rational frame rates also need regeneration.
     bool isEntryStale(const ProxyEntry &entry) const;
 
     // Human-readable reason joined by " / " when both apply, or empty if not
@@ -168,6 +165,7 @@ private:
     // Mirrors the in-process H.264 fallback chain so isEntryStale can predict
     // the fingerprint without re-running it.
     QString currentEffectiveEncoder() const;
+    bool enqueueProxy(const QString &path);
     void processNextInQueue();
 
     // Legacy-named helper for settings UI compatibility (mirror of
@@ -175,39 +173,41 @@ private:
     // registry through libavcore::Probe; no subprocess is spawned.
     static bool ffmpegHasDecoder(const QString &decoderName);
 
-    // Read the source file duration in microseconds via libavcore::Probe.
-    // Returns 0 on any probe failure; callers treat 0 as "duration unknown"
-    // and emit proxyProgress(name, -1) so the dialog stays indeterminate.
-    static qint64 probeDurationUs(const QString &path);
-
     // Append a single line to ~/.veditor/proxies/encoder_log.txt for
     // diagnostic visibility into which encoder was picked and which clips
     // ran through it. Failures are silently ignored — proxy generation
     // never blocks on the diagnostic side-channel.
     static void appendEncoderLog(const QString &line);
 
-    // Source duration in microseconds for the in-flight proxy job, populated
-    // by probeDurationUs at queue time. Zero means probe failed or input has
-    // no duration (image-only) — see probeDurationUs for the contract.
-    qint64 m_currentSourceDurationUs = 0;
-    QString m_currentClipName;
-    std::atomic_bool m_cancelRequested{false};
-
-    // Explicit in-flight guard, distinct from m_thread. m_thread alone is not
-    // a reliable "a worker is running" signal: the completion lambda nulls
-    // m_thread *before* the next processNextInQueue() call, so a re-entrant
-    // path could observe m_thread == nullptr while a worker is still being
-    // torn down. processNextInQueue() refuses to start a second worker while
-    // this is true; the completion lambda clears it. Main-thread only.
-    bool m_workerInFlight = false;
+    struct PlaybackGate;
+    void updatePlaybackGates();
+    struct ActiveJob {
+        QThread *thread = nullptr;
+        std::shared_ptr<std::atomic_bool> cancelToken;
+        ProxyTranscodeJob snapshot;
+        int decodeThreads = 1;
+        qint64 sourceMtimeMs = 0;
+        std::shared_ptr<ProxyTranscodeResult> result;
+        std::shared_ptr<PlaybackGate> gate;
+        bool pendingRequeue = false;
+        void cancel() const;
+    };
+    void restoreEntry(const QString &key, ProxyStatus fallback);
+    void finishJob(const QString &key, const std::shared_ptr<std::atomic_bool> &token);
+    void launchJob(const QString &key, int decodeThreads);
+    QHash<QString, ActiveJob> m_activeJobs;
+    bool m_playbackActive = false;
+    int m_maxConcurrentJobsForTest = 0;
+    int m_peakConcurrentJobs = 0;
 
     ProxyConfig m_config;
     bool m_proxyMode = true;
     QHash<QString, ProxyEntry> m_entries;   // originalPath -> entry
+    // Keep the last committed record visible to saveIndex during regeneration.
+    QHash<QString, ProxyEntry> m_previousEntries;
     QStringList m_queue;
     int m_totalQueued = 0;
     int m_completed = 0;
-    QThread *m_thread = nullptr;
 
     QString m_encoderOverride;
     QualityPreset m_qualityPreset = QualityPreset::Medium;

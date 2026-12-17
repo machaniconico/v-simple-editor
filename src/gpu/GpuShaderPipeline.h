@@ -5,6 +5,7 @@
 #include <QImage>
 #include <QString>
 #include <array>
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -37,6 +38,14 @@ struct GpuFxParams {
     bool isDefault() const;
 };
 
+struct GpuClipChainParams {
+    GpuGradeParams grade;
+    GpuFxParams fx;
+    bool hasGrade = false;
+    bool hasFx = false;
+    QString lutCubePath; // optional 3D LUT file path
+};
+
 // Direct3D 11 HLSL Compute Shader pipeline (Camera RAW + LGG + 3D LUT + Blend Composite)
 // with VRAM-resident zero-copy chaining and automatic D3D11 WARP fallback on headless CI.
 class GpuShaderPipeline
@@ -48,7 +57,13 @@ public:
     GpuShaderPipeline(const GpuShaderPipeline &) = delete;
     GpuShaderPipeline &operator=(const GpuShaderPipeline &) = delete;
 
+    // initialize() が失敗した理由。NoDevice は決定的 (ハードウェア / WARP の D3D11 デバイスなし、非 Windows)。
+    // Transient はデバイス作成後のシェーダ・バッファ・サンプラ作成の失敗 (OOM・device removed など。
+    // 作りかけの COM は解放済みで、作り直せば成功しうる)。
+    enum class InitFailure { None, NoDevice, Transient };
+
     bool initialize(bool allowWarpFallback = true, QString *errorOut = nullptr);
+    InitFailure initFailure() const;
     bool isInitialized() const;
     QString adapterName() const;
     bool isWarp() const;
@@ -77,9 +92,30 @@ public:
     QImage processFx(const QImage &src, const GpuFxParams &fx,
                      double *gpuMsOut = nullptr, QString *errorOut = nullptr);
 
+    // Grade and FX share one upload and readback, with an RGBA8 UNORM boundary.
+    QImage runFullClipChain(const QImage &src, const GpuClipChainParams &params,
+                            double *gpuMsOut = nullptr, QString *errorOut = nullptr);
+
+    // CPU の VideoEffectProcessor::applyGaussianBlur / applyBloom と同じ式の GPU 版 (8bit 出力の差は 2 以内)。
+    // 入力は RGBA8888 / ARGB32 / RGB32 / RGBX8888、最大 8192px。出力は CPU と同じ Format_ARGB32
+    // (非前乗算)。半径 / 強度が 0 以下の no-op は CPU と同じく入力をそのまま返す。
+    // 不適格な入力・非有限のパラメータ・失敗時は null を返す。
+    QImage applyGaussianBlur(const QImage &src, double radius,
+                             double *gpuMsOut = nullptr, QString *errorOut = nullptr);
+    QImage applyBloom(const QImage &src, double threshold, double radius, double intensity,
+                      double *gpuMsOut = nullptr, QString *errorOut = nullptr);
+
 private:
+    friend QImage tryGpuRunFullClipChain(const QImage &, const GpuClipChainParams &, double *);
+    friend QImage tryGpuApplyGaussianBlur(const QImage &, double, double *);
+    friend QImage tryGpuApplyBloom(const QImage &, double, double, double, double *);
+    // 共有パイプラインで run を実行する (g_gpuMutex・遮断器・device removed の扱いは
+    // tryGpuRunFullClipChain と同じ)。入力の適格性は呼び出し側が先に確かめる。
+    static QImage runSharedEffect(const std::function<QImage(GpuShaderPipeline &)> &run);
     struct Impl;
     std::unique_ptr<Impl> m_impl;
+    // Transient の失敗では m_impl を作り直すので、理由は Impl の外に持つ。
+    InitFailure m_initFailure = InitFailure::None;
 };
 
 // Shared thread-safe GPU pipeline instance & opt-in toggle (env `VEDITOR_GPU_SHADER_PIPE` overrides QSettings).
@@ -94,6 +130,22 @@ QImage tryGpuDevelopAndLut3D(const QImage &src, const cameraraw::CameraRawParams
                              const QString &cubeFilePath, float intensity,
                              double *gpuMsOut = nullptr);
 QImage tryGpuApplyFx(const QImage &src, const GpuFxParams &fx);
+QImage tryGpuRunFullClipChain(const QImage &src, const GpuClipChainParams &params,
+                              double *gpuMsOut = nullptr);
+// GaussianBlur / Bloom の GPU 版 (スレッドセーフ)。パイプ無効・遮断器が開いている・不適格な入力・
+// 非有限のパラメータ・GaussianBlur の sigma < 0.5・WARP 不許可でハードウェアなしは null を返し、
+// 遮断器に数えない。GPU 実行時の失敗・デバイス作成後の初期化失敗・ホストの std::bad_alloc だけ
+// 遮断器に数え、lastGpuCallHadTransientFailure() を立てる。例外は外に出さない。
+QImage tryGpuApplyGaussianBlur(const QImage &src, double radius, double *gpuMsOut = nullptr);
+QImage tryGpuApplyBloom(const QImage &src, double threshold, double radius, double intensity,
+                        double *gpuMsOut = nullptr);
+bool isGpuCircuitBroken();
+int gpuConsecutiveFailureCount();
+bool lastGpuCallHadTransientFailure();
+void resetGpuCircuitBreakerForTest();
+void injectGpuDeviceRemovedForTest(bool inject);
+void setAllowWarpInProductionForTest(bool allow);
+bool allowWarpInProductionForTest();
 void clearGpuLutCache();
 QString cachedGpuLutPath();
 

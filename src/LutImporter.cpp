@@ -10,27 +10,141 @@
 #include <QRegularExpression>
 #include <QPainter>
 #include <QtMath>
+#include <QMutex>
+#include <QMutexLocker>
 #include <algorithm>
 #include <cmath>
+#include <memory>
+#include <vector>
 
 static inline int clamp255(int v) { return qBound(0, v, 255); }
 
 // ===== LutImporter =====
 
+namespace {
+
+LutData parseCubeFile(const QString &filePath);
+LutData parseCubeBytes(const QString &filePath, const QByteArray &bytes);
+
+// 64bit FNV-1a(キャッシュキーの内容ハッシュ用)
+quint64 fnv1a64(const QByteArray &bytes)
+{
+    quint64 h = 14695981039346656037ULL;
+    for (const char c : bytes) {
+        h ^= static_cast<quint8>(c);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+// loadCubeFile の LRU キャッシュ(8 件)。キー = 正規化絶対パス + mtime(ms) + サイズ + 内容の FNV-1a 64bit。
+// 同サイズ・同 mtime で中身だけ書き換わっても旧 LUT を返さないよう、内容ハッシュを含める。
+// ファイルは 1 回だけ読み、ハッシュとミス時のパースに同じバイト列を使う(再オープンによる TOCTOU を避ける)。
+// 開けない・存在しないときはキャッシュを使わず毎回パースし直す。
+// パースはロック外で行い、挿入だけをロック内で行う(同一キーの同時ミスは後勝ちで上書き、
+// どちらも同じファイル状態のパース結果なので内容は等価)。有効な LUT だけを保持する。
+struct LutCacheKey {
+    QString path;
+    qint64 mtimeMs = 0;
+    qint64 size = 0;
+    quint64 contentHash = 0;
+    bool operator==(const LutCacheKey &o) const
+    {
+        return mtimeMs == o.mtimeMs && size == o.size && contentHash == o.contentHash
+            && path == o.path;
+    }
+};
+
+struct LutCacheEntry {
+    LutCacheKey key;
+    std::shared_ptr<const LutData> lut;
+};
+
+constexpr size_t kLutCacheCapacity = 8;
+QMutex lutCacheMutex;
+std::vector<LutCacheEntry> lutCache; // 先頭が最近使用
+
+std::shared_ptr<const LutData> lutCacheFind(const LutCacheKey &key)
+{
+    QMutexLocker locker(&lutCacheMutex);
+    for (size_t i = 0; i < lutCache.size(); ++i) {
+        if (lutCache[i].key == key) {
+            LutCacheEntry hit = lutCache[i];
+            lutCache.erase(lutCache.begin() + static_cast<std::ptrdiff_t>(i));
+            lutCache.insert(lutCache.begin(), hit);
+            return hit.lut;
+        }
+    }
+    return nullptr;
+}
+
+void lutCacheInsert(const LutCacheKey &key, std::shared_ptr<const LutData> lut)
+{
+    QMutexLocker locker(&lutCacheMutex);
+    // 同じパスの古い版(mtime/サイズ違い)と同一キーの重複を除く
+    lutCache.erase(std::remove_if(lutCache.begin(), lutCache.end(),
+                                  [&](const LutCacheEntry &e) { return e.key.path == key.path; }),
+                   lutCache.end());
+    lutCache.insert(lutCache.begin(), LutCacheEntry{key, std::move(lut)});
+    if (lutCache.size() > kLutCacheCapacity)
+        lutCache.resize(kLutCacheCapacity);
+}
+
+} // namespace
+
 LutData LutImporter::loadCubeFile(const QString &filePath)
+{
+    const QFileInfo fi(filePath);
+    if (filePath.isEmpty() || !fi.exists() || !fi.isFile())
+        return parseCubeFile(filePath);
+
+    // バイナリで 1 回だけ読む(開けなければ従来どおり parseCubeFile が空 lut を返す)
+    QFile file(filePath);
+    if (!file.open(QIODevice::ReadOnly))
+        return parseCubeFile(filePath);
+    const QByteArray bytes = file.readAll();
+    file.close();
+
+    const LutCacheKey key{QDir::cleanPath(fi.absoluteFilePath()),
+                          fi.lastModified().toMSecsSinceEpoch(), fi.size(), fnv1a64(bytes)};
+    if (std::shared_ptr<const LutData> cached = lutCacheFind(key)) {
+        LutData lut = *cached;
+        lut.filePath = filePath; // 呼び出し側が渡したパス文字列を返す(従来互換)
+        return lut;
+    }
+
+    // ハッシュと同じバイト列からパースする(ファイルを再度開かない)
+    LutData lut = parseCubeBytes(filePath, bytes);
+    if (lut.isValid())
+        lutCacheInsert(key, std::make_shared<const LutData>(lut));
+    return lut;
+}
+
+namespace {
+
+LutData parseCubeFile(const QString &filePath)
+{
+    QFile file(filePath);
+    if (!file.open(QIODevice::ReadOnly)) {
+        LutData lut;
+        lut.filePath = filePath;
+        lut.type = LutType::Cube3D;
+        return lut;
+    }
+    return parseCubeBytes(filePath, file.readAll());
+}
+
+LutData parseCubeBytes(const QString &filePath, const QByteArray &bytes)
 {
     LutData lut;
     lut.filePath = filePath;
     lut.type = LutType::Cube3D;
 
-    QFile file(filePath);
-    if (!file.open(QIODevice::ReadOnly | QIODevice::Text))
-        return lut;
-
     QFileInfo fi(filePath);
     lut.name = fi.completeBaseName();
 
-    QTextStream in(&file);
+    // readLine は改行(\r\n 含む)を除去するので、Text モードなしでも CRLF の結果は同じ
+    QTextStream in(bytes, QIODevice::ReadOnly);
     bool is1D = false;
     bool badDomain = false;
     bool badEntry = false;
@@ -148,6 +262,8 @@ LutData LutImporter::loadCubeFile(const QString &filePath)
 
     return lut;
 }
+
+} // namespace
 
 QVector3D LutImporter::trilinearInterpolate(const QVector<QVector3D> &table, int size,
                                              float r, float g, float b)

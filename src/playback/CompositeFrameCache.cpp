@@ -1,6 +1,7 @@
 #include "CompositeFrameCache.h"
 
 #include <QMutexLocker>
+#include <iterator>
 #include <utility>
 
 namespace playback {
@@ -46,8 +47,7 @@ bool CompositeFrameCache::tryGet(const CompositeFrameKey& key, QImage& outImage,
     }
 
     // Promote to most-recently-used (move to back of lruOrder).
-    m_lruOrder.removeOne(key);
-    m_lruOrder.append(key);
+    m_lruOrder.splice(m_lruOrder.end(), m_lruOrder, it.value().lruIt);
 
     outImage = it.value().image;
     if (v1StabBaked)
@@ -80,10 +80,11 @@ void CompositeFrameCache::put(const CompositeFrameKey& key, const QImage& image,
     }
 
     // If already cached, remove old entry first to re-insert as most-recent.
-    if (m_cache.contains(key)) {
-        const qint64 oldBytes = static_cast<qint64>(m_cache.value(key).image.sizeInBytes());
-        m_cache.remove(key);
-        m_lruOrder.removeOne(key);
+    auto existing = m_cache.find(key);
+    if (existing != m_cache.end()) {
+        const qint64 oldBytes = static_cast<qint64>(existing.value().image.sizeInBytes());
+        m_lruOrder.erase(existing.value().lruIt);
+        m_cache.erase(existing);
         m_currentBytes -= oldBytes;
     }
 
@@ -93,8 +94,8 @@ void CompositeFrameCache::put(const CompositeFrameKey& key, const QImage& image,
         return;
     }
 
-    m_cache.insert(key, Entry{image, v1StabBaked});
-    m_lruOrder.append(key);
+    m_lruOrder.push_back(key);
+    m_cache.insert(key, Entry{image, v1StabBaked, std::prev(m_lruOrder.end())});
     m_currentBytes += frameBytes;
 }
 
@@ -102,19 +103,18 @@ void CompositeFrameCache::invalidateRevision(quint64 currentRevision)
 {
     QMutexLocker locker(&m_mutex);
 
-    // Collect keys that belong to a different revision.
-    QList<CompositeFrameKey> toRemove;
-    for (const CompositeFrameKey& k : std::as_const(m_lruOrder)) {
-        if (k.timelineRevision != currentRevision) {
-            toRemove.append(k);
+    // Remove keys that belong to a different revision (single pass, LRU order).
+    for (auto lit = m_lruOrder.begin(); lit != m_lruOrder.end(); ) {
+        if (lit->timelineRevision != currentRevision) {
+            auto cit = m_cache.find(*lit);
+            if (cit != m_cache.end()) {
+                m_currentBytes -= static_cast<qint64>(cit.value().image.sizeInBytes());
+                m_cache.erase(cit);
+            }
+            lit = m_lruOrder.erase(lit);
+        } else {
+            ++lit;
         }
-    }
-
-    for (const CompositeFrameKey& k : std::as_const(toRemove)) {
-        const qint64 bytes = static_cast<qint64>(m_cache.value(k).image.sizeInBytes());
-        m_cache.remove(k);
-        m_lruOrder.removeOne(k);
-        m_currentBytes -= bytes;
     }
     if (m_currentBytes < 0) {
         m_currentBytes = 0; // guard against underflow
@@ -151,14 +151,15 @@ void CompositeFrameCache::evictToFit(qint64 neededBytes)
     const qint64 targetBytes = (safeNeeded >= m_budgetBytes)
         ? 0
         : (m_budgetBytes - safeNeeded);
-    while (!m_lruOrder.isEmpty()
+    while (!m_lruOrder.empty()
            && m_currentBytes > targetBytes)
     {
-        const CompositeFrameKey lruKey = m_lruOrder.front();
-        m_lruOrder.removeFirst();
-        const qint64 freed = static_cast<qint64>(m_cache.value(lruKey).image.sizeInBytes());
-        m_cache.remove(lruKey);
-        m_currentBytes -= freed;
+        auto cit = m_cache.find(m_lruOrder.front());
+        if (cit != m_cache.end()) {
+            m_currentBytes -= static_cast<qint64>(cit.value().image.sizeInBytes());
+            m_cache.erase(cit);
+        }
+        m_lruOrder.pop_front();
     }
     if (m_currentBytes < 0) {
         m_currentBytes = 0;

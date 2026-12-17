@@ -16994,7 +16994,20 @@ bool Timeline::createSequence(const QString &name,
                               const QVector<QVector<ClipInfo>> &videoTracks,
                               const QVector<QVector<ClipInfo>> &audioTracks)
 {
+    return createSequence(name, videoTracks, audioTracks, 0, 0, 0.0);
+}
+
+bool Timeline::createSequence(const QString &name,
+                              const QVector<QVector<ClipInfo>> &videoTracks,
+                              const QVector<QVector<ClipInfo>> &audioTracks,
+                              int width, int height, double fps)
+{
     if (name.trimmed().isEmpty()) return false;
+    // Same normalization as createSequenceWithSettings; invalid input = inherit.
+    const bool hasCustom = (width > 0 && height > 0 && std::isfinite(fps) && fps > 0.0);
+    const int normW = hasCustom ? qBound(2, width & ~1, 7680) : 0;
+    const int normH = hasCustom ? qBound(2, height & ~1, 7680) : 0;
+    const double normFps = hasCustom ? std::clamp(fps, 1.0, 240.0) : 0.0;
     captureExternalTrackState();
     // Sequence navigation does not push undo. Preserve the actual pre-create
     // active ID in the existing top entry, including navigation since its save.
@@ -17010,6 +17023,9 @@ bool Timeline::createSequence(const QString &name,
     // creation was undone.
     m_parkedSidecarsBySequence.remove(sequence.id);
     sequence.name = name.trimmed();
+    sequence.width = normW;
+    sequence.height = normH;
+    sequence.fps = normFps;
     sequence.videoTracks = videoTracks;
     sequence.audioTracks = audioTracks;
     if (sequence.videoTracks.isEmpty()) sequence.videoTracks.append(QVector<ClipInfo>{});
@@ -17022,6 +17038,8 @@ bool Timeline::createSequence(const QString &name,
     // Sequence navigation preserves the existing carrier keys; remapping is
     // only valid for clip mutations within the same sequence.
     saveUndoState(QStringLiteral("新規シーケンス"));
+    if (hasCustom)
+        emit sequenceSettingsChanged(sequence.id, normW, normH, normFps);
     // US-1408: EDL / FCPXML imports (GUI and MCP) land here with clips; an empty
     // "new sequence" has nothing to judge.
     bool hasClips = false;

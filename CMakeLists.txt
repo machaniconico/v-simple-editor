@@ -278,6 +278,12 @@ add_executable(${PROJECT_NAME} ${APP_EXECUTABLE_TYPE}
     src/AutoColor.h
     src/AutoColor.cpp
     src/VideoEffect.cpp
+    src/VideoEffectRef.h
+    src/VideoEffectRef.cpp
+    src/PerfBench.h
+    src/PerfBench.cpp
+    src/PerformanceProfile.h
+    src/PerformanceProfile.cpp
     src/WbPick.h
     src/WbPick.cpp
     src/FractalNoise.h
@@ -594,6 +600,16 @@ add_executable(${PROJECT_NAME} ${APP_EXECUTABLE_TYPE}
     src/selftests/otio_export_selftest.cpp
     src/selftests/edl_import_selftest.cpp
     src/selftests/fcpxml_import_selftest.cpp
+    # Phase 1 (P1-1〜P1-7) R3 独立受け入れテスト (実装より先にロックする)。
+    src/selftests/phase1_effects_parity_selftest.cpp
+    src/selftests/phase1_proxy_selftest.cpp
+    # Phase 2 (P2-1〜P2-5) R3 独立受け入れテスト。
+    src/selftests/phase2_effects_selftest.cpp
+    src/selftests/phase2_proxy_selftest.cpp
+    src/selftests/phase2_export_selftest.cpp
+    src/selftests/phase3_cache_playback_selftest.cpp
+    src/selftests/phase3_gpu_chain_selftest.cpp
+    src/selftests/phase3_hw_profile_selftest.cpp
     # WS (ワークスペース): 名前付きドックレイアウトの純粋モデル (Premiere/Resolve 相当)。
     src/WorkspaceManager.h
     src/WorkspaceManager.cpp
@@ -847,6 +863,8 @@ add_executable(${PROJECT_NAME} ${APP_EXECUTABLE_TYPE}
     src/ResourceGuide.cpp
     src/AutoSave.cpp
     src/ProxyManager.cpp
+    src/ProxyTranscoder.h
+    src/ProxyTranscoder.cpp
     src/ProxyProgressDialog.cpp
     src/ProxyManagementDialog.cpp
     src/DecoderSlotManager.cpp
@@ -1266,6 +1284,11 @@ if(MSVC)
         $<$<CONFIG:Release>:/FS>
     )
     target_link_options(${PROJECT_NAME} PRIVATE
+        # Reserve (not commit) an 8 MiB main-thread stack instead of MSVC's 1 MiB
+        # default: the very large tool-registration functions (e.g. MCP write
+        # tools) and deep selftest frames overflowed it (C00000FD). Linux/macOS
+        # main threads already get ~8 MiB.
+        /STACK:8388608
         $<$<CONFIG:Release>:/DEBUG>
         $<$<CONFIG:Release>:/OPT:REF>
         $<$<CONFIG:Release>:/OPT:ICF>

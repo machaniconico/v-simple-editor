@@ -1,0 +1,1499 @@
+// Phase 3 Track B: VRAM 常駐 GPU チェーンと本番耐性の R3 受け入れセルフテスト。
+//   runGpuChainParitySelftest        (--selftest=gpu-chain-parity, 6 gates)
+//     G1: identity チェーンの bit-exact (maxChannelDiff == 0)
+//     G2: 非 identity の Grade / FX で alpha を保持 (alphaDiff == 0)
+//     G3: runFullClipChain vs processGrade -> processFx (maxDiff <= 2, MSE <= 1.0)
+//     G4: 3D LUT 単体 vs CPU LutImporter::applyLut (maxDiff <= 1)、および本番 renderFrameAt の
+//         GPU on / off parity (RAW + LGG の暗部、LGG のみ、LGG + LUT。maxDiff <= 2)
+//     G5: GaussianBlur (1080p、radius 10、不透明 / 半透明) の GPU vs CPU applyEffect (maxDiff <= 2)。
+//         共有パイプ経由の tryGpuApplyGaussianBlur も同じ基準。cpuMs / gpuMs を出力。
+//         不透明の隣の透明画素の rgb parity (sigma 0.5 / 1 / 3)、sigma < 0.5・非有限の半径の決定的な
+//         辞退 (null、一過性フラグ・遮断器は不変)、過大な半径の丸め (Gauss は 50、FX の blur は 20)
+//     G6: Bloom (1080p 明点、threshold 180 / radius 12 / intensity 1.2) の GPU vs CPU (maxDiff <= 2)。
+//         luma709 == threshold ちょうどの画素を含む。cpuMs / gpuMs を出力。
+//         半透明 / 透明を含む入力 (maxRgb <= 1、alpha 一致)、applyClipFxPack 経由の
+//         GaussianBlur -> Bloom が純 CPU と一致 (maxRgb <= 1、alpha 一致。Blur は CPU に回る)
+//         Bloom -> Bloom / LGG -> Bloom / LGG -> Exposure(+4) / 別々の調整クリップの Bloom -> Bloom
+//         (Adj->Adj、renderFrameAt) の ±1 LSB 増幅の回帰 (純 CPU と maxRgb == 0)。
+//   runGpuFallbackRobustnessSelftest (--selftest=gpu-fallback-robustness, 7 gates)
+//     G1: RGBA64 は GPU を辞退し、circuit breaker に数えない
+//     G2: 過大サイズ / 空画像は null を返し、クラッシュしない
+//     G3: device removed の注入で CPU fallback し、次の呼び出しで復帰する。本番 renderFrameAt の
+//         fallback フレームは ClipStageCache に残らない
+//     G3b: 一時的な GPU 失敗で描いたフレームは GpuSmartRenderCache の LRU に残らない
+//     G4: 連続 3 回の失敗で circuit breaker が開き、reset まで閉じない
+//     G4b: circuit breaker が開いた後の LUT クリップは GpuSmartRenderCache の LRU に入り、
+//          prefetchFrames も保存できる
+//     G5: 本番経路の WARP は既定で無効
+//   runGpuResourceLeakSelftest       (--selftest=gpu-resource-leak, 2 gates)
+//     G1: サイズを変えながら runFullClipChain を 60 回実行
+//     G2: 4 個の .cube を交互に適用しても取り違えない
+//
+// 登録上はいずれも needsQApplication=false。parity / robustness は Timeline (QWidget) を使うので、
+// QApplication が無いときだけ関数内で作る。
+
+#include "../LutImporter.h"
+#include "../Timeline.h"
+#include "../TimelineFrameRenderer.h"
+#include "../color/CameraRawDevelop.h"
+#include "../gpu/GpuShaderPipeline.h"
+#include "../gpu/GpuSmartRenderCache.h"
+#include "../playback/SsotDecodeCache.h"
+#include "../VideoEffect.h"
+
+#include <QApplication>
+#include <QByteArray>
+#include <QColor>
+#include <QElapsedTimer>
+#include <QFile>
+#include <QImage>
+#include <QString>
+#include <QTemporaryDir>
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <limits>
+#include <memory>
+#include <utility>
+#include <vector>
+
+namespace {
+
+constexpr const char *kPipeEnv = "VEDITOR_GPU_SHADER_PIPE";
+
+struct GateLog {
+    int passed = 0;
+    int failed = 0;
+
+    void operator()(const char *id, bool ok, const QString &detail = {})
+    {
+        if (ok) {
+            ++passed;
+            std::cout << "[PASS] " << id;
+        } else {
+            ++failed;
+            std::cout << "[FAIL] " << id;
+        }
+        if (!detail.isEmpty())
+            std::cout << " : " << detail.toStdString();
+        std::cout << "\n";
+    }
+
+    int finish(const char *name) const
+    {
+        std::cout << name << " summary: " << passed << " PASS, " << failed << " FAIL, 0 SKIP\n";
+        return failed == 0 ? 0 : 1;
+    }
+};
+
+// テストが触るプロセス全体の GPU 状態を、どの経路で抜けても元に戻す。
+class GpuStateRestorer
+{
+public:
+    GpuStateRestorer()
+        : m_envWasSet(qEnvironmentVariableIsSet(kPipeEnv))
+        , m_env(qgetenv(kPipeEnv))
+        , m_allowWarp(gpupipe::allowWarpInProductionForTest())
+    {
+    }
+
+    ~GpuStateRestorer()
+    {
+        gpupipe::injectGpuDeviceRemovedForTest(false);
+        gpupipe::resetGpuCircuitBreakerForTest();
+        gpupipe::setAllowWarpInProductionForTest(m_allowWarp);
+        gpupipe::clearGpuLutCache();
+        gpupipe::ClipStageCache::instance().clear();
+        if (m_envWasSet)
+            qputenv(kPipeEnv, m_env);
+        else
+            qunsetenv(kPipeEnv);
+    }
+
+    GpuStateRestorer(const GpuStateRestorer &) = delete;
+    GpuStateRestorer &operator=(const GpuStateRestorer &) = delete;
+
+private:
+    bool m_envWasSet;
+    QByteArray m_env;
+    bool m_allowWarp;
+};
+
+// 決定的なテスト画像: 横 / 縦グラデーション、高コントラストの縁、alpha = 0 / 64 / 128 / 255。
+QImage makeTestImage(int w, int h)
+{
+    static constexpr uchar kAlpha[4] = {0, 64, 128, 255};
+    QImage img(w, h, QImage::Format_RGBA8888);
+    for (int y = 0; y < h; ++y) {
+        uchar *line = img.scanLine(y);
+        for (int x = 0; x < w; ++x) {
+            const bool checker = ((x / 8) + (y / 8)) % 2 == 0;
+            const bool bar = x >= w / 2 && x < w / 2 + 3;
+            line[x * 4 + 0] = bar ? 255 : static_cast<uchar>(x * 255 / std::max(1, w - 1));
+            line[x * 4 + 1] = bar ? 255 : static_cast<uchar>(y * 255 / std::max(1, h - 1));
+            line[x * 4 + 2] = bar ? 0 : (checker ? 16 : 240);
+            line[x * 4 + 3] = kAlpha[((x / 16) + (y / 16)) % 4];
+        }
+    }
+    return img;
+}
+
+// CPU の LUT 経路は RGB888 に落ちるので、参照値は alpha を 255 にした複製から作る。
+QImage makeOpaqueCopy(const QImage &src)
+{
+    QImage out = src.copy();
+    for (int y = 0; y < out.height(); ++y) {
+        uchar *line = out.scanLine(y);
+        for (int x = 0; x < out.width(); ++x)
+            line[x * 4 + 3] = 255;
+    }
+    return out;
+}
+
+struct ImageDiff {
+    int maxRgb = 999;
+    int maxAlpha = 999;
+    double mseRgb = 1e9;
+};
+
+ImageDiff compareRgba(const QImage &a, const QImage &b)
+{
+    ImageDiff d;
+    if (a.isNull() || b.isNull() || a.size() != b.size())
+        return d;
+    const QImage ia = a.convertToFormat(QImage::Format_RGBA8888);
+    const QImage ib = b.convertToFormat(QImage::Format_RGBA8888);
+    d.maxRgb = 0;
+    d.maxAlpha = 0;
+    double sumSq = 0.0;
+    for (int y = 0; y < ia.height(); ++y) {
+        const uchar *la = ia.constScanLine(y);
+        const uchar *lb = ib.constScanLine(y);
+        for (int x = 0; x < ia.width(); ++x) {
+            for (int c = 0; c < 3; ++c) {
+                const int delta = std::abs(int(la[x * 4 + c]) - int(lb[x * 4 + c]));
+                d.maxRgb = std::max(d.maxRgb, delta);
+                sumSq += static_cast<double>(delta) * delta;
+            }
+            d.maxAlpha = std::max(d.maxAlpha, std::abs(int(la[x * 4 + 3]) - int(lb[x * 4 + 3])));
+        }
+    }
+    d.mseRgb = sumSq / (3.0 * ia.width() * ia.height());
+    return d;
+}
+
+// GaussianBlur / Bloom の CPU vs GPU 比較。CPU は前乗算の和が 0 の画素を (0,0,0,0) にし、
+// それ以外は alpha が 0 に丸まっても rgb を残す。両方の alpha が 0 の画素は見えないので rgb を比べない
+// (alpha は全画素で比べる)。
+ImageDiff compareVisibleRgba(const QImage &cpu, const QImage &gpu)
+{
+    ImageDiff d;
+    if (cpu.isNull() || gpu.isNull() || cpu.size() != gpu.size())
+        return d;
+    const QImage ia = cpu.convertToFormat(QImage::Format_RGBA8888);
+    const QImage ib = gpu.convertToFormat(QImage::Format_RGBA8888);
+    d.maxRgb = 0;
+    d.maxAlpha = 0;
+    double sumSq = 0.0;
+    qint64 counted = 0;
+    for (int y = 0; y < ia.height(); ++y) {
+        const uchar *la = ia.constScanLine(y);
+        const uchar *lb = ib.constScanLine(y);
+        for (int x = 0; x < ia.width(); ++x) {
+            d.maxAlpha = std::max(d.maxAlpha, std::abs(int(la[x * 4 + 3]) - int(lb[x * 4 + 3])));
+            if (la[x * 4 + 3] == 0 && lb[x * 4 + 3] == 0)
+                continue;
+            for (int c = 0; c < 3; ++c) {
+                const int delta = std::abs(int(la[x * 4 + c]) - int(lb[x * 4 + c]));
+                d.maxRgb = std::max(d.maxRgb, delta);
+                sumSq += static_cast<double>(delta) * delta;
+            }
+            ++counted;
+        }
+    }
+    d.mseRgb = counted > 0 ? sumSq / (3.0 * static_cast<double>(counted)) : 0.0;
+    return d;
+}
+
+// Bloom 用: 暗いグラデーションの背景に明点 (白・色付き) と、luma709 がちょうど 180 になる灰色 (180,180,180)。
+QImage makeBloomTestImage(int w, int h)
+{
+    QImage img(w, h, QImage::Format_RGBA8888);
+    for (int y = 0; y < h; ++y) {
+        uchar *line = img.scanLine(y);
+        for (int x = 0; x < w; ++x) {
+            uchar r = static_cast<uchar>(20 + x * 60 / std::max(1, w - 1));
+            uchar g = static_cast<uchar>(10 + y * 50 / std::max(1, h - 1));
+            uchar b = 40;
+            const int cx = x % 160;
+            const int cy = y % 120;
+            const int dx = cx - 80;
+            const int dy = cy - 60;
+            const int d2 = dx * dx + dy * dy;
+            if (d2 <= 64) {
+                r = g = b = 255;
+            } else if (d2 <= 196) {
+                r = 255; g = 220; b = 120;
+            } else if (cx < 12 && cy < 12) {
+                r = g = b = 180; // luma709 == 180 (閾値ちょうど)
+            } else if (cx >= 148 && cy < 6) {
+                r = 230; g = 60; b = 250; // luma が閾値付近の色付き画素
+            }
+            line[x * 4 + 0] = r;
+            line[x * 4 + 1] = g;
+            line[x * 4 + 2] = b;
+            line[x * 4 + 3] = 255;
+        }
+    }
+    return img;
+}
+
+// 全チャンネルの memcmp 一致。形式変換を挟まないので、出力は RGBA8888 でなければならない。
+bool isByteExact(const QImage &expected, const QImage &actual)
+{
+    if (expected.isNull() || actual.isNull() || expected.size() != actual.size())
+        return false;
+    if (expected.format() != QImage::Format_RGBA8888 || actual.format() != QImage::Format_RGBA8888)
+        return false;
+    const size_t rowBytes = static_cast<size_t>(expected.width()) * 4;
+    for (int y = 0; y < expected.height(); ++y) {
+        if (std::memcmp(expected.constScanLine(y), actual.constScanLine(y), rowBytes) != 0)
+            return false;
+    }
+    return true;
+}
+
+// variant ごとに結果がはっきり異なる n^3 の .cube を書く (R が最も速く変化する並び)。
+bool writeCubeLut(const QString &path, int n, int variant)
+{
+    QByteArray body = "TITLE \"Phase3_" + QByteArray::number(variant) + "\"\n";
+    body += "LUT_3D_SIZE " + QByteArray::number(n) + "\n";
+    for (int bi = 0; bi < n; ++bi) {
+        for (int gi = 0; gi < n; ++gi) {
+            for (int ri = 0; ri < n; ++ri) {
+                const double r = static_cast<double>(ri) / (n - 1);
+                const double g = static_cast<double>(gi) / (n - 1);
+                const double b = static_cast<double>(bi) / (n - 1);
+                double out[3] = {0.0, 0.0, 0.0};
+                switch (variant) {
+                case 0:
+                    out[0] = std::pow(b, 0.8);
+                    out[1] = r * 0.9;
+                    out[2] = 0.5 * g + 0.5 * b * b;
+                    break;
+                case 1:
+                    out[0] = 1.0 - r;
+                    out[1] = 1.0 - g;
+                    out[2] = 1.0 - b;
+                    break;
+                case 2:
+                    out[0] = g;
+                    out[1] = b;
+                    out[2] = r;
+                    break;
+                default:
+                    out[0] = 0.4 * r + 0.1;
+                    out[1] = 0.6 * g * g;
+                    out[2] = 0.3 * b + 0.6;
+                    break;
+                }
+                body += QByteArray::number(out[0], 'f', 6) + " "
+                      + QByteArray::number(out[1], 'f', 6) + " "
+                      + QByteArray::number(out[2], 'f', 6) + "\n";
+            }
+        }
+    }
+    QFile f(path);
+    if (!f.open(QIODevice::WriteOnly))
+        return false;
+    return f.write(body) == body.size();
+}
+
+std::vector<float> toFloatTable(const LutData &lut)
+{
+    std::vector<float> rgb;
+    rgb.reserve(static_cast<size_t>(lut.table.size()) * 3);
+    for (const QVector3D &v : lut.table) {
+        rgb.push_back(v.x());
+        rgb.push_back(v.y());
+        rgb.push_back(v.z());
+    }
+    return rgb;
+}
+
+gpupipe::GpuGradeParams makeGrade()
+{
+    gpupipe::GpuGradeParams gp;
+    gp.raw.enabled = true;
+    gp.raw.exposureEv = 0.4;
+    gp.raw.colorTempK = 6800.0;
+    gp.raw.contrast = 0.2;
+    gp.raw.saturation = 1.2;
+    gp.lift  = {0.04f, 0.0f, 0.02f};
+    gp.gamma = {1.15f, 1.0f, 0.9f};
+    gp.gain  = {1.1f, 1.0f, 0.92f};
+    return gp;
+}
+
+gpupipe::GpuFxParams makeFx(float blur, float sharpen, float vignette)
+{
+    gpupipe::GpuFxParams fx;
+    fx.blurRadius = blur;
+    fx.sharpenAmount = sharpen;
+    fx.vignetteStrength = vignette;
+    fx.vignetteRadius = 0.7f;
+    return fx;
+}
+
+gpupipe::GpuClipChainParams makeChain(bool hasGrade, const gpupipe::GpuGradeParams &grade,
+                                      bool hasFx, const gpupipe::GpuFxParams &fx,
+                                      const QString &cubePath = {})
+{
+    gpupipe::GpuClipChainParams p;
+    p.hasGrade = hasGrade;
+    p.grade = grade;
+    p.hasFx = hasFx;
+    p.fx = fx;
+    p.lutCubePath = cubePath;
+    return p;
+}
+
+gpupipe::GpuClipChainParams makeLutOnlyChain(const QString &cubePath)
+{
+    gpupipe::GpuGradeParams grade;
+    grade.lutIntensity = 1.0f;
+    return makeChain(true, grade, false, gpupipe::GpuFxParams{}, cubePath);
+}
+
+// Timeline (QWidget) 用。QApplication が既にあれば何もしない。戻り値は呼び出し側の関数の
+// 先頭で受けて、他のオブジェクトより後に破棄させる。
+std::unique_ptr<QApplication> makeApplicationIfMissing()
+{
+    static int argc = 1;
+    static char arg0[] = "phase3-gpu-chain";
+    static char *argv[] = {arg0, nullptr};
+    if (QCoreApplication::instance())
+        return nullptr;
+    qputenv("QT_QPA_PLATFORM", "offscreen");
+    return std::make_unique<QApplication>(argc, argv);
+}
+
+bool hasWidgetApplication()
+{
+    return qobject_cast<QApplication *>(QCoreApplication::instance()) != nullptr;
+}
+
+constexpr int kStillSide = 64;
+
+// shape クリップのソースは ARGB32_Premultiplied で ClipStageCache の対象外になるので、
+// 本番経路の検査は PNG を元にしたクリップ (デコード結果は RGBA8888) で行う。
+ClipInfo makeStillClip(const QString &pngPath)
+{
+    ClipInfo clip;
+    clip.filePath = pngPath;
+    clip.inPoint = 0.0;
+    clip.outPoint = 2.0;
+    clip.duration = 2.0;
+    clip.speed = 1.0;
+    return clip;
+}
+
+enum class PipeMode { Off, On, DeviceRemoved };
+
+struct StillRender {
+    QImage image;
+    int gpuFailures = 0;
+    bool broken = false;
+    int cacheEntries = 0; // この 1 回の描画で ClipStageCache に残った数。
+};
+
+// 本番の tlrender::renderFrameAt で先頭フレームを 1 回描画する。前の回のキャッシュや失敗回数が
+// 混ざらないように、毎回 ClipStageCache と circuit breaker を初期化する。
+// GPU 状態の復元は呼び出し側の GpuStateRestorer が行う。
+// clipsByTrack[t] をトラック t (0 = V1) に 1 つずつ置いて描画する。
+StillRender renderStillTracks(const QVector<ClipInfo> &clipsByTrack, PipeMode mode)
+{
+    qputenv(kPipeEnv, mode == PipeMode::Off ? "0" : "1");
+    gpupipe::resetGpuCircuitBreakerForTest();
+    gpupipe::injectGpuDeviceRemovedForTest(mode == PipeMode::DeviceRemoved);
+    gpupipe::ClipStageCache::instance().clear();
+
+    Timeline tl;
+    tl.setProjectOutputConfig(kStillSide, kStillSide, true, 30.0);
+    while (tl.videoTracks().size() < clipsByTrack.size())
+        tl.addVideoTrack(/*recordUndo=*/false);
+    for (int t = 0; t < clipsByTrack.size(); ++t)
+        tl.videoTracks()[t]->addClip(clipsByTrack[t]);
+
+    StillRender r;
+    r.image = tlrender::renderFrameAt(&tl, 0, QSize(kStillSide, kStillSide));
+    r.gpuFailures = gpupipe::gpuConsecutiveFailureCount();
+    r.broken = gpupipe::isGpuCircuitBroken();
+    r.cacheEntries = gpupipe::ClipStageCache::instance().stats().entryCount;
+
+    gpupipe::injectGpuDeviceRemovedForTest(false);
+    playback::SsotDecodeCache::instance().clear(); // 一時ファイルを開いたままにしない。
+    return r;
+}
+
+StillRender renderStill(const ClipInfo &clip, PipeMode mode)
+{
+    return renderStillTracks({clip}, mode);
+}
+
+// GpuSmartRenderCache のゲートが終わるときに、失敗の注入 / breaker / キャッシュを持ち越さない。
+void resetGpuFrameTestState()
+{
+    gpupipe::injectGpuDeviceRemovedForTest(false);
+    gpupipe::resetGpuCircuitBreakerForTest();
+    gpupipe::ClipStageCache::instance().clear();
+    playback::SsotDecodeCache::instance().clear();
+}
+
+enum class Expect { Black, Graded };
+
+// graded を GPU off / on で描画して比べる。素通しや両方 CPU での偽 PASS を防ぐため、
+// グレードなしの描画が source と一致すること、on の回が fallback なし (キャッシュに入る) こと、
+// 失敗を注入すると GPU の失敗が数えられる (renderer が GPU を呼んでいる) ことも確かめる。
+bool checkRendererParity(const char *name, const QImage &source, const ClipInfo &graded,
+                         Expect expect, QString *detail)
+{
+    const StillRender plain = renderStill(makeStillClip(graded.filePath), PipeMode::Off);
+    const StillRender cpu = renderStill(graded, PipeMode::Off);
+    const StillRender gpu = renderStill(graded, PipeMode::On);
+    const StillRender injected = renderStill(graded, PipeMode::DeviceRemoved);
+
+    const ImageDiff decode = compareRgba(source, plain.image);
+    const ImageDiff parity = compareRgba(cpu.image, gpu.image);
+
+    QImage black(source.size(), QImage::Format_RGBA8888);
+    black.fill(QColor(0, 0, 0, 255));
+    const int cpuFromBlack = compareRgba(black, cpu.image).maxRgb;
+    const int gpuFromBlack = compareRgba(black, gpu.image).maxRgb;
+    const bool expected = expect == Expect::Black
+        ? cpuFromBlack <= 2 && gpuFromBlack <= 2
+        : compareRgba(source, cpu.image).maxRgb > 8;
+
+    const bool ok = decode.maxRgb == 0 && decode.maxAlpha == 0
+                 && parity.maxRgb <= 2 && parity.maxAlpha == 0 && expected
+                 && cpu.cacheEntries == 1 && gpu.cacheEntries == 1
+                 && gpu.gpuFailures == 0 && !gpu.broken && injected.gpuFailures > 0;
+    *detail += QStringLiteral(" [%1 decode=%2 diff=%3 a=%4 cpuMax=%5 gpuMax=%6 cache=%7/%8 gpuCalls=%9]")
+                   .arg(QLatin1String(name)).arg(decode.maxRgb).arg(parity.maxRgb)
+                   .arg(parity.maxAlpha).arg(cpuFromBlack).arg(gpuFromBlack)
+                   .arg(cpu.cacheEntries).arg(gpu.cacheEntries).arg(injected.gpuFailures);
+    return ok;
+}
+
+} // namespace
+
+int runGpuChainParitySelftest()
+{
+    const auto ownedApp = makeApplicationIfMissing();
+    GateLog gate;
+    const GpuStateRestorer restore;
+
+    gpupipe::GpuShaderPipeline gpu;
+    gpupipe::GpuShaderPipeline ref; // 逐次実行の参照側。LUT 状態を共有させない。
+    QString initErr;
+    QString refErr;
+    if (!gpu.initialize(true, &initErr) || !ref.initialize(true, &refErr)) {
+        gate("G0_D3D11Init", false, QStringLiteral("err=%1 refErr=%2").arg(initErr, refErr));
+        return gate.finish("gpu-chain-parity");
+    }
+    std::cout << "adapter=" << gpu.adapterName().toStdString() << " warp=" << int(gpu.isWarp()) << "\n";
+
+    QTemporaryDir tmp;
+    const QString cubePath = tmp.path() + QStringLiteral("/parity.cube");
+    if (!tmp.isValid() || !writeCubeLut(cubePath, 17, 0)) {
+        gate("G0_LutFixture", false, QStringLiteral("cube の作成に失敗"));
+        return gate.finish("gpu-chain-parity");
+    }
+    const LutData lut = LutImporter::loadCubeFile(cubePath);
+
+    const QImage src = makeTestImage(256, 144);
+
+    // ── G1: identity は bit-exact ───────────────────────────────────────────
+    {
+        const gpupipe::GpuGradeParams defGrade;
+        const gpupipe::GpuFxParams defFx;
+        bool ok = true;
+        QString detail;
+        auto check = [&](const char *name, const gpupipe::GpuClipChainParams &p) {
+            QString err;
+            const QImage out = gpu.runFullClipChain(src, p, nullptr, &err);
+            const bool exact = isByteExact(src, out);
+            const ImageDiff d = compareRgba(src, out);
+            ok = ok && exact;
+            detail += QStringLiteral("[%1 exact=%2 rgb=%3 a=%4 err=%5]")
+                          .arg(QLatin1String(name)).arg(int(exact)).arg(d.maxRgb).arg(d.maxAlpha).arg(err);
+        };
+        check("stagesOff", makeChain(false, defGrade, false, defFx));
+        check("defaultGradeFx", makeChain(true, defGrade, true, defFx));
+        check("defaultGrade", makeChain(true, defGrade, false, defFx));
+        check("defaultFx", makeChain(false, defGrade, true, defFx));
+        // has* が false の段は、値が非 identity でも適用してはならない。
+        check("disabledStagesIgnored",
+              makeChain(false, makeGrade(), false, makeFx(3.0f, 1.5f, 0.6f)));
+        gate("G1_IdentityBitExact", ok, detail);
+    }
+
+    // ── G2: alpha 保持 ──────────────────────────────────────────────────────
+    {
+        bool ok = true;
+        QString detail;
+        auto check = [&](const char *name, const gpupipe::GpuClipChainParams &p) {
+            QString err;
+            const QImage out = gpu.runFullClipChain(src, p, nullptr, &err);
+            const ImageDiff d = compareRgba(src, out);
+            // maxRgb > 8 は「実際に処理された」ことの確認 (入力の素通しを通さない)。
+            const bool caseOk = !out.isNull() && out.size() == src.size()
+                             && d.maxAlpha == 0 && d.maxRgb > 8;
+            ok = ok && caseOk;
+            detail += QStringLiteral("[%1 a=%2 rgbChange=%3 err=%4]")
+                          .arg(QLatin1String(name)).arg(d.maxAlpha).arg(d.maxRgb).arg(err);
+        };
+        check("gradeOnly", makeChain(true, makeGrade(), false, gpupipe::GpuFxParams{}));
+        check("blurVignette", makeChain(false, {}, true, makeFx(3.0f, 0.0f, 0.6f)));
+        check("sharpenVignette", makeChain(false, {}, true, makeFx(0.0f, 1.5f, 0.6f)));
+        check("gradeAllFx", makeChain(true, makeGrade(), true, makeFx(3.0f, 1.5f, 0.6f)));
+        gate("G2_AlphaPreserved", ok, detail);
+    }
+
+    // ── G3: 1 回のチェーン vs 逐次実行 (B-class parity) ──────────────────────
+    {
+        bool ok = true;
+        QString detail;
+        auto check = [&](const char *name, const gpupipe::GpuFxParams &fx, bool useLut) {
+            gpupipe::GpuGradeParams grade = makeGrade();
+            if (useLut) {
+                grade.lutIntensity = 0.8f;
+                if (!ref.uploadLut3D(lut.size, toFloatTable(lut))) {
+                    ok = false;
+                    detail += QStringLiteral("[%1 ref LUT upload failed]").arg(QLatin1String(name));
+                    return;
+                }
+            }
+            const QImage graded = ref.processGrade(src, grade);
+            const QImage seq = ref.processFx(graded, fx);
+            ref.clearLut3D();
+
+            QString err;
+            const QImage chain = gpu.runFullClipChain(
+                src, makeChain(true, grade, true, fx, useLut ? cubePath : QString()), nullptr, &err);
+            const ImageDiff d = compareRgba(seq, chain);
+            const ImageDiff vsSrc = compareRgba(src, chain);
+            const bool caseOk = !seq.isNull() && !chain.isNull()
+                             && d.maxRgb <= 2 && d.mseRgb <= 1.0 && d.maxAlpha == 0
+                             && vsSrc.maxAlpha == 0 && vsSrc.maxRgb > 8;
+            ok = ok && caseOk;
+            detail += QStringLiteral("[%1 max=%2 mse=%3 a=%4 err=%5]")
+                          .arg(QLatin1String(name)).arg(d.maxRgb).arg(d.mseRgb, 0, 'f', 4)
+                          .arg(vsSrc.maxAlpha).arg(err);
+        };
+        check("blurVignette", makeFx(3.0f, 0.0f, 0.6f), false);
+        check("sharpenVignette", makeFx(0.0f, 1.5f, 0.6f), false);
+        check("allFx", makeFx(3.0f, 1.5f, 0.6f), false);
+        check("lutSharpenVignette", makeFx(0.0f, 1.5f, 0.6f), true);
+        gate("G3_ChainVsSequentialParity", ok, detail);
+    }
+
+    // ── G4: 3D LUT 単体の CPU parity ────────────────────────────────────────
+    {
+        const QImage cpu = LutImporter::applyLut(makeOpaqueCopy(src), lut);
+        QString err;
+        const QImage out = gpu.runFullClipChain(src, makeLutOnlyChain(cubePath), nullptr, &err);
+        const ImageDiff d = compareRgba(cpu, out);
+        const ImageDiff vsSrc = compareRgba(src, out);
+        // 直後の identity 呼び出しに LUT が残留しないこと。
+        const QImage after = gpu.runFullClipChain(
+            src, makeChain(true, {}, false, gpupipe::GpuFxParams{}));
+        const bool noResidue = isByteExact(src, after);
+
+        // 本番 renderFrameAt の GPU on / off parity。
+        gpupipe::setAllowWarpInProductionForTest(gpu.isWarp());
+        const QImage dark = [] {
+            QImage img(kStillSide, kStillSide, QImage::Format_RGBA8888);
+            img.fill(QColor(1, 1, 1, 255));
+            return img;
+        }();
+        const QImage gradient = makeOpaqueCopy(makeTestImage(kStillSide, kStillSide));
+        const QString darkPath = tmp.path() + QStringLiteral("/dark.png");
+        const QString gradientPath = tmp.path() + QStringLiteral("/gradient.png");
+        // チャンネル入れ替えの LUT は傾き 1 なので、LGG の 8bit 丸め差を増幅しない。
+        const QString permutePath = tmp.path() + QStringLiteral("/permute.cube");
+        bool rendererOk = hasWidgetApplication() && dark.save(darkPath, "PNG")
+                       && gradient.save(gradientPath, "PNG") && writeCubeLut(permutePath, 17, 2);
+        QString rendererDetail = QStringLiteral("fixtures=%1").arg(int(rendererOk));
+        if (rendererOk) {
+            // RAW と LGG を融合すると、この暗部は 0 ではなく約 44 になる。
+            ClipInfo rawLgg = makeStillClip(darkPath);
+            rawLgg.cameraRaw.enabled = true;
+            rawLgg.cameraRaw.exposureEv = -1.1;
+            ColorCorrection &darkCc = rawLgg.colorCorrection;
+            darkCc.gammaR = darkCc.gammaG = darkCc.gammaB = 1.0;
+            darkCc.gainR = darkCc.gainG = darkCc.gainB = 1.0;
+            rendererOk = checkRendererParity("rawLggDark", dark, rawLgg, Expect::Black,
+                                             &rendererDetail);
+
+            ClipInfo lgg = makeStillClip(gradientPath);
+            lgg.colorCorrection.liftR = 0.2;
+            lgg.colorCorrection.gammaG = 0.3;
+            lgg.colorCorrection.gainB = -0.25;
+            rendererOk = checkRendererParity("lgg", gradient, lgg, Expect::Graded,
+                                             &rendererDetail) && rendererOk;
+
+            lgg.lutFilePath = permutePath;
+            lgg.lutIntensity = 1.0;
+            rendererOk = checkRendererParity("lggLut", gradient, lgg, Expect::Graded,
+                                             &rendererDetail) && rendererOk;
+        }
+
+        const bool ok = lut.isValid() && !out.isNull() && d.maxRgb <= 1
+                     && vsSrc.maxAlpha == 0 && vsSrc.maxRgb > 8 && noResidue && rendererOk;
+        gate("G4_Lut3DCpuParity", ok,
+             QStringLiteral("maxRgb=%1 alpha=%2 noResidue=%3 err=%4 renderer: %5")
+                 .arg(d.maxRgb).arg(vsSrc.maxAlpha).arg(int(noResidue)).arg(err, rendererDetail));
+    }
+
+    // GaussianBlur / Bloom は G1-G4 と同じく初期化できたアダプタ (WARP を含む) で GPU 成功を要求する。
+    // 共有パイプ経由の try* は G4 と同じく WARP 許可をこのアダプタに合わせ、パイプを有効にして呼ぶ。
+    const QSize hd(1920, 1080);
+
+    // ── G5: GaussianBlur の CPU parity (不透明 / 半透明) ─────────────────────
+    {
+        constexpr double kRadius = 10.0;
+        const VideoEffect effect = VideoEffect::createGaussianBlur(kRadius);
+        const QImage translucent = makeTestImage(hd.width(), hd.height());
+        const QImage opaque = makeOpaqueCopy(translucent);
+        bool ok = true;
+        QString detail;
+        auto check = [&](const char *name, const QImage &input) {
+            QElapsedTimer cpuTimer;
+            cpuTimer.start();
+            const QImage cpu = VideoEffectProcessor::applyEffect(input, effect);
+            const double cpuMs = static_cast<double>(cpuTimer.nsecsElapsed()) / 1e6;
+            double gpuMs = 0.0;
+            QString err;
+            const QImage out = gpu.applyGaussianBlur(input, kRadius, &gpuMs, &err);
+            const ImageDiff d = compareVisibleRgba(cpu, out);
+            const ImageDiff vsSrc = compareRgba(input, out);
+
+            qputenv(kPipeEnv, "1");
+            gpupipe::setAllowWarpInProductionForTest(gpu.isWarp());
+            gpupipe::resetGpuCircuitBreakerForTest();
+            double sharedMs = 0.0;
+            const QImage shared = gpupipe::tryGpuApplyGaussianBlur(input, kRadius, &sharedMs);
+            const bool sharedTransient = gpupipe::lastGpuCallHadTransientFailure();
+            const ImageDiff ds = compareVisibleRgba(cpu, shared);
+
+            const bool pass = !cpu.isNull() && !out.isNull() && !shared.isNull()
+                && out.format() == cpu.format() && shared.format() == cpu.format()
+                && d.maxRgb <= 2 && d.maxAlpha <= 2 && ds.maxRgb <= 2 && ds.maxAlpha <= 2
+                && !sharedTransient && vsSrc.maxRgb > 8;
+            ok = ok && pass;
+            std::cout << "  GaussianBlur " << name << " " << hd.width() << "x" << hd.height()
+                      << " radius=" << kRadius << " cpuMs=" << cpuMs << " gpuMs=" << gpuMs
+                      << " sharedGpuMs=" << sharedMs << "\n";
+            detail += QStringLiteral("%1: maxRgb=%2 a=%3 mse=%4 shared=%5/%6 fmt=%7/%8 err=%9; ")
+                          .arg(QLatin1String(name)).arg(d.maxRgb).arg(d.maxAlpha)
+                          .arg(d.mseRgb, 0, 'f', 4).arg(ds.maxRgb).arg(ds.maxAlpha)
+                          .arg(int(cpu.format())).arg(int(out.format())).arg(err);
+        };
+        check("opaque", opaque);
+        check("translucent", translucent);
+
+        // 透明 (alpha 0) 画素の rgb parity。不透明ブロックの隣の alpha 0 画素は、出力 alpha が 0 に
+        // 丸まっても CPU が rgb を残すので、出力 alpha に関係なく入力 alpha 0 の全画素で rgb を比べる。
+        const QImage edges = [] {
+            QImage img(256, 144, QImage::Format_RGBA8888);
+            for (int y = 0; y < img.height(); ++y) {
+                uchar *line = img.scanLine(y);
+                for (int x = 0; x < img.width(); ++x) {
+                    const bool solid = (x / 12 + y / 12) % 3 == 0;
+                    line[x * 4 + 0] = solid ? static_cast<uchar>(40 + x % 200) : 37;
+                    line[x * 4 + 1] = solid ? static_cast<uchar>(220 - y % 150) : 200;
+                    line[x * 4 + 2] = solid ? static_cast<uchar>((x * 7 + y * 3) % 256) : 90;
+                    line[x * 4 + 3] = solid ? 255 : 0;
+                }
+            }
+            return img;
+        }();
+        for (const double r : {0.5, 1.0, 3.0}) {
+            const QImage cpu = VideoEffectProcessor::applyEffect(edges, VideoEffect::createGaussianBlur(r));
+            QString err;
+            const QImage out = gpu.applyGaussianBlur(edges, r, nullptr, &err);
+            const ImageDiff dv = compareVisibleRgba(cpu, out);
+            int transparentMaxRgb = 999;
+            qint64 transparentKeptRgb = 0; // CPU が alpha 0 のまま rgb を残した画素数 (診断用)
+            if (!cpu.isNull() && !out.isNull() && cpu.size() == out.size()) {
+                transparentMaxRgb = 0;
+                const QImage ic = cpu.convertToFormat(QImage::Format_RGBA8888);
+                const QImage ig = out.convertToFormat(QImage::Format_RGBA8888);
+                for (int y = 0; y < edges.height(); ++y) {
+                    const uchar *ls = edges.constScanLine(y);
+                    const uchar *lc = ic.constScanLine(y);
+                    const uchar *lg = ig.constScanLine(y);
+                    for (int x = 0; x < edges.width(); ++x) {
+                        if (ls[x * 4 + 3] != 0)
+                            continue;
+                        if (lc[x * 4 + 3] == 0 && (lc[x * 4] | lc[x * 4 + 1] | lc[x * 4 + 2]) != 0)
+                            ++transparentKeptRgb;
+                        for (int c = 0; c < 3; ++c)
+                            transparentMaxRgb = std::max(transparentMaxRgb,
+                                                         std::abs(int(lc[x * 4 + c]) - int(lg[x * 4 + c])));
+                    }
+                }
+            }
+            const bool pass = !out.isNull() && transparentMaxRgb <= 2 && dv.maxRgb <= 2 && dv.maxAlpha <= 2;
+            ok = ok && pass;
+            detail += QStringLiteral("transparentEdges r=%1: rgb=%2 kept=%3 visible=%4/%5 err=%6; ")
+                          .arg(r).arg(transparentMaxRgb).arg(transparentKeptRgb)
+                          .arg(dv.maxRgb).arg(dv.maxAlpha).arg(err);
+        }
+
+        // sigma < 0.5 は float の重みがアンダーフローするので決定的に辞退する
+        // (null を返し、一過性フラグも遮断器も触らない)。非有限の半径も同じ。
+        qputenv(kPipeEnv, "1");
+        gpupipe::setAllowWarpInProductionForTest(gpu.isWarp());
+        auto checkDecline = [&](const char *name, double r) {
+            gpupipe::resetGpuCircuitBreakerForTest();
+            const QImage direct = gpu.applyGaussianBlur(edges, r);
+            const QImage shared = gpupipe::tryGpuApplyGaussianBlur(edges, r);
+            const bool transient = gpupipe::lastGpuCallHadTransientFailure();
+            const int failures = gpupipe::gpuConsecutiveFailureCount();
+            const bool broken = gpupipe::isGpuCircuitBroken();
+            const bool pass = direct.isNull() && shared.isNull() && !transient && failures == 0 && !broken;
+            ok = ok && pass;
+            detail += QStringLiteral("decline %1: direct=%2 shared=%3 transient=%4 failures=%5 broken=%6; ")
+                          .arg(QLatin1String(name)).arg(int(direct.isNull())).arg(int(shared.isNull()))
+                          .arg(int(transient)).arg(failures).arg(int(broken));
+        };
+        checkDecline("sigma0.05", 0.05);
+        checkDecline("sigma0.49", 0.49);
+        checkDecline("nan", std::nan(""));
+        checkDecline("inf", std::numeric_limits<double>::infinity());
+        checkDecline("-inf", -std::numeric_limits<double>::infinity());
+
+        // 過大な半径: GaussianBlur は CPU と同じく sigma 50 に丸めて処理する (辞退ではない)。
+        // FX の blurRadius は float のまま 20 に丸めてから int 化する (巨大値の int キャストで UB にしない)。
+        // 非有限の blurRadius はぼかしなし (blurRadius = 0 と同じ出力)。
+        {
+            gpupipe::resetGpuCircuitBreakerForTest();
+            const QImage huge = gpupipe::tryGpuApplyGaussianBlur(edges, 1e30);
+            const bool hugeTransient = gpupipe::lastGpuCallHadTransientFailure();
+            const QImage cap = gpu.applyGaussianBlur(edges, 50.0);
+            const ImageDiff dh = compareRgba(cap, huge);
+            const bool hugeOk = !huge.isNull() && !hugeTransient && dh.maxRgb == 0 && dh.maxAlpha == 0;
+
+            auto fxChain = [&](float blur) {
+                return gpu.runFullClipChain(edges, makeChain(false, {}, true, makeFx(blur, 0.0f, 0.6f)));
+            };
+            const QImage fxCap = fxChain(20.0f);
+            const QImage fxNone = fxChain(0.0f);
+            const bool fxHugeOk = !fxCap.isNull() && isByteExact(fxCap, fxChain(1e30f))
+                               && isByteExact(fxCap, fxChain(std::numeric_limits<float>::max()));
+            const bool fxNonFiniteOk = !fxNone.isNull()
+                && isByteExact(fxNone, fxChain(std::numeric_limits<float>::infinity()))
+                && isByteExact(fxNone, fxChain(std::nanf("")));
+            ok = ok && hugeOk && fxHugeOk && fxNonFiniteOk;
+            detail += QStringLiteral("oversized: gauss=%1 (rgb=%2 transient=%3) fxClamp=%4 fxNonFinite=%5; ")
+                          .arg(int(hugeOk)).arg(dh.maxRgb).arg(int(hugeTransient))
+                          .arg(int(fxHugeOk)).arg(int(fxNonFiniteOk));
+        }
+        gate("G5_GaussianBlurCpuParity", ok, detail);
+    }
+
+    // ── G6: Bloom の CPU parity ──────────────────────────────────────────────
+    {
+        constexpr double kThreshold = 180.0;
+        constexpr double kRadius = 12.0;
+        constexpr double kIntensity = 1.2;
+        const VideoEffect effect = VideoEffect::createBloom(kThreshold, kRadius, kIntensity);
+        const QImage input = makeBloomTestImage(hd.width(), hd.height());
+
+        QElapsedTimer cpuTimer;
+        cpuTimer.start();
+        const QImage cpu = VideoEffectProcessor::applyEffect(input, effect);
+        const double cpuMs = static_cast<double>(cpuTimer.nsecsElapsed()) / 1e6;
+        double gpuMs = 0.0;
+        QString err;
+        const QImage out = gpu.applyBloom(input, kThreshold, kRadius, kIntensity, &gpuMs, &err);
+        const ImageDiff d = compareVisibleRgba(cpu, out);
+        const ImageDiff vsSrc = compareRgba(input, out);
+
+        qputenv(kPipeEnv, "1");
+        gpupipe::setAllowWarpInProductionForTest(gpu.isWarp());
+        gpupipe::resetGpuCircuitBreakerForTest();
+        double sharedMs = 0.0;
+        const QImage shared = gpupipe::tryGpuApplyBloom(input, kThreshold, kRadius, kIntensity, &sharedMs);
+        const bool sharedTransient = gpupipe::lastGpuCallHadTransientFailure();
+        const ImageDiff ds = compareVisibleRgba(cpu, shared);
+
+        std::cout << "  Bloom " << hd.width() << "x" << hd.height() << " threshold=" << kThreshold
+                  << " radius=" << kRadius << " intensity=" << kIntensity << " cpuMs=" << cpuMs
+                  << " gpuMs=" << gpuMs << " sharedGpuMs=" << sharedMs << "\n";
+        bool ok = !cpu.isNull() && !out.isNull() && !shared.isNull()
+            && out.format() == cpu.format() && shared.format() == cpu.format()
+            && d.maxRgb <= 2 && d.maxAlpha == 0 && ds.maxRgb <= 2 && ds.maxAlpha == 0
+            && !sharedTransient && vsSrc.maxRgb > 8;
+        QString detail = QStringLiteral("maxRgb=%1 a=%2 mse=%3 shared=%4/%5 fmt=%6/%7 vsSrc=%8 err=%9; ")
+                             .arg(d.maxRgb).arg(d.maxAlpha).arg(d.mseRgb, 0, 'f', 4)
+                             .arg(ds.maxRgb).arg(ds.maxAlpha).arg(int(cpu.format())).arg(int(out.format()))
+                             .arg(vsSrc.maxRgb).arg(err);
+
+        // 半透明 (0 < alpha < 255) と完全透明 (alpha 0) を含む入力。alpha 0 同士の rgb は見えないので
+        // compareVisibleRgba で除外し、alpha は全画素で一致を要求する。
+        static constexpr uchar kBloomAlpha[4] = {255, 128, 0, 200};
+        QImage translucent = input.copy();
+        for (int y = 0; y < translucent.height(); ++y) {
+            uchar *line = translucent.scanLine(y);
+            for (int x = 0; x < translucent.width(); ++x)
+                line[x * 4 + 3] = kBloomAlpha[((x / 40) + (y / 30)) % 4];
+        }
+        {
+            QElapsedTimer translucentTimer;
+            translucentTimer.start();
+            const QImage tCpu = VideoEffectProcessor::applyEffect(translucent, effect);
+            const double tCpuMs = static_cast<double>(translucentTimer.nsecsElapsed()) / 1e6;
+            double tGpuMs = 0.0;
+            QString tErr;
+            const QImage tOut = gpu.applyBloom(translucent, kThreshold, kRadius, kIntensity, &tGpuMs, &tErr);
+            const ImageDiff td = compareVisibleRgba(tCpu, tOut);
+            gpupipe::resetGpuCircuitBreakerForTest();
+            const QImage tShared = gpupipe::tryGpuApplyBloom(translucent, kThreshold, kRadius, kIntensity);
+            const bool tTransient = gpupipe::lastGpuCallHadTransientFailure();
+            const ImageDiff tds = compareVisibleRgba(tCpu, tShared);
+            std::cout << "  Bloom translucent " << hd.width() << "x" << hd.height()
+                      << " cpuMs=" << tCpuMs << " gpuMs=" << tGpuMs << "\n";
+            const bool tOk = !tCpu.isNull() && !tOut.isNull() && !tShared.isNull()
+                && td.maxRgb <= 1 && td.maxAlpha == 0 && tds.maxRgb <= 1 && tds.maxAlpha == 0
+                && !tTransient;
+            ok = ok && tOk;
+            detail += QStringLiteral("translucent: maxRgb=%1 a=%2 shared=%3/%4 err=%5; ")
+                          .arg(td.maxRgb).arg(td.maxAlpha).arg(tds.maxRgb).arg(tds.maxAlpha).arg(tErr);
+        }
+
+        // 閾値の増幅の回帰。どちらも GPU パイプ on の結果が純 CPU と完全一致すること。
+        // Bloom -> Bloom: 1 段目の intensity を float32 にすると 127 が 128 になり、2 段目の閾値
+        // 127.5 を越える。1 段目は後ろに有効な Bloom があるので CPU。
+        {
+            ClipInfo bloomBloom;
+            bloomBloom.isAdjustment = true;
+            bloomBloom.inPoint = 0.0;
+            bloomBloom.outPoint = 2.0;
+            bloomBloom.duration = 2.0;
+            bloomBloom.effects = { VideoEffect::createBloom(0.0, 0.0, 0.7499999999),
+                                   VideoEffect::createBloom(127.5, 0.0, 1.0) };
+            QImage gray(kStillSide, kStillSide, QImage::Format_RGBA8888);
+            gray.fill(QColor(85, 85, 85, 255));
+            const tlrender::EchoFrameProvider none = [](double, double) { return QImage(); };
+            qputenv(kPipeEnv, "0");
+            const QImage bbCpu = tlrender::applyClipFxPackWithEcho(gray, bloomBloom, 1.0, 1.0, none);
+            qputenv(kPipeEnv, "1");
+            gpupipe::setAllowWarpInProductionForTest(gpu.isWarp());
+            gpupipe::resetGpuCircuitBreakerForTest();
+            const QImage bbGpu = tlrender::applyClipFxPackWithEcho(gray, bloomBloom, 1.0, 1.0, none);
+            const bool bbTransient = gpupipe::lastGpuCallHadTransientFailure();
+            const int bbFailures = gpupipe::gpuConsecutiveFailureCount();
+            const ImageDiff bb = compareRgba(bbCpu, bbGpu);
+            const bool bbOk = !bbCpu.isNull() && !bbGpu.isNull() && bb.maxRgb == 0
+                && bb.maxAlpha == 0 && !bbTransient && bbFailures == 0;
+            ok = ok && bbOk;
+            detail += QStringLiteral("Bloom->Bloom: maxRgb=%1 a=%2 transient=%3 failures=%4; ")
+                          .arg(bb.maxRgb).arg(bb.maxAlpha).arg(int(bbTransient)).arg(bbFailures);
+        }
+        // LGG -> Bloom: 灰 115 + lift 0.1 は CPU が 127、GPU LGG が 128。本番 renderFrameAt で確かめる。
+        {
+            QImage gray(kStillSide, kStillSide, QImage::Format_RGBA8888);
+            gray.fill(QColor(115, 115, 115, 255));
+            const QString grayPath = tmp.path() + QStringLiteral("/gray115.png");
+            const bool saved = hasWidgetApplication() && gray.save(grayPath, "PNG");
+            bool lbOk = saved;
+            ImageDiff lb;
+            int lbFailures = 0;
+            if (saved) {
+                gpupipe::setAllowWarpInProductionForTest(gpu.isWarp());
+                ClipInfo lggBloom = makeStillClip(grayPath);
+                lggBloom.colorCorrection.liftR = 0.1;
+                lggBloom.colorCorrection.liftG = 0.1;
+                lggBloom.colorCorrection.liftB = 0.1;
+                lggBloom.effects = { VideoEffect::createBloom(127.5, 0.0, 1.0) };
+                const StillRender lbCpu = renderStill(lggBloom, PipeMode::Off);
+                const StillRender lbGpu = renderStill(lggBloom, PipeMode::On);
+                lb = compareRgba(lbCpu.image, lbGpu.image);
+                lbFailures = lbGpu.gpuFailures;
+                lbOk = !lbCpu.image.isNull() && !lbGpu.image.isNull() && lb.maxRgb == 0
+                    && lb.maxAlpha == 0 && lbFailures == 0 && !lbGpu.broken;
+            }
+            ok = ok && lbOk;
+            detail += QStringLiteral("LGG->Bloom: fixture=%1 maxRgb=%2 a=%3 failures=%4; ")
+                          .arg(int(saved)).arg(lb.maxRgb).arg(lb.maxAlpha).arg(lbFailures);
+        }
+        // LGG -> Exposure(+4): 灰 3 + lift 0.1 + gain -1 は LGG 後が 3.9375 (CPU 3 / GPU LGG 4 の
+        // ±1 LSB) で、Exposure +4 (16 倍) が飽和させずに 48 / 64 へ増幅する。閾値系以外の
+        // エフェクトでも LGG が CPU に回ることを本番 renderFrameAt で確かめる。
+        {
+            QImage gray(kStillSide, kStillSide, QImage::Format_RGBA8888);
+            gray.fill(QColor(3, 3, 3, 255));
+            const QString grayPath = tmp.path() + QStringLiteral("/gray3.png");
+            const bool saved = hasWidgetApplication() && gray.save(grayPath, "PNG");
+            bool leOk = saved;
+            ImageDiff le;
+            int leFailures = 0;
+            if (saved) {
+                gpupipe::setAllowWarpInProductionForTest(gpu.isWarp());
+                ClipInfo lggExposure = makeStillClip(grayPath);
+                lggExposure.colorCorrection.liftR = 0.1;
+                lggExposure.colorCorrection.liftG = 0.1;
+                lggExposure.colorCorrection.liftB = 0.1;
+                lggExposure.colorCorrection.gainR = -1.0;
+                lggExposure.colorCorrection.gainG = -1.0;
+                lggExposure.colorCorrection.gainB = -1.0;
+                lggExposure.effects = { VideoEffect::createExposure(4.0) };
+                const StillRender leCpu = renderStill(lggExposure, PipeMode::Off);
+                const StillRender leGpu = renderStill(lggExposure, PipeMode::On);
+                le = compareRgba(leCpu.image, leGpu.image);
+                leFailures = leGpu.gpuFailures;
+                leOk = !leCpu.image.isNull() && !leGpu.image.isNull() && le.maxRgb == 0
+                    && le.maxAlpha == 0 && leFailures == 0 && !leGpu.broken;
+            }
+            ok = ok && leOk;
+            detail += QStringLiteral("LGG->Exposure: fixture=%1 maxRgb=%2 a=%3 failures=%4; ")
+                          .arg(int(saved)).arg(le.maxRgb).arg(le.maxAlpha).arg(leFailures);
+        }
+        // 調整クリップをまたぐ Bloom -> Bloom (Astra r4): 不透明な灰 85 を V3 に置き、renderFrameAt が
+        // 上のトラックから V1 へ掛ける順で V2 = Bloom(0, 0, 0.7499999999)、V1 = Bloom(127.5, 0, 1) の
+        // 調整クリップを重ねる。1 段目は後ろに調整クリップが控えるので CPU に回り、純 CPU と完全一致
+        // (以前は CPU 127 / GPU 192)。最後の調整クリップは GPU を使う (失敗の注入で GPU 失敗が数えられる)。
+        // 単独の Bloom 調整クリップも GPU で純 CPU に一致する (2 段目は 127 が閾値 127.5 未満で素通し)。
+        {
+            QImage gray(kStillSide, kStillSide, QImage::Format_RGBA8888);
+            gray.fill(QColor(85, 85, 85, 255));
+            const QString grayPath = tmp.path() + QStringLiteral("/gray85.png");
+            const bool saved = hasWidgetApplication() && gray.save(grayPath, "PNG");
+            const auto makeAdjustment = [](const VideoEffect &bloom) {
+                ClipInfo adjustment;
+                adjustment.isAdjustment = true;
+                adjustment.inPoint = 0.0;
+                adjustment.outPoint = 2.0;
+                adjustment.duration = 2.0;
+                adjustment.speed = 1.0;
+                adjustment.effects = { bloom };
+                return adjustment;
+            };
+            bool aaOk = saved;
+            bool singleOk = saved;
+            ImageDiff aa, single;
+            int aaFailures = 0, aaInjected = 0, singleFailures = 0, singleInjected = 0;
+            if (saved) {
+                gpupipe::setAllowWarpInProductionForTest(gpu.isWarp());
+                const ClipInfo grayClip = makeStillClip(grayPath);
+                const QVector<ClipInfo> stack = {
+                    makeAdjustment(VideoEffect::createBloom(127.5, 0.0, 1.0)),          // V1: 2 段目
+                    makeAdjustment(VideoEffect::createBloom(0.0, 0.0, 0.7499999999)),   // V2: 1 段目
+                    grayClip };                                                         // V3: 灰 85
+                const StillRender aaCpu = renderStillTracks(stack, PipeMode::Off);
+                const StillRender aaGpu = renderStillTracks(stack, PipeMode::On);
+                const StillRender aaInj = renderStillTracks(stack, PipeMode::DeviceRemoved);
+                aa = compareRgba(aaCpu.image, aaGpu.image);
+                aaFailures = aaGpu.gpuFailures;
+                aaInjected = aaInj.gpuFailures;
+                aaOk = !aaCpu.image.isNull() && !aaGpu.image.isNull() && aa.maxRgb == 0
+                    && aa.maxAlpha == 0 && aaFailures == 0 && !aaGpu.broken && aaInjected > 0;
+
+                const QVector<ClipInfo> one = {
+                    makeAdjustment(VideoEffect::createBloom(127.5, 0.0, 1.0)), grayClip };
+                const StillRender oneCpu = renderStillTracks(one, PipeMode::Off);
+                const StillRender oneGpu = renderStillTracks(one, PipeMode::On);
+                const StillRender oneInj = renderStillTracks(one, PipeMode::DeviceRemoved);
+                single = compareRgba(oneCpu.image, oneGpu.image);
+                singleFailures = oneGpu.gpuFailures;
+                singleInjected = oneInj.gpuFailures;
+                singleOk = !oneCpu.image.isNull() && !oneGpu.image.isNull() && single.maxRgb == 0
+                    && single.maxAlpha == 0 && singleFailures == 0 && !oneGpu.broken
+                    && singleInjected > 0;
+            }
+            ok = ok && aaOk && singleOk;
+            detail += QStringLiteral("Adj->Adj: fixture=%1 maxRgb=%2 a=%3 failures=%4 finalGpu=%5; ")
+                          .arg(int(saved)).arg(aa.maxRgb).arg(aa.maxAlpha).arg(aaFailures).arg(aaInjected);
+            detail += QStringLiteral("Adj single: maxRgb=%1 a=%2 failures=%3 gpu=%4; ")
+                          .arg(single.maxRgb).arg(single.maxAlpha).arg(singleFailures).arg(singleInjected);
+        }
+
+        // GaussianBlur -> Bloom を本番の applyClipFxPack (調整レイヤーの applyClipFxPackWithEcho は
+        // applyClipFxPack をそのまま呼ぶ) に通し、GPU パイプ off (純 CPU) の結果と比べる。後ろに有効な
+        // Bloom があるので GaussianBlur は CPU、Bloom だけが GPU になり、閾値で ±1 LSB が増幅されない。
+        // 不透明 (通常ループ) と半透明 (alpha carry ループ) の両方を通す。
+        ClipInfo chainClip;
+        chainClip.isAdjustment = true;
+        chainClip.inPoint = 0.0;
+        chainClip.outPoint = 2.0;
+        chainClip.duration = 2.0;
+        chainClip.effects = { VideoEffect::createGaussianBlur(3.0), effect };
+        const tlrender::EchoFrameProvider noEcho = [](double, double) { return QImage(); };
+        auto checkChain = [&](const char *name, const QImage &chainInput) {
+            qputenv(kPipeEnv, "0");
+            QElapsedTimer chainTimer;
+            chainTimer.start();
+            const QImage chainCpu = tlrender::applyClipFxPackWithEcho(chainInput, chainClip, 1.0, 1.0, noEcho);
+            const double chainCpuMs = static_cast<double>(chainTimer.nsecsElapsed()) / 1e6;
+            qputenv(kPipeEnv, "1");
+            gpupipe::setAllowWarpInProductionForTest(gpu.isWarp());
+            gpupipe::resetGpuCircuitBreakerForTest();
+            chainTimer.restart();
+            const QImage chainGpu = tlrender::applyClipFxPackWithEcho(chainInput, chainClip, 1.0, 1.0, noEcho);
+            const double chainGpuMs = static_cast<double>(chainTimer.nsecsElapsed()) / 1e6;
+            const bool chainTransient = gpupipe::lastGpuCallHadTransientFailure();
+            const int chainFailures = gpupipe::gpuConsecutiveFailureCount();
+            const ImageDiff dc = compareVisibleRgba(chainCpu, chainGpu);
+            const ImageDiff dcSrc = compareRgba(chainInput, chainGpu);
+            std::cout << "  GaussianBlur->Bloom (applyClipFxPack) " << name << " " << hd.width() << "x"
+                      << hd.height() << " cpuMs=" << chainCpuMs << " gpuMs=" << chainGpuMs << "\n";
+            const bool chainOk = !chainCpu.isNull() && !chainGpu.isNull()
+                && dc.maxRgb <= 1 && dc.maxAlpha == 0 && !chainTransient && chainFailures == 0
+                && dcSrc.maxRgb > 8;
+            ok = ok && chainOk;
+            detail += QStringLiteral("chain %1: maxRgb=%2 a=%3 transient=%4 failures=%5 vsSrc=%6; ")
+                          .arg(QLatin1String(name)).arg(dc.maxRgb).arg(dc.maxAlpha)
+                          .arg(int(chainTransient)).arg(chainFailures).arg(dcSrc.maxRgb);
+        };
+        checkChain("opaque", input);
+        checkChain("translucent", translucent);
+        gate("G6_BloomCpuParity", ok, detail);
+    }
+
+    return gate.finish("gpu-chain-parity");
+}
+
+int runGpuFallbackRobustnessSelftest()
+{
+    const auto ownedApp = makeApplicationIfMissing();
+    GateLog gate;
+
+    // 何かを変更する前に既定値を読む。
+    const bool defaultAllowWarp = gpupipe::allowWarpInProductionForTest();
+    const GpuStateRestorer restore;
+    qputenv(kPipeEnv, "1");
+    gpupipe::injectGpuDeviceRemovedForTest(false);
+    gpupipe::resetGpuCircuitBreakerForTest();
+
+    gpupipe::GpuShaderPipeline probe;
+    QString initErr;
+    if (!probe.initialize(true, &initErr)) {
+        gate("G0_D3D11Init", false, initErr);
+        return gate.finish("gpu-fallback-robustness");
+    }
+    const bool warpOnly = probe.isWarp();
+    std::cout << "adapter=" << probe.adapterName().toStdString() << " warp=" << int(warpOnly) << "\n";
+
+    QTemporaryDir tmp;
+    const QString cubePath = tmp.path() + QStringLiteral("/robust.cube");
+    if (!tmp.isValid() || !writeCubeLut(cubePath, 9, 0)) {
+        gate("G0_LutFixture", false, QStringLiteral("cube の作成に失敗"));
+        return gate.finish("gpu-fallback-robustness");
+    }
+
+    // WARP しかない CI でも GPU 経路の失敗処理を検証できるようにする。
+    gpupipe::setAllowWarpInProductionForTest(warpOnly);
+
+    const QImage src = makeTestImage(256, 144);
+    gpupipe::GpuGradeParams grade = makeGrade();
+    grade.lutIntensity = 0.8f; // device 再生成後の LUT 再アップロードも通す。
+    const gpupipe::GpuFxParams fx = makeFx(0.0f, 1.5f, 0.6f);
+    const gpupipe::GpuClipChainParams params = makeChain(true, grade, true, fx, cubePath);
+
+    auto run = [&]() { return gpupipe::tryGpuRunFullClipChain(src, params); };
+    const QImage baseline = run();
+    auto matchesBaseline = [&](const QImage &img) {
+        const ImageDiff d = compareRgba(baseline, img);
+        return d.maxRgb <= 2 && d.maxAlpha == 0;
+    };
+    auto injectedFailure = [&]() {
+        gpupipe::injectGpuDeviceRemovedForTest(true);
+        return run().isNull();
+    };
+
+    // ── G1: RGBA64 は静かに辞退する ─────────────────────────────────────────
+    {
+        bool declined = true;
+        const QImage::Format formats[] = {QImage::Format_RGBA64, QImage::Format_RGBA64_Premultiplied};
+        for (const QImage::Format format : formats) {
+            QImage deep(64, 36, format);
+            deep.fill(QColor(128, 96, 64, 255));
+            // breaker の閾値 (3) を超える回数を呼んでも失敗に数えないこと。
+            for (int i = 0; i < 4; ++i) {
+                declined = declined && gpupipe::tryGpuRunFullClipChain(deep, params).isNull();
+                declined = declined && gpupipe::tryGpuApplyFx(deep, fx).isNull();
+            }
+        }
+        const int count = gpupipe::gpuConsecutiveFailureCount();
+        const bool broken = gpupipe::isGpuCircuitBroken();
+        const bool ok = !baseline.isNull() && declined && count == 0 && !broken && !run().isNull();
+        gate("G1_Rgba64DeclinesWithoutTrip", ok,
+             QStringLiteral("baselineOk=%1 declined=%2 failures=%3 broken=%4")
+                 .arg(int(!baseline.isNull())).arg(int(declined)).arg(count).arg(int(broken)));
+    }
+
+    // ── G2: 過大サイズ / 空画像 ─────────────────────────────────────────────
+    {
+        const bool emptyOk = gpupipe::tryGpuRunFullClipChain(QImage(), params).isNull()
+                          && probe.runFullClipChain(QImage(), params).isNull();
+        bool oversizedOk = true;
+        const QSize sizes[] = {QSize(16385, 16), QSize(16, 16385), QSize(16384, 16384)};
+        for (const QSize &size : sizes) {
+            QImage oversized(size, QImage::Format_RGBA8888);
+            if (!oversized.isNull())
+                oversized.fill(0u);
+            oversizedOk = oversizedOk && gpupipe::tryGpuRunFullClipChain(oversized, params).isNull();
+        }
+        gpupipe::resetGpuCircuitBreakerForTest();
+        const bool stillUsable = matchesBaseline(run());
+        gate("G2_OversizedAndEmptyDecline", emptyOk && oversizedOk && stillUsable,
+             QStringLiteral("empty=%1 oversized=%2 usableAfter=%3")
+                 .arg(int(emptyOk)).arg(int(oversizedOk)).arg(int(stillUsable)));
+    }
+
+    // ── G3: device removed の注入 ───────────────────────────────────────────
+    {
+        gpupipe::resetGpuCircuitBreakerForTest();
+        const int before = gpupipe::gpuConsecutiveFailureCount();
+        const bool failedSoft = injectedFailure();
+        const int after = gpupipe::gpuConsecutiveFailureCount();
+        const bool notBroken = !gpupipe::isGpuCircuitBroken();
+        gpupipe::injectGpuDeviceRemovedForTest(false);
+        const bool recovered = matchesBaseline(run());
+        const int afterSuccess = gpupipe::gpuConsecutiveFailureCount();
+
+        // 本番 renderFrameAt: CPU fallback のフレームを GPU キーでキャッシュしない。
+        // LUT を付けないので失敗は 1 回で、breaker の状態変化が保存を止めることはない。
+        const QString stillPath = tmp.path() + QStringLiteral("/fallback.png");
+        const bool saved = makeOpaqueCopy(makeTestImage(kStillSide, kStillSide))
+                               .save(stillPath, "PNG");
+        bool stageOk = hasWidgetApplication() && saved;
+        QString stageDetail = QStringLiteral("fixtures=%1").arg(int(stageOk));
+        if (stageOk) {
+            ClipInfo lgg = makeStillClip(stillPath);
+            lgg.colorCorrection.liftR = 0.2;
+            ClipInfo raw = makeStillClip(stillPath);
+            raw.cameraRaw.enabled = true;
+            raw.cameraRaw.exposureEv = 0.8;
+            const std::pair<const char *, const ClipInfo *> cases[] = {{"lgg", &lgg}, {"raw", &raw}};
+            for (const auto &[name, clip] : cases) {
+                // 対照: 成功した回はキャッシュに入る (対象外のクリップでの偽 PASS を防ぐ)。
+                const StillRender healthy = renderStill(*clip, PipeMode::On);
+                const StillRender failed = renderStill(*clip, PipeMode::DeviceRemoved);
+                const bool caseOk = !healthy.image.isNull() && healthy.cacheEntries == 1
+                                 && healthy.gpuFailures == 0 && !failed.image.isNull()
+                                 && failed.gpuFailures > 0 && !failed.broken
+                                 && failed.cacheEntries == 0;
+                stageOk = stageOk && caseOk;
+                stageDetail += QStringLiteral(" [%1 cached=%2 failures=%3 cachedAfterFailure=%4]")
+                                   .arg(QLatin1String(name)).arg(healthy.cacheEntries)
+                                   .arg(failed.gpuFailures).arg(failed.cacheEntries);
+            }
+            gpupipe::resetGpuCircuitBreakerForTest();
+        }
+
+        const bool ok = before == 0 && failedSoft && after == 1 && notBroken
+                     && recovered && afterSuccess == 0 && stageOk;
+        gate("G3_DeviceRemovedFallback", ok,
+             QStringLiteral("before=%1 null=%2 after=%3 notBroken=%4 recovered=%5 afterSuccess=%6 stage: %7")
+                 .arg(before).arg(int(failedSoft)).arg(after).arg(int(notBroken))
+                 .arg(int(recovered)).arg(afterSuccess).arg(stageDetail));
+    }
+
+    // G3b / G4b 共通の fixture: 有効な .cube を付けた静止画クリップ (RAW は既定) と、その CPU 出力。
+    const QImage lutSource = makeOpaqueCopy(makeTestImage(kStillSide, kStillSide));
+    const QString lutStillPath = tmp.path() + QStringLiteral("/lut-still.png");
+    const bool lutStillSaved = lutSource.save(lutStillPath, "PNG");
+    ClipInfo lutClip = makeStillClip(lutStillPath);
+    lutClip.lutFilePath = cubePath;
+    lutClip.lutIntensity = 1.0;
+    QImage lutCpu;
+    if (hasWidgetApplication() && lutStillSaved) {
+        lutCpu = renderStill(lutClip, PipeMode::Off).image;
+        qputenv(kPipeEnv, "1"); // renderStill(Off) が "0" にするので戻す。
+    }
+    // LUT が実際に掛かっていなければ (素通し)、以降の比較は意味を持たない。
+    const bool lutFixtureOk = !lutCpu.isNull() && compareRgba(lutSource, lutCpu).maxRgb > 8;
+    auto matchesLutCpu = [&](const QImage &img) {
+        const ImageDiff d = compareRgba(lutCpu, img);
+        return d.maxRgb == 0 && d.maxAlpha == 0;
+    };
+
+    // ── G3b: 一時的な GPU 失敗のフレームは LRU に残さない ───────────────────
+    {
+        bool ok = lutFixtureOk;
+        QString detail = QStringLiteral("fixtures=%1").arg(int(lutFixtureOk));
+        if (ok) {
+            resetGpuFrameTestState();
+            Timeline tl;
+            tl.setProjectOutputConfig(kStillSide, kStillSide, true, 30.0);
+            tl.videoTracks().first()->addClip(lutClip);
+            gpupipe::GpuSmartRenderCache cache;
+
+            gpupipe::injectGpuDeviceRemovedForTest(true);
+            const QImage failed = cache.renderOrFetch(&tl, 0, QSize(kStillSide, kStillSide));
+            const int failures = gpupipe::gpuConsecutiveFailureCount();
+            const bool broken = gpupipe::isGpuCircuitBroken();
+            const int entriesAfterFailure = cache.stats().entryCount;
+
+            // 対照: 成功した回は入る (空キーなど、そもそも保存しないフレームでの偽 PASS を防ぐ)。
+            gpupipe::injectGpuDeviceRemovedForTest(false);
+            gpupipe::resetGpuCircuitBreakerForTest();
+            gpupipe::ClipStageCache::instance().clear();
+            const QImage healthy = cache.renderOrFetch(&tl, 0, QSize(kStillSide, kStillSide));
+            const int healthyFailures = gpupipe::gpuConsecutiveFailureCount();
+            const int entriesAfterSuccess = cache.stats().entryCount;
+
+            ok = !failed.isNull() && matchesLutCpu(failed) && failures > 0 && !broken
+                 && entriesAfterFailure == 0 && !healthy.isNull() && healthyFailures == 0
+                 && entriesAfterSuccess == 1;
+            detail += QStringLiteral(" cpuMatch=%1 failures=%2 broken=%3 entries=%4->%5 healthyFailures=%6")
+                          .arg(int(matchesLutCpu(failed))).arg(failures).arg(int(broken))
+                          .arg(entriesAfterFailure).arg(entriesAfterSuccess).arg(healthyFailures);
+        }
+        resetGpuFrameTestState();
+        gate("G3b_TransientFailureNotInFrameCache", ok, detail);
+    }
+
+    // ── G4: 3-strike circuit breaker ────────────────────────────────────────
+    {
+        gpupipe::resetGpuCircuitBreakerForTest();
+
+        // 成功を挟んだ 2 + 2 回の失敗は「連続 3 回」ではない。
+        bool nonConsecutive = injectedFailure();
+        nonConsecutive = injectedFailure() && nonConsecutive;
+        gpupipe::injectGpuDeviceRemovedForTest(false);
+        nonConsecutive = !run().isNull() && nonConsecutive;
+        nonConsecutive = injectedFailure() && nonConsecutive;
+        nonConsecutive = injectedFailure() && nonConsecutive;
+        nonConsecutive = !gpupipe::isGpuCircuitBroken() && nonConsecutive;
+        const int countBeforeThird = gpupipe::gpuConsecutiveFailureCount();
+
+        const bool thirdNull = injectedFailure();
+        const bool opened = gpupipe::isGpuCircuitBroken();
+        const int countAtOpen = gpupipe::gpuConsecutiveFailureCount();
+
+        gpupipe::injectGpuDeviceRemovedForTest(false);
+        const bool firstBlocked = run().isNull();
+        const bool secondBlocked = run().isNull();
+        const bool staysOpen = gpupipe::isGpuCircuitBroken();
+
+        gpupipe::resetGpuCircuitBreakerForTest();
+        const bool closed = !gpupipe::isGpuCircuitBroken()
+                         && gpupipe::gpuConsecutiveFailureCount() == 0;
+        const bool resumed = matchesBaseline(run());
+
+        const bool ok = nonConsecutive && countBeforeThird == 2 && thirdNull && opened
+                     && countAtOpen == 3 && firstBlocked && secondBlocked && staysOpen
+                     && closed && resumed;
+        gate("G4_ThreeStrikeCircuitBreaker", ok,
+             QStringLiteral("nonConsecutive=%1 count=%2->%3 opened=%4 blocked=%5 staysOpen=%6 closed=%7 resumed=%8")
+                 .arg(int(nonConsecutive)).arg(countBeforeThird).arg(countAtOpen).arg(int(opened))
+                 .arg(int(firstBlocked && secondBlocked)).arg(int(staysOpen))
+                 .arg(int(closed)).arg(int(resumed)));
+    }
+
+    // ── G4b: breaker が開いた後は CPU の絵が定常状態なので、LRU に入れる ────
+    {
+        bool ok = lutFixtureOk;
+        QString detail = QStringLiteral("fixtures=%1").arg(int(lutFixtureOk));
+        if (ok) {
+            resetGpuFrameTestState();
+            Timeline tl;
+            tl.setProjectOutputConfig(kStillSide, kStillSide, true, 30.0);
+            tl.videoTracks().first()->addClip(lutClip);
+            gpupipe::GpuSmartRenderCache cache;
+            const QSize outSize(kStillSide, kStillSide);
+
+            // breaker が閉じている健全な GPU 経路で 1 枚入れておく。
+            const QImage beforeBreak = cache.renderOrFetch(&tl, 0, outSize);
+            const int entriesBeforeBreak = cache.stats().entryCount;
+            const quint64 missesBeforeBreak = cache.stats().misses;
+
+            bool allNull = true;
+            for (int i = 0; i < 3; ++i)
+                allNull = injectedFailure() && allNull;
+            const bool opened = gpupipe::isGpuCircuitBroken();
+            gpupipe::injectGpuDeviceRemovedForTest(false);
+            gpupipe::ClipStageCache::instance().clear();
+
+            // breaker が開いた後は、開く前の GPU エントリを引かず CPU で描き直して別キーで入れる。
+            const QImage first = cache.renderOrFetch(&tl, 0, outSize);
+            const int entriesAfterFirst = cache.stats().entryCount;
+            const quint64 missesAfterFirst = cache.stats().misses;
+            const bool skippedPreBreak = missesAfterFirst == missesBeforeBreak + 1
+                                      && entriesAfterFirst == entriesBeforeBreak + 1;
+            const quint64 hitsBeforeSecond = cache.stats().hits;
+            const QImage second = cache.renderOrFetch(&tl, 0, outSize);
+            const quint64 hits = cache.stats().hits - hitsBeforeSecond;
+            // フレーム 0..1 (30 fps) を先読みする。単一フレームの PNG は tUs=0 でだけ復号できる。
+            // 静止画クリップは時刻が違っても同じ内容キーになるため、空にしてから先読みする。
+            cache.clear();
+            const int prefetched = cache.prefetchFrames(&tl, 0, 2, 30.0, outSize);
+            const bool staysOpen = gpupipe::isGpuCircuitBroken();
+
+            ok = !beforeBreak.isNull() && entriesBeforeBreak == 1 && allNull && opened
+                 && skippedPreBreak && matchesLutCpu(first) && matchesLutCpu(second)
+                 && hits >= 1 && prefetched >= 1 && staysOpen;
+            detail += QStringLiteral(" preBreakEntries=%1 opened=%2 misses=%3->%4 entries=%5 cpuMatch=%6/%7 hits=%8 prefetched=%9 staysOpen=%10")
+                          .arg(entriesBeforeBreak).arg(int(allNull && opened))
+                          .arg(missesBeforeBreak).arg(missesAfterFirst).arg(entriesAfterFirst)
+                          .arg(int(matchesLutCpu(first))).arg(int(matchesLutCpu(second)))
+                          .arg(hits).arg(prefetched).arg(int(staysOpen));
+        }
+        resetGpuFrameTestState();
+        gate("G4b_PostBreakerOpenFrameCacheAndPrefetch", ok, detail);
+    }
+
+    // ── G5: 本番経路の WARP 無効化 ──────────────────────────────────────────
+    {
+        gpupipe::setAllowWarpInProductionForTest(true);
+        const bool setTrue = gpupipe::allowWarpInProductionForTest();
+        gpupipe::setAllowWarpInProductionForTest(false);
+        const bool setFalse = !gpupipe::allowWarpInProductionForTest();
+        gpupipe::resetGpuCircuitBreakerForTest();
+
+        bool behaviour = false;
+        if (warpOnly) {
+            const bool refused = run().isNull()
+                && gpupipe::tryGpuApplyFx(src, fx).isNull()
+                && gpupipe::tryGpuApplyLut3D(src, cubePath, 1.0f).isNull()
+                && gpupipe::tryGpuDevelopCameraRaw(src, grade.raw).isNull();
+            gpupipe::setAllowWarpInProductionForTest(true);
+            behaviour = refused && !run().isNull();
+        } else {
+            // 実 GPU がある環境では、既定 (WARP 不許可) のまま GPU 経路が使える。
+            behaviour = !probe.isWarp() && matchesBaseline(run());
+        }
+        const bool ok = !defaultAllowWarp && setTrue && setFalse && behaviour;
+        gate("G5_WarpDisabledInProduction", ok,
+             QStringLiteral("default=%1 setter=%2 warpOnly=%3 behaviour=%4")
+                 .arg(int(defaultAllowWarp)).arg(int(setTrue && setFalse))
+                 .arg(int(warpOnly)).arg(int(behaviour)));
+    }
+
+    return gate.finish("gpu-fallback-robustness");
+}
+
+int runGpuResourceLeakSelftest()
+{
+    GateLog gate;
+
+    const GpuStateRestorer restore;
+    qputenv(kPipeEnv, "1");
+    gpupipe::injectGpuDeviceRemovedForTest(false);
+    gpupipe::resetGpuCircuitBreakerForTest();
+    gpupipe::clearGpuLutCache();
+
+    gpupipe::GpuShaderPipeline gpu;
+    gpupipe::GpuShaderPipeline ref;
+    QString initErr;
+    QString refErr;
+    if (!gpu.initialize(true, &initErr) || !ref.initialize(true, &refErr)) {
+        gate("G0_D3D11Init", false, QStringLiteral("err=%1 refErr=%2").arg(initErr, refErr));
+        return gate.finish("gpu-resource-leak");
+    }
+    std::cout << "adapter=" << gpu.adapterName().toStdString() << " warp=" << int(gpu.isWarp()) << "\n";
+    gpupipe::setAllowWarpInProductionForTest(gpu.isWarp());
+
+    // ── G1: サイズを切り替えながら 60 回 ────────────────────────────────────
+    {
+        constexpr int kRuns = 60;
+        const QSize sizes[4] = {QSize(128, 72), QSize(320, 180), QSize(640, 360), QSize(257, 131)};
+        const gpupipe::GpuGradeParams grade = makeGrade();
+        const gpupipe::GpuFxParams fx = makeFx(2.0f, 0.0f, 0.6f);
+        const gpupipe::GpuClipChainParams params = makeChain(true, grade, true, fx);
+
+        QImage inputs[4];
+        QImage expected[4];
+        for (int i = 0; i < 4; ++i) {
+            inputs[i] = makeTestImage(sizes[i].width(), sizes[i].height());
+            expected[i] = ref.processFx(ref.processGrade(inputs[i], grade), fx);
+        }
+
+        QImage first[4];
+        int good = 0;
+        QString firstFailure;
+        for (int i = 0; i < kRuns; ++i) {
+            const int s = i % 4;
+            QString err;
+            const QImage out = gpu.runFullClipChain(inputs[s], params, nullptr, &err);
+            const ImageDiff d = compareRgba(expected[s], out);
+            if (first[s].isNull())
+                first[s] = out;
+            const bool ok = !out.isNull() && out.size() == sizes[s] && err.isEmpty()
+                         && d.maxRgb <= 2 && d.maxAlpha == 0
+                         && compareRgba(first[s], out).maxRgb == 0;
+            if (ok)
+                ++good;
+            else if (firstFailure.isEmpty())
+                firstFailure = QStringLiteral("run=%1 size=%2x%3 max=%4 a=%5 err=%6")
+                                   .arg(i).arg(sizes[s].width()).arg(sizes[s].height())
+                                   .arg(d.maxRgb).arg(d.maxAlpha).arg(err);
+        }
+        gate("G1_RepeatedChainAcrossSizes", good == kRuns,
+             QStringLiteral("%1/%2 %3").arg(good).arg(kRuns).arg(firstFailure));
+    }
+
+    // ── G2: 複数 LUT の交互適用 ─────────────────────────────────────────────
+    {
+        QTemporaryDir tmp;
+        const int gridSizes[4] = {5, 9, 17, 33};
+        const QImage src = makeTestImage(256, 144);
+        const QImage opaque = makeOpaqueCopy(src);
+        QString paths[4];
+        QImage cpu[4];
+        bool fixtures = tmp.isValid();
+        for (int i = 0; i < 4 && fixtures; ++i) {
+            paths[i] = tmp.path() + QStringLiteral("/multi%1.cube").arg(i);
+            fixtures = writeCubeLut(paths[i], gridSizes[i], i);
+            if (!fixtures)
+                break;
+            const LutData lut = LutImporter::loadCubeFile(paths[i]);
+            fixtures = lut.isValid();
+            cpu[i] = LutImporter::applyLut(opaque, lut);
+        }
+        // 4 つの参照が互いに区別できなければ、取り違えを検出できない。
+        for (int i = 0; i < 4 && fixtures; ++i) {
+            for (int j = i + 1; j < 4; ++j)
+                fixtures = fixtures && compareRgba(cpu[i], cpu[j]).maxRgb > 16;
+        }
+
+        int worstShared = 0;
+        int worstChain = 0;
+        int worstAlpha = 0;
+        if (fixtures) {
+            for (int round = 0; round < 3; ++round) {
+                for (int i = 0; i < 4; ++i) {
+                    const QImage shared = gpupipe::tryGpuApplyLut3D(src, paths[i], 1.0f);
+                    const QImage chain = gpu.runFullClipChain(src, makeLutOnlyChain(paths[i]));
+                    worstShared = std::max(worstShared, compareRgba(cpu[i], shared).maxRgb);
+                    worstChain = std::max(worstChain, compareRgba(cpu[i], chain).maxRgb);
+                    worstAlpha = std::max({worstAlpha, compareRgba(src, shared).maxAlpha,
+                                           compareRgba(src, chain).maxAlpha});
+                }
+            }
+        }
+
+        gpupipe::clearGpuLutCache();
+        const bool cleared = gpupipe::cachedGpuLutPath().isEmpty();
+        const bool reusable = fixtures
+            && compareRgba(cpu[0], gpupipe::tryGpuApplyLut3D(src, paths[0], 1.0f)).maxRgb <= 1;
+        gpupipe::clearGpuLutCache();
+        const bool clearedAgain = gpupipe::cachedGpuLutPath().isEmpty();
+
+        const bool ok = fixtures && worstShared <= 1 && worstChain <= 1 && worstAlpha == 0
+                     && cleared && reusable && clearedAgain;
+        gate("G2_MultiEntryLutCache", ok,
+             QStringLiteral("fixtures=%1 shared=%2 chain=%3 alpha=%4 cleared=%5 reusable=%6")
+                 .arg(int(fixtures)).arg(worstShared).arg(worstChain).arg(worstAlpha)
+                 .arg(int(cleared && clearedAgain)).arg(int(reusable)));
+    }
+
+    return gate.finish("gpu-resource-leak");
+}

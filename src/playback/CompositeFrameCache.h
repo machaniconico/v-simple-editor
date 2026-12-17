@@ -6,6 +6,8 @@
 #include <QMutex>
 #include <QtGlobal>
 
+#include <list>
+
 namespace playback {
 
 struct CompositeFrameKey {
@@ -83,10 +85,12 @@ private:
     qint64                      m_budgetBytes;
 
     // LRU order: front = least-recently-used, back = most-recently-used.
-    QList<CompositeFrameKey>            m_lruOrder;
+    // P1-7: std::list + each Entry's iterator into it gives O(1) promote/remove.
+    std::list<CompositeFrameKey>        m_lruOrder;
     struct Entry {
         QImage image;
         bool v1StabBaked;
+        std::list<CompositeFrameKey>::iterator lruIt;
     };
     QHash<CompositeFrameKey, Entry>     m_cache;
 

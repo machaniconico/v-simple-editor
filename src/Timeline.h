@@ -1222,6 +1222,11 @@ public:
     // Undo restores the previously active sequence and the entire sequence store.
     bool createSequence(const QString &name, const QVector<QVector<ClipInfo>> &videoTracks,
                         const QVector<QVector<ClipInfo>> &audioTracks);
+    // Same single undo step, also storing a per-sequence resolution / fps override
+    // ((0, 0, 0.0) = inherit the project config, identical to the overload above).
+    bool createSequence(const QString &name, const QVector<QVector<ClipInfo>> &videoTracks,
+                        const QVector<QVector<ClipInfo>> &audioTracks,
+                        int width, int height, double fps);
     bool createSequenceFromClip(const ClipInfo &clip);
     bool createSequenceFromMedia(const QString &filePath, const QString &displayName = QString());
     double projectFrameRate() const { return m_projectFrameRate; }

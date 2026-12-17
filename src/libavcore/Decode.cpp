@@ -1,18 +1,46 @@
 #include "Decode.h"
 
 #include <cmath>
+#include <cstdio>
 #include <string>
 #include <utility>
 
 extern "C" {
 #include <libavutil/avutil.h>
 #include <libavutil/error.h>
+#include <libavutil/hwcontext.h>
 #include <libavutil/mathematics.h>
 }
 
 namespace libavcore {
 
 namespace {
+
+bool prepareHardwareDecode(AVCodecContext* ctx, const AVCodec* codec)
+{
+#ifdef _WIN32
+    for (int i = 0; const auto* config = avcodec_get_hw_config(codec, i); ++i) {
+        if (config->device_type != AV_HWDEVICE_TYPE_D3D11VA
+            || config->pix_fmt != AV_PIX_FMT_D3D11
+            || !(config->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX))
+            continue;
+        if (av_hwdevice_ctx_create(&ctx->hw_device_ctx, config->device_type,
+                                   nullptr, nullptr, 0) < 0)
+            return false;
+        ctx->thread_count = 1;
+        ctx->get_format = [](AVCodecContext*, const AVPixelFormat* formats) {
+            for (; *formats != AV_PIX_FMT_NONE; ++formats)
+                if (*formats == AV_PIX_FMT_D3D11) return AV_PIX_FMT_D3D11;
+            return AV_PIX_FMT_NONE;
+        };
+        return true;
+    }
+#else
+    (void)ctx;
+    (void)codec;
+#endif
+    return false;
+}
 
 std::string ffmpegErrorString(int err)
 {
@@ -145,6 +173,7 @@ void MediaDecoder::resetProps()
 
 void MediaDecoder::releaseAll()
 {
+    clearPacketQueue(m_hwStartupPackets);
     clearPacketQueue(m_videoPackets);
     clearPacketQueue(m_audioPackets);
 
@@ -155,6 +184,13 @@ void MediaDecoder::releaseAll()
     if (m_audioCtx) { avcodec_free_context(&m_audioCtx); }
     if (m_format) { avformat_close_input(&m_format); }
 
+    m_audioFrameCallback = {};
+    m_options = {};
+    m_usedHwDecode = false;
+    m_hwDecodeFallbackTriggered = false;
+    m_videoFailed = false;
+    m_corruptPacketCount = 0;
+    m_readFailed = false;
     resetProps();
 
     m_videoStreamIndex = -1;
@@ -201,7 +237,26 @@ std::optional<std::string> MediaDecoder::openDecoderForStream(
                + " codec parameters: " + ffmpegErrorString(rc);
     }
     ctx->pkt_timebase = stream->time_base;
+    if (m_options.threadCount >= 0) ctx->thread_count = m_options.threadCount;
+    if (m_options.audioPacketCallback && streamIndex == m_audioStreamIndex) ctx->thread_count = 1;
+    if (m_options.threadType != 0) ctx->thread_type = m_options.threadType;
 
+    if (streamIndex == m_videoStreamIndex && m_options.allowHwDecode
+        && !m_hwDecodeFallbackTriggered) {
+        if (!m_options.injectHwDecodeInitFailureForTest && prepareHardwareDecode(ctx, decoder)) {
+            if (avcodec_open2(ctx, decoder, nullptr) >= 0) {
+                *outCtx = ctx;
+                return std::nullopt;
+            }
+            avcodec_free_context(&ctx);
+            m_hwDecodeFallbackTriggered = true;
+            return openDecoderForStream(streamIndex, outCtx, label);
+        }
+        m_hwDecodeFallbackTriggered = true;
+    }
+    if (streamIndex == m_videoStreamIndex && m_hwDecodeFallbackTriggered
+        && m_options.threadCount == 1)
+        ctx->thread_count = 0; // Default single-thread option becomes automatic MT on fallback.
     rc = avcodec_open2(ctx, decoder, nullptr);
     if (rc < 0) {
         avcodec_free_context(&ctx);
@@ -216,10 +271,29 @@ std::optional<std::string> MediaDecoder::openDecoderForStream(
 std::optional<std::string> MediaDecoder::open(const std::string& path,
                                               bool wantAudio)
 {
+    DecodeOptions opts;
+    opts.decodeAudio = wantAudio;
+    return open(path, opts);
+}
+
+std::optional<std::string> MediaDecoder::open(const std::string& path,
+                                              const DecodeOptions& opts)
+{
     releaseAll();
 
     if (path.empty()) {
         return std::string("MediaDecoder: input path is empty");
+    }
+
+    m_options = opts;
+    if (opts.shouldCancel) {
+        m_format = avformat_alloc_context();
+        if (!m_format) return std::string("MediaDecoder: cannot allocate input context");
+        m_format->interrupt_callback = {
+            [](void* opaque) -> int {
+                return static_cast<MediaDecoder*>(opaque)->m_options.shouldCancel();
+            }, this
+        };
     }
 
     int rc = avformat_open_input(&m_format, path.c_str(), nullptr, nullptr);
@@ -243,9 +317,11 @@ std::optional<std::string> MediaDecoder::open(const std::string& path,
         if (m_videoStreamIndex < 0
             && stream->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
             m_videoStreamIndex = static_cast<int>(i);
-        } else if (wantAudio && m_audioStreamIndex < 0
+        } else if ((opts.decodeAudio || opts.audioPacketCallback) && m_audioStreamIndex < 0
                    && stream->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) {
             m_audioStreamIndex = static_cast<int>(i);
+        } else if (!opts.decodeAudio) {
+            stream->discard = AVDISCARD_ALL;
         }
     }
 
@@ -261,22 +337,16 @@ std::optional<std::string> MediaDecoder::open(const std::string& path,
         return err;
     }
 
-    if (wantAudio && m_audioStreamIndex >= 0) {
-        if (auto err = openDecoderForStream(m_audioStreamIndex, &m_audioCtx,
-                                            "audio")) {
+    if (opts.decodeAudio && m_audioStreamIndex >= 0) {
+        if (auto err = openAudioDecoder()) {
             releaseAll();
             return err;
         }
-    } else {
-        m_audioStreamIndex = -1;
     }
 
     m_readPacket = av_packet_alloc();
     m_videoFrame = av_frame_alloc();
-    if (m_audioCtx) {
-        m_audioFrame = av_frame_alloc();
-    }
-    if (!m_readPacket || !m_videoFrame || (m_audioCtx && !m_audioFrame)) {
+    if (!m_readPacket || !m_videoFrame) {
         releaseAll();
         return std::string("MediaDecoder: failed to allocate decode buffers");
     }
@@ -287,27 +357,18 @@ std::optional<std::string> MediaDecoder::open(const std::string& path,
     m_videoProps.frameRate = bestFrameRate(m_format, videoStream);
     m_videoProps.pixelFormat = m_videoCtx->pix_fmt;
     m_videoProps.timeBase = videoStream->time_base;
+    m_videoProps.startTime = videoStream->start_time;
     m_videoProps.durationUs = streamDurationUs(m_format, videoStream);
     m_videoProps.codecName = codecNameFor(videoStream->codecpar);
 
-    if (m_audioCtx) {
-        AVStream* audioStream = m_format->streams[m_audioStreamIndex];
-        m_audioProps.sampleRate = m_audioCtx->sample_rate;
-        m_audioProps.channels = m_audioCtx->ch_layout.nb_channels;
-        m_audioProps.sampleFormat = m_audioCtx->sample_fmt;
-        m_audioProps.timeBase = audioStream->time_base;
-        m_audioProps.codecName = codecNameFor(audioStream->codecpar);
-
-        if (m_audioCtx->ch_layout.nb_channels > 0) {
-            rc = av_channel_layout_copy(&m_audioProps.channelLayout,
-                                        &m_audioCtx->ch_layout);
-            if (rc < 0) {
-                releaseAll();
-                return std::string("MediaDecoder: failed to copy audio "
-                                   "channel layout: ")
-                       + ffmpegErrorString(rc);
-            }
-        }
+    // Container duration can include trailing audio, and guessed fps can
+    // describe the peak rate of a variable-frame-rate stream.
+    if (videoStream->nb_frames > 0) {
+        m_videoProps.expectedFrames = static_cast<double>(videoStream->nb_frames);
+    } else if (videoStream->duration > 0 && validRational(videoStream->time_base)
+               && validRational(videoStream->avg_frame_rate)) {
+        m_videoProps.expectedFrames = videoStream->duration * av_q2d(videoStream->time_base)
+                                      * av_q2d(videoStream->avg_frame_rate);
     }
 
     m_inputEnded = false;
@@ -317,6 +378,75 @@ std::optional<std::string> MediaDecoder::open(const std::string& path,
     m_audioEnded = (m_audioCtx == nullptr);
 
     return std::nullopt;
+}
+
+const AVStream* MediaDecoder::audioStream() const
+{
+    return m_audioStreamIndex >= 0 ? m_format->streams[m_audioStreamIndex] : nullptr;
+}
+
+std::optional<std::string> MediaDecoder::openAudioDecoder()
+{
+    if (auto err = openDecoderForStream(m_audioStreamIndex, &m_audioCtx, "audio"))
+        return err;
+    m_audioFrame = av_frame_alloc();
+    if (!m_audioFrame) return std::string("Failed to allocate audio frame");
+
+    m_audioProps.sampleRate = m_audioCtx->sample_rate;
+    m_audioProps.channels = m_audioCtx->ch_layout.nb_channels;
+    m_audioProps.sampleFormat = m_audioCtx->sample_fmt;
+    m_audioProps.timeBase = audioStream()->time_base;
+    m_audioProps.codecName = codecNameFor(audioStream()->codecpar);
+    if (m_audioProps.channels > 0) {
+        const int rc = av_channel_layout_copy(&m_audioProps.channelLayout, &m_audioCtx->ch_layout);
+        if (rc < 0)
+            return std::string("MediaDecoder: failed to copy audio channel layout: ")
+                   + ffmpegErrorString(rc);
+    }
+    return std::nullopt;
+}
+
+std::optional<std::string> MediaDecoder::setAudioFrameCallback(
+    std::function<bool(const AVFrame*)> callback)
+{
+    if (!callback || !audioStream() || m_audioCtx || !m_options.audioPacketCallback)
+        return std::string("Audio packet delivery is not active");
+    if (auto err = openAudioDecoder()) {
+        releaseAll();
+        return err;
+    }
+    m_audioFrameCallback = std::move(callback);
+    m_audioEnded = m_audioFlushSent = false;
+    return std::nullopt;
+}
+
+bool MediaDecoder::deliverAudio(const AVPacket* packet)
+{
+    const auto cancelled = [&] { return m_options.shouldCancel && m_options.shouldCancel(); };
+    if (cancelled()) return false;
+    if (!m_audioFrameCallback)
+        return !packet || m_options.audioPacketCallback(packet);
+
+    const auto skipAudio = [&](int error) {
+        if (cancelled()) return false;
+        std::fprintf(stderr, "MediaDecoder: warning: skipping damaged audio: %s\n",
+                     ffmpegErrorString(error).c_str());
+        return true;
+    };
+    const int sent = avcodec_send_packet(m_audioCtx, packet);
+    if (sent < 0) return skipAudio(sent);
+    while (!cancelled()) {
+        const int rc = avcodec_receive_frame(m_audioCtx, m_audioFrame);
+        if (rc == AVERROR_EOF || rc == AVERROR(EAGAIN)) return true;
+        if (rc < 0) return skipAudio(rc);
+        // Matroska PCM often carries only a channel count. swresample
+        // resolves that to a default layout and checks it on every frame.
+        auto &layout = m_audioFrame->ch_layout;
+        if (layout.order == AV_CHANNEL_ORDER_UNSPEC && layout.nb_channels > 0)
+            av_channel_layout_default(&layout, layout.nb_channels);
+        if (!m_audioFrameCallback(m_audioFrame)) return false;
+    }
+    return false;
 }
 
 bool MediaDecoder::queuePacket(std::deque<AVPacket*>& queue,
@@ -349,24 +479,6 @@ void MediaDecoder::dispatchPacketToQueue(const AVPacket* pkt)
     }
 }
 
-bool MediaDecoder::sendPacketToDecoder(AVCodecContext* ctx,
-                                       AVPacket* pkt,
-                                       bool video)
-{
-    if (!ctx || !pkt) return false;
-
-    const int rc = avcodec_send_packet(ctx, pkt);
-    if (rc == 0) return true;
-    if (rc == AVERROR_EOF) {
-        if (video) {
-            m_videoEnded = true;
-        } else {
-            m_audioEnded = true;
-        }
-    }
-    return false;
-}
-
 AVFrame* MediaDecoder::nextFrame(bool video)
 {
     AVCodecContext* ctx = video ? m_videoCtx : m_audioCtx;
@@ -381,29 +493,47 @@ AVFrame* MediaDecoder::nextFrame(bool video)
 
     av_frame_unref(frame);
 
+    const bool hwStartup = video && ctx->hw_device_ctx && !m_usedHwDecode;
+    auto send = [&](const AVPacket* packet) {
+        if (hwStartup && !queuePacket(m_hwStartupPackets, packet)) {
+            m_readFailed = true;
+            return AVERROR(ENOMEM);
+        }
+        // Bound retained packets even on malformed streams with no output.
+        if (hwStartup && m_hwStartupPackets.size() >= 64) return AVERROR_INVALIDDATA;
+        return avcodec_send_packet(ctx, packet);
+    };
+    // A returned frame resets the budget. A successful send alone does not:
+    // threaded decoders may report corruption only on receive.
+    int errors = 0;
+    auto recover = [&](int error) {
+        if (!hwStartup && error == AVERROR_INVALIDDATA && errors < m_options.maxConsecutiveErrors) {
+            ++errors;
+            if (video) ++m_corruptPacketCount;
+            return true;
+        }
+        ended = true;
+        if (video && error != AVERROR_EOF) m_videoFailed = true;
+        return false;
+    };
+
     while (true) {
+        if (m_options.shouldCancel && m_options.shouldCancel()) return nullptr;
         int rc = avcodec_receive_frame(ctx, frame);
         if (rc == 0) {
             return frame;
         }
-        if (rc == AVERROR_EOF) {
-            ended = true;
-            return nullptr;
-        }
         if (rc != AVERROR(EAGAIN)) {
-            ended = true;
+            if (recover(rc)) continue;
             return nullptr;
         }
 
         if (!ownQueue.empty()) {
             AVPacket* pkt = ownQueue.front();
             ownQueue.pop_front();
-            const bool sent = sendPacketToDecoder(ctx, pkt, video);
+            rc = send(pkt);
             av_packet_free(&pkt);
-            if (!sent) {
-                ended = true;
-                return nullptr;
-            }
+            if (rc < 0 && !recover(rc)) return nullptr;
             continue;
         }
 
@@ -414,10 +544,7 @@ AVFrame* MediaDecoder::nextFrame(bool video)
                     flushSent = true;
                     continue;
                 }
-                if (rc != AVERROR(EAGAIN)) {
-                    ended = true;
-                    return nullptr;
-                }
+                if (rc != AVERROR(EAGAIN) && !recover(rc)) return nullptr;
             } else {
                 ended = true;
                 return nullptr;
@@ -428,19 +555,36 @@ AVFrame* MediaDecoder::nextFrame(bool video)
         rc = av_read_frame(m_format, m_readPacket);
         if (rc < 0) {
             av_packet_unref(m_readPacket);
+            m_readFailed = rc != AVERROR_EOF;
+            if (!m_readFailed && m_audioFrameCallback) {
+                m_audioEnded = m_audioFlushSent = true;
+                if (!deliverAudio(nullptr)) {
+                    if (m_options.shouldCancel && m_options.shouldCancel()) return nullptr;
+                    m_readFailed = true;
+                }
+            }
             m_inputEnded = true;
             continue;
         }
 
         if (m_readPacket->stream_index == targetStream) {
-            const bool sent = sendPacketToDecoder(ctx, m_readPacket, video);
+            if (video && (m_readPacket->flags & AV_PKT_FLAG_CORRUPT))
+                ++m_corruptPacketCount;
+            rc = send(m_readPacket);
             av_packet_unref(m_readPacket);
-            if (!sent) {
-                ended = true;
-                return nullptr;
-            }
+            if (rc < 0 && !recover(rc)) return nullptr;
         } else {
-            dispatchPacketToQueue(m_readPacket);
+            if (video && !m_options.decodeAudio && m_options.audioPacketCallback
+                && m_readPacket->stream_index == m_audioStreamIndex) {
+                if (!deliverAudio(m_readPacket)) {
+                    av_packet_unref(m_readPacket);
+                    if (m_options.shouldCancel && m_options.shouldCancel()) return nullptr;
+                    m_readFailed = m_videoEnded = true;
+                    return nullptr;
+                }
+            } else {
+                dispatchPacketToQueue(m_readPacket);
+            }
             av_packet_unref(m_readPacket);
         }
     }
@@ -448,21 +592,63 @@ AVFrame* MediaDecoder::nextFrame(bool video)
 
 AVFrame* MediaDecoder::nextVideoFrame()
 {
+    AVFrame* frame = nextFrame(true);
+    if (!m_videoCtx || !m_videoCtx->hw_device_ctx) return frame;
+    if (!frame && (m_readFailed || !m_videoEnded
+                   || (m_hwStartupPackets.empty() && !m_videoFailed)))
+        return nullptr;
+
+    if (frame && frame->format == AV_PIX_FMT_D3D11) {
+        AVFrame* sw = av_frame_alloc();
+        const bool ok = sw && av_hwframe_transfer_data(sw, frame, 0) >= 0
+                        && av_frame_copy_props(sw, frame) >= 0;
+        av_frame_unref(frame);
+        if (ok) av_frame_move_ref(frame, sw);
+        av_frame_free(&sw);
+        if (ok) {
+            m_usedHwDecode = true;
+            clearPacketQueue(m_hwStartupPackets);
+            return frame;
+        }
+    }
+    if (m_usedHwDecode) {
+        m_videoFailed = m_videoEnded = true;
+        return nullptr;
+    }
+
+    // Replay only compressed video already submitted. The demux position,
+    // audio callbacks, and packets queued by an audio pull stay intact.
+    m_hwDecodeFallbackTriggered = true;
+    av_frame_unref(m_videoFrame);
+    avcodec_free_context(&m_videoCtx);
+    if (openDecoderForStream(m_videoStreamIndex, &m_videoCtx, "video")) {
+        m_videoFailed = m_videoEnded = true;
+        return nullptr;
+    }
+    while (!m_hwStartupPackets.empty()) {
+        m_videoPackets.push_front(m_hwStartupPackets.back());
+        m_hwStartupPackets.pop_back();
+    }
+    m_videoFailed = m_videoEnded = m_videoFlushSent = false;
     return nextFrame(true);
 }
 
 AVFrame* MediaDecoder::nextAudioFrame()
 {
-    return nextFrame(false);
+    return m_audioFrameCallback ? nullptr : nextFrame(false);
 }
 
 void MediaDecoder::resetDecodeStateAfterSeek()
 {
+    m_videoFailed = false;
+    m_corruptPacketCount = 0;
+    m_readFailed = false;
     if (m_videoCtx) avcodec_flush_buffers(m_videoCtx);
     if (m_audioCtx) avcodec_flush_buffers(m_audioCtx);
     if (m_readPacket) av_packet_unref(m_readPacket);
     if (m_videoFrame) av_frame_unref(m_videoFrame);
     if (m_audioFrame) av_frame_unref(m_audioFrame);
+    clearPacketQueue(m_hwStartupPackets);
     clearPacketQueue(m_videoPackets);
     clearPacketQueue(m_audioPackets);
 

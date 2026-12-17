@@ -76,6 +76,7 @@
 #include "WiggleTransform.h"
 #include <QFont>
 #include <QVector3D>
+#include "PerfBench.h"
 #include "selftests/SelftestRegistry.h"  // PRD-SPLIT-MAIN-1: selftest dispatch
 #include "plugins/OutOfProcessPluginScanner.h"
 #include "CredentialStore.h"
@@ -1506,6 +1507,10 @@ int main(int argc, char *argv[])
     }
 
     if (auto rc = dispatchHdrProbePreQApplication(argc, argv)) {
+        return *rc;
+    }
+
+    if (auto rc = perfbench::dispatchPreQApplication(argc, argv)) {
         return *rc;
     }
 

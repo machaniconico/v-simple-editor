@@ -1,6 +1,7 @@
 #include "TimelineFrameRenderer.h"
 #include "ExternalPluginChain.h"
 #include "gpu/GpuShaderPipeline.h"
+#include "gpu/GpuSmartRenderCache.h"
 #include "color/BayerDngDecoder.h"
 #include "CreativeEffects.h"
 #include "ExternalGenerator.h"
@@ -119,6 +120,33 @@ namespace tlrender {
 namespace {
 thread_local bool transitionStepsEnabled = true;
 thread_local int transitionStepCalls = 0;
+// gradeClipNativeFrame で gpupipe を実際に呼んで null が返り CPU に落ちたら立つ。
+// renderClipLayerSource はこれが立った回の絵を GPU 有効キーで ClipStageCache に保存しない。
+thread_local bool gpuFallbackOccurred = false;
+// この段の出力の後ろに、有効なエフェクトを持つ調整クリップか既定でないタイムライン調整レイヤーが
+// 控えているときに立つ。GPU / CPU の ±1 LSB を後段の閾値系 (Bloom の明部抽出など) が増幅するので、
+// 立っている間は GPU LGG / GaussianBlur / Bloom を決定的に辞退して CPU に回す
+// (一過性の失敗には数えない)。入れ子レンダは外側の値を OR で引き継ぐ。
+thread_local bool gpuDownstreamPending = false;
+class GpuDownstreamScope
+{
+public:
+    explicit GpuDownstreamScope(bool pending) : m_prev(gpuDownstreamPending)
+    {
+        gpuDownstreamPending = m_prev || pending;
+    }
+    ~GpuDownstreamScope() { gpuDownstreamPending = m_prev; }
+    GpuDownstreamScope(const GpuDownstreamScope &) = delete;
+    GpuDownstreamScope &operator=(const GpuDownstreamScope &) = delete;
+
+private:
+    bool m_prev;
+};
+bool clipHasEnabledEffect(const ClipInfo *clip)
+{
+    return clip && std::any_of(clip->effects.begin(), clip->effects.end(),
+                               [](const VideoEffect &e) { return e.enabled; });
+}
 std::atomic<quint64> alphaCarryLoopEntries{0};
 OverlapInterval transitionInterval(const PlaybackEntry &e)
 {
@@ -445,6 +473,87 @@ QImage decodeClipFrameNative(const QString &filePath, double sourceSec,
         filePath, sourceSec, usePreviousSourceFrame, sourceInSec, strictFlushPts);
 }
 
+// GPU ヘルパーが null を返した後に呼ぶ。この呼び出しスレッドの直前の GPU 呼び出しが一過性の失敗
+// だったときだけフレームをキャッシュ不可にする (スレッドローカルの判定なので他スレッドの失敗と混ざらない)。
+// 決定的な辞退 (遮断器が既に開いている / RGBA64 / 8192px 超 / LUT 不正 / D3D デバイスなし) は
+// 判定を立てないので、CPU 出力はそのままキャッシュされる。
+void recordTransientGpuFallback()
+{
+    if (gpupipe::lastGpuCallHadTransientFailure()) {
+        gpuFallbackOccurred = true;
+        gpupipe::markCurrentFrameRenderUncacheable();
+    }
+}
+
+// Phase 3: RAW が既定のクリップの Lift/Gamma/Gain (+ 3D LUT) を tryGpuRunFullClipChain の 1 回
+// (1 アップロード -> LGG -> LUT -> 1 リードバック) で処理する。
+// RAW 現像と LGG は同じ float パスで融合しない: CPU は RAW 後に 8bit へ量子化してから LGG を
+// かけるので、融合すると暗部が大きくずれる (例: R=1, EV=-1.1 で CPU 0 / 融合 GPU 約 44)。
+// CPU の LGG (VideoEffectProcessor::applyColorCorrection) は
+//   v' = clamp01(G * max(v + l, 0)^(1/g))
+//   (l = (lift + offset) * 0.5, g = max(2^gamma, 1e-3), G = 2^(2 * gain))
+// で、GPU シェーダ (GpuShaderPipeline.cpp) は v' = clamp01(v * gainV + liftV * (1 - v))^(1/gammaV)。
+// gammaV = g, gainV = G^g * (1 + l), liftV = G^g * l と置くと線形部が G^g * (v + l) になり、
+// pow は単調なので clamp と順序を入れ替えられ、実数演算では両者が一致する (違うのは 8bit の丸めだけ)。
+// FX (Blur / Sharpen / Vignette) は GPU のカーネルが CPU の applyGaussianBlur / applySharpen /
+// applyVignette と別の式なので載せない (FX は従来どおり applyClipFxPack が CPU で処理する)。
+// RAW が非既定、LGG / offset 以外の色補正項目、gamma が GPU の下限 0.05 未満、LUT 強度が
+// (1e-4, 1] の外、GPU が null を返した場合は null を返し、呼び出し側は従来の経路に落ちる。
+// GPU が null を返し、かつ一過性の GPU 失敗 (失敗回数の増加か遮断器の閉→開) だった場合だけ
+// gpuFallbackOccurred を立ててフレームをキャッシュ不可にする。パラメータ拒否・遮断器が既に開いている・
+// RGBA64 / 8192px 超・LUT 読込失敗・ハードウェア D3D デバイスなしは決定的なので立てない。
+QImage tryGpuFullClipChainStage(const QImage &native, const ClipInfo &clip,
+                                const ColorCorrection &cc)
+{
+    // 呼び出し側の条件が緩められても RAW と LGG を融合しないための防御。
+    if (!clip.cameraRaw.isDefault())
+        return QImage();
+    // 有効なエフェクトが 1 つでもあると、GPU / CPU の LGG の ±1 LSB が後段で増幅される
+    // (閾値系で 0 / 255、Exposure +4 で 16 倍など) ので、LGG は CPU に回す
+    // (決定的な辞退。一過性の失敗には数えない)。全て無効か空なら GPU LGG を使う。
+    // 後ろに調整クリップ / 調整レイヤーが控えているとき (gpuDownstreamPending) も同じ理由で辞退する。
+    if (clipHasEnabledEffect(&clip) || gpuDownstreamPending)
+        return QImage();
+    ColorCorrection rest = cc;
+    rest.offsetR = rest.offsetG = rest.offsetB = 0.0;
+    rest.liftR = rest.liftG = rest.liftB = 0.0;
+    rest.gammaR = rest.gammaG = rest.gammaB = 0.0;
+    rest.gainR = rest.gainG = rest.gainB = 0.0;
+    if (!rest.isDefault())
+        return QImage();
+
+    gpupipe::GpuClipChainParams chain;
+    chain.hasGrade = true;
+    chain.grade.raw = clip.cameraRaw;
+    const double liftIn[3] = {cc.liftR + cc.offsetR, cc.liftG + cc.offsetG, cc.liftB + cc.offsetB};
+    const double gammaIn[3] = {cc.gammaR, cc.gammaG, cc.gammaB};
+    const double gainIn[3] = {cc.gainR, cc.gainG, cc.gainB};
+    for (int c = 0; c < 3; ++c) {
+        const double l = liftIn[c] * 0.5;
+        const double g = std::max(std::pow(2.0, gammaIn[c]), 1e-3);
+        if (!(g >= 0.05) || !std::isfinite(g))
+            return QImage();
+        const double scale = std::pow(std::pow(2.0, gainIn[c] * 2.0), g);
+        const float gainV = static_cast<float>(scale * (1.0 + l));
+        const float liftV = static_cast<float>(scale * l);
+        if (!std::isfinite(gainV) || !std::isfinite(liftV))
+            return QImage();
+        chain.grade.lift[c] = liftV;
+        chain.grade.gamma[c] = static_cast<float>(g);
+        chain.grade.gain[c] = gainV;
+    }
+    if (clip.hasLut()) {
+        if (!(clip.lutIntensity > 1e-4 && clip.lutIntensity <= 1.0))
+            return QImage();
+        chain.grade.lutIntensity = static_cast<float>(clip.lutIntensity);
+        chain.lutCubePath = clip.lutFilePath;
+    }
+    const QImage out = gpupipe::tryGpuRunFullClipChain(native, chain);
+    if (out.isNull())
+        recordTransientGpuFallback();
+    return out;
+}
+
 // S4: grade a single clip's freshly-decoded NATIVE frame exactly the way the
 // GPU preview shader grades that clip, so an export pixel-matches the preview
 // whenever a colour-corrected / LUT'd clip is on screen.
@@ -502,14 +611,27 @@ QImage gradeClipNativeFrame(const QImage &native,
 
     // Stage 0 (Wave 48/75/81) — Camera RAW (+ fused 3D LUT single-pass when no mid-stages).
     QImage img = native;
-    const bool gpuPipeOn = gpupipe::gpuShaderPipeEnabled();
+    // 遮断器が既に開いていれば GPU 段は一切試さず、CPU 出力を gpuBroken=true のキーでキャッシュさせる。
+    const bool gpuPipeOn = gpupipe::gpuShaderPipeEnabled() && !gpupipe::isGpuCircuitBroken();
     const bool gpuRawOk = gpuPipeOn && gpupipe::canGpuAccelerateCameraRaw(clip.cameraRaw);
     if (hasRaw && hasLut && !hasHsl && !hasColor && !hasCurves && gpuRawOk) {
         if (const QImage fused = gpupipe::tryGpuDevelopAndLut3D(native, clip.cameraRaw, clip.lutFilePath, static_cast<float>(clip.lutIntensity)); !fused.isNull())
             return roto::clampAlphaToInput(native, fused.convertToFormat(QImage::Format_RGBA8888));
+        recordTransientGpuFallback();
+    }
+    // Phase 3: RAW 既定 + 純 LGG (LUT なし) は GPU の 1 パス。RAW 有効 + CC 非既定は融合せず、
+    // 下の RAW -> 8bit -> CPU LGG -> LUT に落とす (中間 8bit 量子化の有無で暗部がずれるため)。
+    // LGG + LUT も融合しない: 急峻な 65^3 LUT が GPU / CPU の LGG の僅差を 2 LSB 超に増幅するので、
+    // LGG は下の CPU 経路で 8bit 境界に揃えてから Stage 4 の tryGpuApplyLut3D に渡す。
+    // GPU パイプがオフ (既定) か遮断器が開いているときは到達しない。
+    if (!hasRaw && hasColor && !hasHsl && !hasCurves && !hasLut && gpuPipeOn) {
+        if (const QImage chained = tryGpuFullClipChainStage(native, clip, effectiveColor); !chained.isNull())
+            return roto::clampAlphaToInput(native, chained.convertToFormat(QImage::Format_RGBA8888));
     }
     if (hasRaw) {
         const QImage gpuImg = gpuRawOk ? gpupipe::tryGpuDevelopCameraRaw(native, clip.cameraRaw) : QImage();
+        if (gpuRawOk && gpuImg.isNull())
+            recordTransientGpuFallback();
         img = gpuImg.isNull() ? cameraraw::developFrame(native, clip.cameraRaw) : gpuImg;
     }
     // Stage 1 — HSL secondary via the CPU twin of GLPreview's uHslq* shader
@@ -531,6 +653,8 @@ QImage gradeClipNativeFrame(const QImage &native,
     if (hasLut) {
         const QImage gpuLut = gpuPipeOn
             ? gpupipe::tryGpuApplyLut3D(img, clip.lutFilePath, static_cast<float>(clip.lutIntensity)) : QImage();
+        if (gpuPipeOn && gpuLut.isNull())
+            recordTransientGpuFallback();
         if (!gpuLut.isNull()) img = gpuLut;
         else if (const LutData lut = LutImporter::loadCubeFile(clip.lutFilePath); lut.isValid())
             img = LutImporter::applyLutWithIntensity(img, lut, clip.lutIntensity);
@@ -540,6 +664,33 @@ QImage gradeClipNativeFrame(const QImage &native,
     // US-1004: the RGB888 stages drop alpha, so restore the input's alpha
     // (roto exterior, alpha media); a no-op for an opaque input.
     return roto::clampAlphaToInput(native, img.convertToFormat(QImage::Format_RGBA8888));
+}
+
+// GaussianBlur / Bloom は GPU パイプが有効で遮断器が閉じていれば GPU (GpuShaderPipeline) で試す。
+// GPU 版は CPU (applyGaussianBlur / applyBloom) と同じ式・同じ Format_ARGB32 出力で、8bit の差は
+// 2 以内 (CPU の誤差拡散と GPU の四捨五入の差)。GPU が null を返したら CPU の applyEffect に落ちる。
+// エフェクトマスク付きは applyEffect の blendEffectMask を通すため CPU のまま。
+// GPU パイプ (VEDITOR_GPU_SHADER_PIPE / 設定) が無効なら従来の CPU 出力とバイト単位で同じ。
+// GaussianBlur / Bloom は後ろに有効なエフェクトが 1 つでもあれば CPU のまま (laterEffectEnabled)。
+// CPU と GPU の丸め (Blur の誤差拡散、Bloom の intensity の float32 化) による ±1 LSB の差を、後段の
+// 閾値系 (Bloom の明部抽出・キーヤー等) が 0 / 255 の差に増幅しうるため。GPU に載せるのは最後の
+// 有効エフェクトである GaussianBlur / Bloom だけ。クリップの外でも、後ろに調整クリップ / 調整レイヤーが
+// 控えているとき (gpuDownstreamPending) は同じ理由で CPU のまま。
+QImage applyClipEffect(const QImage &input, const VideoEffect &effect, bool laterEffectEnabled)
+{
+    const bool gpuCandidate = effect.enabled && !effect.hasActiveEffectMask()
+        && !laterEffectEnabled && !gpuDownstreamPending
+        && (effect.type == VideoEffectType::GaussianBlur
+            || effect.type == VideoEffectType::Bloom);
+    if (gpuCandidate && gpupipe::gpuShaderPipeEnabled() && !gpupipe::isGpuCircuitBroken()) {
+        const QImage gpu = effect.type == VideoEffectType::GaussianBlur
+            ? gpupipe::tryGpuApplyGaussianBlur(input, effect.param1)
+            : gpupipe::tryGpuApplyBloom(input, effect.param1, effect.param2, effect.param3);
+        if (!gpu.isNull())
+            return gpu;
+        recordTransientGpuFallback();
+    }
+    return VideoEffectProcessor::applyEffect(input, effect);
 }
 
 // S5 — FX PACK stage. Apply the clip's per-clip video-effect stack exactly
@@ -614,11 +765,17 @@ QImage applyClipFxPack(const QImage &graded, const ClipInfo &clip,
                              || e.type == VideoEffectType::LumaKey
                              || e.type == VideoEffectType::ColorKey);
     });
+    // i 番目より後ろに有効なエフェクトがあるか (applyClipEffect の GaussianBlur / Bloom GPU 判定用)。
+    const auto laterEffectEnabled = [&effects](int i) {
+        return std::any_of(effects.begin() + i + 1, effects.end(),
+                           [](const VideoEffect &e) { return e.enabled; });
+    };
     if (hasKeyer || roto::hasTranslucentPixel(graded) || transparentEdge) {
         alphaCarryLoopEntries.fetch_add(1, std::memory_order_relaxed);
         QImage result = graded;
         QImage alphaCarrier = graded;
-        for (const VideoEffect &effect : effects) {
+        for (int i = 0; i < effects.size(); ++i) {
+            const VideoEffect &effect = effects[i];
             const bool moves = effect.enabled && effect.type != VideoEffectType::None
                 && roto::effectMovesPixels(effect.type);
             // US-1301: DisplacementMap / LensDistortion move the alpha carried so
@@ -630,7 +787,7 @@ QImage applyClipFxPack(const QImage &graded, const ClipInfo &clip,
                 && (effect.type == VideoEffectType::DisplacementMap
                     || effect.type == VideoEffectType::LensDistortion);
             const QImage in = restoreCarried ? roto::clampAlphaToInput(alphaCarrier, result) : result;
-            result = VideoEffectProcessor::applyEffect(in, effect);
+            result = applyClipEffect(in, effect, laterEffectEnabled(i));
             alphaCarrier = moves ? result : roto::clampAlphaToInput(alphaCarrier, result);
         }
         return alphaCarrier.convertToFormat(QImage::Format_RGBA8888);
@@ -640,13 +797,64 @@ QImage applyClipFxPack(const QImage &graded, const ClipInfo &clip,
     // applyColorCorrection is a strict no-op (VideoEffect.cpp:158), so this is
     // purely the effect stack applied in ClipInfo order — identical to the
     // Exporter call at Exporter.cpp:494 minus the (already-done) CC.
-    const QImage out = VideoEffectProcessor::applyEffectStack(
-        graded, ColorCorrection(), effects);
+    // applyEffectStack(graded, ColorCorrection(), effects) is exactly this loop
+    // over applyEffect (default CC returns its input); the loop lets
+    // GaussianBlur / Bloom take the GPU path (applyClipEffect).
+    QImage out = graded;
+    for (int i = 0; i < effects.size(); ++i)
+        out = applyClipEffect(out, effects[i], laterEffectEnabled(i));
 
     // applyEffectStack emits Format_RGB888; restore the decoder's RGBA8888 so
     // downstream scale/composite is unchanged (same contract gradeClipNativeFrame
     // preserves for S2/S3/S4).
     return out.convertToFormat(QImage::Format_RGBA8888);
+}
+
+// Phase 3: renderClipLayerSource のクリップ段 (applyClipFxStackFromSource = VFX -> グレード ->
+// FX -> メッシュワープ) を ClipStageCache に載せるキー。空ならキャッシュしない。
+// computeClipKey (GpuSmartRenderCache.cpp) はクリップの値、ソース / LUT の内容指紋、sourcePtsUs、
+// サイズ、GPU、描画用の環境変数を入れる。入らないものはここで足すか対象外にする:
+// - 段の入力画像: roto / ブラシ / スタビライザ / ネスト / デコード方向などキー外の値でも変わるので、
+//   入力の QImage::cacheKey() (画像データの通し番号 + detach 回数) を足す。一致するのは同じ画素を
+//   共有している画像 (デコードキャッシュのヒットなど) だけ。
+// - clipLocalSeconds: キーフレーム (effectiveColorCorrectionAt / effectiveHslSecondaryAt) は
+//   クリップ内時刻で決まり、同じ sourcePts に別の時刻が来うるので足す。
+// - GPU のサーキットブレーカ: 開くと CPU 経路に変わるので足す (gpuOn / gpuBroken は呼び出し側が
+//   描画の前後で同じ値か確かめてから保存する)。
+// - 有効な FX があるクリップは対象外: VideoEffectProcessor の set*ForTesting (スレッド局所) など
+//   キーに入らない切替があり、selftest が同じフレームの再描画で結果と呼び出し回数を確かめている。
+// - メッシュワープ / パペットは対象外: setMeshWarpDisabledForTesting / puppetpin::disabledForTesting
+//   がキーに入らない。
+// - 8bit (RGBA8888) 入力かつ VEDITOR_HDR_EXPORT16 オフのときだけ (16bit HDR 経路は対象外)。
+// - グレードの無いクリップは段がほぼ素通しなので対象外 (キー計算のファイル stat を省く)。
+// プロキシはこの経路では clip.filePath の差し替えとして届き (内容指紋と入力サイズに入る)、
+// レンダラにプロキシの状態は無いので proxyMode は false。
+QByteArray clipStageCacheKey(const QImage &raw, const ClipInfo &clip, double sourceSec,
+                             double localSec, bool gpuOn, bool gpuBroken)
+{
+    if (raw.isNull() || raw.format() != QImage::Format_RGBA8888 || hdrexport16::enabledFromEnv())
+        return QByteArray();
+    const bool hasGrade = !clip.cameraRaw.isDefault() || clip.hasLut()
+        || clip.colorCurves.hasCurves() || !clip.colorCorrection.isDefault()
+        || clip.hslSecondary.isActive();
+    if (!hasGrade || clip.hasMeshWarp() || !clip.puppetPins.isEmpty()
+        || (!clip.uid.isEmpty() && puppet::hasRig(clip.uid)))
+        return QByteArray();
+    for (const VideoEffect &effect : clip.effects) {
+        if (effect.enabled)
+            return QByteArray();
+    }
+    QByteArray key = gpupipe::ClipStageCache::computeClipKey(
+        clip, qRound64(sourceSec * 1000000.0), raw.size(), gpuOn, /*proxyMode=*/false);
+    if (key.isEmpty())
+        return key;
+    const qint64 imageId = raw.cacheKey();
+    key.append(reinterpret_cast<const char *>(&imageId), sizeof(imageId));
+    key.append(reinterpret_cast<const char *>(&localSec), sizeof(localSec));
+    key.append(gpuBroken ? '\1' : '\0');
+    // 後段に調整クリップ / 調整レイヤーがあると GPU LGG を辞退するので、経路の違う絵を混ぜない。
+    key.append(gpuDownstreamPending ? '\1' : '\0');
+    return key;
 }
 
 } // namespace
@@ -662,6 +870,17 @@ bool activeRollingShutterEffect(const VideoEffect &effect)
         && std::isfinite(effect.param3) && effect.param3 > 0.0;
 }
 
+// 64bit FNV-1a(fps キャッシュキーの先頭バイトハッシュ用)
+quint64 rollingShutterHeadHash(const QByteArray &bytes)
+{
+    quint64 h = 14695981039346656037ULL;
+    for (const char c : bytes) {
+        h ^= static_cast<quint8>(c);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
 double rollingShutterSourceFps(const ClipInfo &clip)
 {
     // Same stream-rate priority as VideoPlayer::videoFrameDurationUs.
@@ -669,9 +888,37 @@ double rollingShutterSourceFps(const ClipInfo &clip)
     double fps = 30.0;
     if (clip.filePath.isEmpty() || clip.filePath.startsWith(QStringLiteral("veditor://")))
         return fps;
+    // 毎フレームの avformat_open_input を避けるキャッシュ。キーはパス + mtime + サイズ +
+    // 先頭 4096 バイトの FNV-1a 64bit で、同じ mtime・サイズのままヘッダ(Y4M 等)が
+    // 差し替わっても取り直す。先頭を読めない場合はキャッシュを参照も登録もしない。
+    // 有効なレートを実際に取得できた時だけ入れ、
+    // 開けない・stream info 失敗・動画ストリーム無し・レート不正(30 Hz フォールバック)は
+    // 後で状態が変わる可能性があるのでキャッシュしない。
+    static QMutex fpsCacheMutex;
+    static QHash<QString, double> fpsCache;
+    const QFileInfo info(clip.filePath);
+    QString cacheKey;
+    QFile headFile(clip.filePath);
+    if (headFile.open(QIODevice::ReadOnly)) {
+        const QByteArray head = headFile.read(4096);
+        if (headFile.error() == QFileDevice::NoError) {
+            cacheKey = clip.filePath + QLatin1Char('|')
+                + QString::number(info.lastModified().toMSecsSinceEpoch()) + QLatin1Char('|')
+                + QString::number(info.size()) + QLatin1Char('|')
+                + QString::number(rollingShutterHeadHash(head), 16);
+        }
+        headFile.close();
+    }
+    if (!cacheKey.isEmpty()) {
+        QMutexLocker locker(&fpsCacheMutex);
+        const auto it = fpsCache.constFind(cacheKey);
+        if (it != fpsCache.constEnd())
+            return it.value();
+    }
     AVFormatContext *format = nullptr;
     if (avformat_open_input(&format, clip.filePath.toUtf8().constData(), nullptr, nullptr) < 0)
         return fps;
+    bool gotRate = false;
     if (avformat_find_stream_info(format, nullptr) >= 0) {
         for (unsigned i = 0; i < format->nb_streams; ++i) {
             const AVStream *stream = format->streams[i];
@@ -680,12 +927,21 @@ double rollingShutterSourceFps(const ClipInfo &clip)
             AVRational rate = stream->avg_frame_rate;
             if (rate.num <= 0 || rate.den <= 0)
                 rate = stream->r_frame_rate;
-            if (rate.num > 0 && rate.den > 0)
-                fps = av_q2d(rate);
+            if (rate.num > 0 && rate.den > 0) {
+                const double q = av_q2d(rate);
+                if (std::isfinite(q) && q > 0.0) {
+                    fps = q;
+                    gotRate = true;
+                }
+            }
             break;
         }
     }
     avformat_close_input(&format);
+    if (gotRate && !cacheKey.isEmpty()) {
+        QMutexLocker locker(&fpsCacheMutex);
+        fpsCache.insert(cacheKey, fps);
+    }
     return fps;
 }
 } // namespace
@@ -1043,9 +1299,16 @@ QImage applyAdjustmentClipsAtTrack(const QImage &input,
                                    int trackIndex)
 {
     QImage out = input;
-    for (const ActiveAdjustmentClip &adjustment : adjustments) {
+    for (int i = 0; i < adjustments.size(); ++i) {
+        const ActiveAdjustmentClip &adjustment = adjustments[i];
         if (adjustment.trackIndex != trackIndex)
             continue;
+        // 同じトラックの後ろの調整クリップにエフェクトがあれば、この段の GPU Blur / Bloom は辞退する。
+        const bool laterOnTrack = std::any_of(adjustments.begin() + i + 1, adjustments.end(),
+            [trackIndex](const ActiveAdjustmentClip &later) {
+                return later.trackIndex == trackIndex && clipHasEnabledEffect(later.clip);
+            });
+        const GpuDownstreamScope downstream(laterOnTrack);
         out = applyAdjustmentClipStack(
             out.convertToFormat(QImage::Format_RGBA8888),
             adjustment);
@@ -1201,24 +1464,36 @@ QImage applyClipMask(const QImage &frame, const ClipInfo &clip, double sourceSec
 // comp.gradingEnabled=false (AdjustmentLayer.cpp:134-148); we then return
 // the input UNTOUCHED so a clip with no adjustment layer stays byte-identical
 // to S2/S3/S4/S5 (no format round-trip, no rounding).
-QImage applyAdjustmentLayers(const QImage &composited,
-                             const QVector<AdjustmentLayer> &layers,
-                             qint64 usec)
+namespace {
+
+// applyAdjustmentLayers が掛ける補正。無効か恒等なら既定値 (isDefault())。
+ColorCorrection adjustmentLayersCorrection(const QVector<AdjustmentLayer> &layers, qint64 usec)
 {
     const AdjustmentLayerComposite comp =
         composeAdjustmentLayersAt(layers, usec);
+    ColorCorrection cc;                       // identity
     if (!comp.gradingEnabled)
-        return composited;                   // strict no-op == S2..S5 byte path
+        return cc;
 
     // Translate the genuine composite into a ColorCorrection using the
     // documented GLPreview merge mapping (see header comment). Lift + gain
     // channels only — the parameters whose CPU twin in applyColorCorrection
     // is byte-faithful to the grade shader (S4-proven).
-    ColorCorrection cc;                       // identity
     cc.liftR = comp.lift[0];  cc.liftG = comp.lift[1];  cc.liftB = comp.lift[2];
     cc.gainR = comp.gain[0];  cc.gainG = comp.gain[1];  cc.gainB = comp.gain[2];
+    return cc;
+}
+
+} // namespace
+
+QImage applyAdjustmentLayers(const QImage &composited,
+                             const QVector<AdjustmentLayer> &layers,
+                             qint64 usec)
+{
+    // strict no-op == S2..S5 byte path when disabled or identity.
+    const ColorCorrection cc = adjustmentLayersCorrection(layers, usec);
     if (cc.isDefault())
-        return composited;                    // composite enabled but identity
+        return composited;
 
     // Genuine CPU grading SSOT — the very function S4 proved is the grade
     // shader's CPU twin. applyColorCorrection emits Format_RGB888; restore
@@ -2089,7 +2364,26 @@ QImage renderClipLayerSource(const Timeline *timeline,
         fx = applyClipFxStackWithEchoFromSource(
             raw, clip, localSec, sourceSec, echoFrameProvider, rampMapping);
     } else {
-        fx = applyClipFxStackFromSource(raw, clip, localSec);
+        // Phase 3: クリップ段キャッシュ (キーの範囲と対象外は clipStageCacheKey)。
+        const bool gpuOn = gpupipe::gpuShaderPipeEnabled();
+        const bool gpuBroken = gpupipe::isGpuCircuitBroken();
+        const QByteArray stageKey = clipStageCacheKey(raw, clip, sourceSec, localSec, gpuOn, gpuBroken);
+        gpupipe::ClipStageCache &stageCache = gpupipe::ClipStageCache::instance();
+        if (stageKey.isEmpty() || !stageCache.lookup(stageKey, &fx)) {
+            // GPU 呼び出しが null で CPU に落ちた回を検出する。入れ子レンダでも外側の判定を
+            // 壊さないよう、外側の値を退避してから false にし、終わったら OR して戻す。
+            const bool outerGpuFallback = gpuFallbackOccurred;
+            gpuFallbackOccurred = false;
+            fx = applyClipFxStackFromSource(raw, clip, localSec);
+            const bool stageGpuFallback = gpuFallbackOccurred;
+            gpuFallbackOccurred = outerGpuFallback || stageGpuFallback;
+            // 描画中に GPU 設定 / ブレーカが変わった結果、GPU が一時的に null を返して CPU に
+            // 落ちた結果はキーと違う経路の絵なので保存しない。
+            if (!stageKey.isEmpty() && !stageGpuFallback
+                && gpupipe::gpuShaderPipeEnabled() == gpuOn
+                && gpupipe::isGpuCircuitBroken() == gpuBroken)
+                stageCache.insert(stageKey, fx);
+        }
     }
     if (creative::hasAnyActiveConfig() && !clip.uid.isEmpty() && !fx.isNull()) {
         const creative::ClipCreativeConfig ccfg = creative::configForClip(clip.uid);
@@ -2500,11 +2794,45 @@ QImage renderFrameFromTracks(const Timeline *timeline,
         (applyTimelineGlobals && timeline) ? timeline->adjustmentLayers()
         : nestedSidecars                   ? nestedSidecars->adjustments
                                            : QVector<AdjustmentLayer>();
+    const bool passAdjustmentsGrade =
+        !adjustmentLayersCorrection(passAdjustments, sampledUsec).isDefault();
+    // RM-3: bind the carrier snapshot to a LOCAL value (Timeline::
+    // trackMatteEntries() now returns by value) so this worker thread
+    // never aliases a hash the GUI thread may be reassigning.
+    const QHash<QString, TimelineTrackMatteEntry> trackMatteEntries = applyTimelineGlobals
+        ? trackMatteClipEntriesForTimeline(timeline)
+        : nestedSidecars ? nestedSidecars->matte : QHash<QString, TimelineTrackMatteEntry>();
+    // 下の層収集と同じ選び方で、エフェクトを持つ調整クリップのトラックを先に拾う
+    // (クリップの GPU 段が後段の調整クリップを知るため。activeAdjustments は収集中に埋まる)。
+    QVector<int> effectAdjustmentTracks;
+    for (int t = 0; t < tracks.size(); ++t) {
+        if (tracks[t].hidden || tracks[t].clips.isEmpty())
+            continue;
+        double start = 0.0;
+        const int idx = selectClip(t, /*clampToFirst=*/t == 0, &start);
+        if (idx < 0)
+            continue;
+        const ClipInfo &c = tracks[t].clips[idx];
+        if (c.isAdjustment && !clipenabletest::disabled(c) && clipHasEnabledEffect(&c))
+            effectAdjustmentTracks.append(t);
+    }
+    // トラック t のクリップの後ろに調整クリップ / 調整レイヤーが控えるか。マットなしの合成は
+    // 上のトラックから V1 へ (t' < t の調整クリップが後)、マット合成は合成後に t' >= 1 を全て掛ける。
+    // マットの有無は層の収集後に決まるので、マット指定があれば後者も含めて控えめに判定する。
+    const auto clipFollowedByAdjustment = [&](int t) {
+        if (passAdjustmentsGrade)
+            return true;
+        return std::any_of(effectAdjustmentTracks.begin(), effectAdjustmentTracks.end(),
+            [&](int adjTrack) {
+                return adjTrack < t || (!trackMatteEntries.isEmpty() && adjTrack >= 1);
+            });
+    };
     // US-1707: every top-level clip layer source of this composition.
     auto layerSource = [&](int t, int clipIdx, const ClipInfo &c,
                            double sourceSec, double localSec,
                            bool promoteMaskTo16,
                            const RampSourceMapping *rampMapping) {
+        const GpuDownstreamScope downstream(clipFollowedByAdjustment(t));
         return renderClipLayerSource(
             timeline, rotoEntries, t, clipIdx, c, sourceSec, localSec, outSize,
             sequenceDepth, sequenceSnapshot, sequenceStack, projectLights,
@@ -3019,14 +3347,9 @@ QImage renderFrameFromTracks(const Timeline *timeline,
         }
     }
 
-    // RM-3: bind the carrier snapshot to a LOCAL value (Timeline::
-    // trackMatteEntries() now returns by value) so this worker thread
-    // never aliases a hash the GUI thread may be reassigning.
+    // RM-3: trackMatteEntries is the local snapshot taken above.
     {
-        if (const QHash<QString, TimelineTrackMatteEntry> trackMatteEntries = applyTimelineGlobals
-                ? trackMatteClipEntriesForTimeline(timeline)
-                : nestedSidecars ? nestedSidecars->matte : QHash<QString, TimelineTrackMatteEntry>();
-            !trackMatteEntries.isEmpty()) {
+        if (!trackMatteEntries.isEmpty()) {
             QHash<QString, int> indexByClipId;
             for (int i = 0; i < renderLayers.size(); ++i)
                 indexByClipId.insert(localClipId(i), i);
@@ -3102,6 +3425,18 @@ QImage renderFrameFromTracks(const Timeline *timeline,
 
     auto applyAdjustmentClipsAtTrack =
         [&](const QImage &input, int trackIndex) -> QImage {
+            // 後で掛かる調整クリップ (マットなし: 上から V1 へなので t' < trackIndex、マット合成:
+            // t = 1.. の昇順なので t' > trackIndex) か調整レイヤーがあれば GPU Blur / Bloom を辞退する。
+            // 同じトラック内の後ろの調整クリップは tlrender::applyAdjustmentClipsAtTrack が見る。
+            const bool followed = passAdjustmentsGrade
+                || std::any_of(activeAdjustments.begin(), activeAdjustments.end(),
+                       [&](const ActiveAdjustmentClip &later) {
+                           const bool after = hasTrackMatteLayer
+                               ? later.trackIndex > trackIndex
+                               : later.trackIndex < trackIndex;
+                           return after && clipHasEnabledEffect(later.clip);
+                       });
+            const GpuDownstreamScope downstream(followed);
             return tlrender::applyAdjustmentClipsAtTrack(input, activeAdjustments, trackIndex);
         };
 

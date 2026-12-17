@@ -1,15 +1,16 @@
 #include "ProxyManager.h"
+#include "ProxyTranscoder.h"
 
-#include "libavcore/Decode.h"
-#include "libavcore/Encode.h"
 #include "libavcore/Probe.h"
 
 #include <algorithm>
 #include <atomic>
-#include <cmath>
 #include <cstdint>
 #include <optional>
+#include <utility>
 
+#include <QCoreApplication>
+#include <QWaitCondition>
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
@@ -21,17 +22,18 @@
 #include <QStandardPaths>
 #include <QCryptographicHash>
 #include <QDirIterator>
+#include <QRegularExpression>
 #include <QTextStream>
 #include <QSettings>
 #include <QMutex>
 #include <QMutexLocker>
 #include <QMetaObject>
 
-extern "C" {
-#include <libavutil/avutil.h>
-#include <libavutil/frame.h>
-#include <libavutil/imgutils.h>
-#include <libavutil/mathematics.h>
+namespace ProxyTranscoder {
+QString automaticEncoderForFingerprint();
+ProxyTranscodeResult transcodeWithEncoder(const ProxyTranscodeJob &job,
+                                          const ProxyTranscodeOptions &options,
+                                          const QString &encoderOverride);
 }
 
 namespace {
@@ -51,271 +53,62 @@ int g_cachedProxyDirRevision = -1;
 // scheduling — defend at the data instead.
 QMutex g_proxyDirMutex;
 
-struct ProxyTranscodeJob {
-    QString originalPath;
-    QString proxyPath;
-    QString clipName;
-    ProxyConfig config;
-    QualityPreset preset = QualityPreset::Medium;
-    qint64 durationUs = 0;
-};
-
-struct ProxyTranscodeResult {
-    bool success = false;
-    bool cancelled = false;
-    QString error;
-    QString activeEncoderName;
-    int framesEncoded = 0;
-};
-
-bool proxyEncoderAvailableForInProcess(const std::string &name)
+// A custom storage directory may also contain original footage. Only sweep
+// SHA-1 proxy names (legacy or fingerprinted) and their temporary outputs.
+QStringList proxyFiles(bool partsOnly)
 {
-    // The bundled libavcodec build exposes only Media Foundation H.264 on
-    // Windows and software libx264 elsewhere; NVENC/QSV/AMF GPU encoders are
-    // not in the registry. Reject them up-front so a stale user override does
-    // not propagate into an unavailable encoder request to FrameEncoder.
-    if (name == "h264_nvenc" || name == "h264_qsv" || name == "h264_amf")
-        return false;
-    // Prefer the in-process Media Foundation path when present; libx264 is
-    // only a non-Windows/developer fallback for builds without h264_mf.
-    if (name == "libx264" && libavcore::encoderAvailable("h264_mf"))
-        return false;
-    return libavcore::encoderAvailable(name);
-}
-
-QString inProcessH264FallbackEncoderName()
-{
-    static const char *const kOrder[] = {
-        "h264_mf",
-        "libx264",
-        "mpeg4",
-    };
-    for (const char *name : kOrder) {
-        if (proxyEncoderAvailableForInProcess(name))
-            return QString::fromLatin1(name);
+    static const QRegularExpression name(
+        QStringLiteral(R"(^[0-9a-f]{40}(-[0-9a-f]{8})?\.mp4(\.part-.+)?$)"));
+    QStringList files;
+    QDirIterator it(ProxyManager::proxyDir(), QDir::Files | QDir::NoSymLinks);
+    while (it.hasNext()) {
+        const QString path = it.next();
+        const auto match = name.match(it.fileName());
+        if (match.hasMatch() && (!partsOnly || match.capturedStart(2) >= 0))
+            files.append(path);
     }
-    return QStringLiteral("libx264");
+    return files;
 }
 
-int fpsFromRational(AVRational rate)
+bool writeProxyIndex(const QString &path, const QByteArray &data)
 {
-    if (rate.num <= 0 || rate.den <= 0)
-        return 30;
-    const double fps = av_q2d(rate);
-    if (!std::isfinite(fps) || fps <= 0.0)
-        return 30;
-    return std::clamp(static_cast<int>(std::lround(fps)), 1, 240);
+    QFile tmp(path + QStringLiteral(".tmp-") + QString::number(QCoreApplication::applicationPid()));
+    if (!tmp.open(QIODevice::WriteOnly | QIODevice::Truncate)) return false;
+    const bool written = tmp.write(data) == data.size() && tmp.flush();
+    tmp.close();
+    if (written && ProxyTranscoder::atomicReplace(tmp.fileName(), path)) return true;
+    tmp.remove();
+    return false;
 }
 
-int64_t proxyVideoBitrateBits(const ProxyConfig &config,
-                              QualityPreset preset,
-                              int fps)
-{
-    const double bitsPerPixel =
-        (preset == QualityPreset::High) ? 0.18 :
-        (preset == QualityPreset::Low)  ? 0.07 : 0.11;
-    const int safeFps = std::clamp(fps, 1, 240);
-    const double target =
-        static_cast<double>(std::max(1, config.proxyWidth))
-        * static_cast<double>(std::max(1, config.proxyHeight))
-        * static_cast<double>(safeFps)
-        * bitsPerPixel;
-
-    const int64_t floor =
-        (preset == QualityPreset::High) ? 1'200'000 :
-        (preset == QualityPreset::Low)  ?   400'000 : 800'000;
-    return std::max<int64_t>(floor, static_cast<int64_t>(target));
 }
 
-void postProxyProgress(ProxyManager *manager,
-                       const QString &clipName,
-                       int percent)
-{
-    QMetaObject::invokeMethod(manager,
-                              "proxyProgress",
-                              Qt::QueuedConnection,
-                              Q_ARG(QString, clipName),
-                              Q_ARG(int, percent));
-}
+// Already running decoders keep their state when playback starts. Excess
+// jobs sleep at the next cancellation checkpoint without queuing more frames.
+struct ProxyManager::PlaybackGate {
+    QMutex mutex;
+    QWaitCondition resumed;
+    bool paused = false;
 
-ProxyTranscodeResult runProxyTranscode(const ProxyTranscodeJob &job,
-                                       std::atomic_bool &cancelRequested)
-{
-    ProxyTranscodeResult result;
-
-    QFile::remove(job.proxyPath);
-
-    libavcore::MediaDecoder decoder;
-    if (auto err = decoder.open(job.originalPath.toUtf8().constData(), false)) {
-        result.error = QString::fromStdString(*err);
-        return result;
-    }
-
-    const libavcore::VideoStreamProps props = decoder.videoProps();
-    const int fps = fpsFromRational(props.frameRate);
-
-    libavcore::EncodeRequest request;
-    request.width = job.config.proxyWidth;
-    request.height = job.config.proxyHeight;
-    request.fps = fps;
-    request.videoBitrateBits =
-        proxyVideoBitrateBits(job.config, job.preset, fps);
-    request.outputPath = job.proxyPath.toUtf8().constData();
-    request.audioSourcePath = job.originalPath.toUtf8().constData();
-    // Seed the request with the encoder the in-process fallback chain would
-    // actually resolve to (h264_mf on Windows, libx264 elsewhere). A bare
-    // "libx264" here would be self-contradictory: encoderAvailableHook below
-    // reports it unavailable whenever h264_mf is registered. FrameEncoder
-    // re-runs its own fallback chain regardless, but starting from the real
-    // candidate keeps the request internally consistent and the diagnostics
-    // accurate.
-    request.videoCodecName =
-        inProcessH264FallbackEncoderName().toUtf8().constData();
-    request.encoderAvailableHook = proxyEncoderAvailableForInProcess;
-
+    void setPaused(bool pause)
     {
-        libavcore::FrameEncoder encoder;
-        if (auto err = encoder.open(request)) {
-            result.error = QString::fromStdString(*err);
-            QFile::remove(job.proxyPath);
-            return result;
-        }
-        result.activeEncoderName =
-            QString::fromStdString(encoder.activeEncoderName());
-
-        AVFrame *scaledFrame = av_frame_alloc();
-        SwsContext *sws = nullptr;
-        if (!scaledFrame) {
-            result.error = QStringLiteral("Failed to allocate proxy frame");
-        } else {
-            const AVPixelFormat dstFmt = encoder.outputPixelFormat();
-            scaledFrame->format = dstFmt;
-            scaledFrame->width = job.config.proxyWidth;
-            scaledFrame->height = job.config.proxyHeight;
-            int rc = av_frame_get_buffer(scaledFrame, 32);
-            if (rc < 0) {
-                result.error =
-                    QStringLiteral("Failed to allocate proxy frame buffer");
-            }
-
-            int64_t nextPts = 0;
-            int lastProgress = -1;
-            const AVRational usTimeBase{1, AV_TIME_BASE};
-            AVFrame *frame = nullptr;
-
-            while (result.error.isEmpty()
-                   && (frame = decoder.nextVideoFrame())) {
-                if (cancelRequested.load(std::memory_order_acquire)) {
-                    result.cancelled = true;
-                    break;
-                }
-
-                const AVPixelFormat srcFmt =
-                    static_cast<AVPixelFormat>(frame->format);
-                sws = sws_getCachedContext(sws,
-                                           frame->width,
-                                           frame->height,
-                                           srcFmt,
-                                           job.config.proxyWidth,
-                                           job.config.proxyHeight,
-                                           dstFmt,
-                                           SWS_BILINEAR,
-                                           nullptr,
-                                           nullptr,
-                                           nullptr);
-                if (!sws) {
-                    result.error =
-                        QStringLiteral("Failed to create proxy scaler");
-                    break;
-                }
-
-                rc = av_frame_make_writable(scaledFrame);
-                if (rc < 0) {
-                    result.error =
-                        QStringLiteral("Proxy frame buffer is not writable");
-                    break;
-                }
-
-                sws_scale(sws,
-                          frame->data,
-                          frame->linesize,
-                          0,
-                          frame->height,
-                          scaledFrame->data,
-                          scaledFrame->linesize);
-
-                scaledFrame->color_primaries = frame->color_primaries;
-                scaledFrame->color_trc = frame->color_trc;
-                scaledFrame->colorspace = frame->colorspace;
-                scaledFrame->color_range = frame->color_range;
-
-                if (!encoder.pushFrameNative(scaledFrame, nextPts++)) {
-                    result.error =
-                        QStringLiteral("Encoder rejected proxy frame");
-                    break;
-                }
-                ++result.framesEncoded;
-
-                if (job.durationUs > 0) {
-                    int64_t elapsedUs = AV_NOPTS_VALUE;
-                    const int64_t ts =
-                        (frame->best_effort_timestamp != AV_NOPTS_VALUE)
-                            ? frame->best_effort_timestamp
-                            : frame->pts;
-                    if (ts != AV_NOPTS_VALUE && props.timeBase.num > 0
-                        && props.timeBase.den > 0) {
-                        elapsedUs = av_rescale_q(ts,
-                                                 props.timeBase,
-                                                 usTimeBase);
-                    } else {
-                        elapsedUs = av_rescale_q(result.framesEncoded,
-                                                 AVRational{1, fps},
-                                                 usTimeBase);
-                    }
-
-                    if (elapsedUs != AV_NOPTS_VALUE) {
-                        const int percent = std::clamp<int>(
-                            static_cast<int>((elapsedUs * 100)
-                                             / job.durationUs),
-                            0,
-                            100);
-                        if (percent != lastProgress) {
-                            lastProgress = percent;
-                            postProxyProgress(&ProxyManager::instance(),
-                                              job.clipName,
-                                              percent);
-                        }
-                    }
-                }
-            }
-        }
-
-        if (cancelRequested.load(std::memory_order_acquire))
-            result.cancelled = true;
-
-        if (!result.cancelled && result.error.isEmpty()) {
-            if (result.framesEncoded <= 0) {
-                result.error = QStringLiteral("No video frames decoded");
-            } else if (auto err = encoder.finalize()) {
-                result.error = QString::fromStdString(*err);
-            } else {
-                result.success = QFile::exists(job.proxyPath);
-            }
-        }
-
-        if (sws)
-            sws_freeContext(sws);
-        av_frame_free(&scaledFrame);
+        QMutexLocker lock(&mutex);
+        paused = pause;
+        if (!paused) resumed.wakeAll();
     }
 
-    if (!result.success)
-        QFile::remove(job.proxyPath);
+    bool waitUntilRunnable(const std::atomic_bool &cancelled)
+    {
+        QMutexLocker lock(&mutex);
+        while (paused && !cancelled.load()) resumed.wait(&mutex);
+        return cancelled.load();
+    }
+};
 
-    if (!result.success && result.error.isEmpty() && !result.cancelled)
-        result.error = QStringLiteral("Proxy encode failed");
-
-    return result;
-}
+void ProxyManager::ActiveJob::cancel() const
+{
+    cancelToken->store(true);
+    gate->setPaused(false);
 }
 
 ProxyManager &ProxyManager::instance()
@@ -357,23 +150,19 @@ QString ProxyManager::computeConfigFingerprint(const ProxyConfig &cfg,
 {
     const char *presetTag = (preset == QualityPreset::High) ? "H"
                           : (preset == QualityPreset::Low)  ? "L" : "M";
-    return QString("%1|%2|%3x%4").arg(encoder, QString(presetTag),
+    return QString("v2|%1|%2|%3x%4").arg(encoder, QString(presetTag),
                                        QString::number(cfg.proxyWidth),
                                        QString::number(cfg.proxyHeight));
 }
 
 ProxyManager::~ProxyManager()
 {
-    if (m_thread) {
-        m_cancelRequested.store(true, std::memory_order_release);
-        m_thread->wait();
-        delete m_thread;
-        m_thread = nullptr;
+    for (const auto &job : std::as_const(m_activeJobs))
+        job.cancel();
+    for (const auto &job : std::as_const(m_activeJobs)) {
+        job.thread->wait();
+        delete job.thread;
     }
-    // At process teardown the event loop is gone, so the worker's queued
-    // completion lambda (which normally clears this) will never run. Reset
-    // it here so the in-flight guard reflects reality during destruction.
-    m_workerInFlight = false;
 }
 
 void ProxyManager::setConfig(const ProxyConfig &config)
@@ -381,21 +170,28 @@ void ProxyManager::setConfig(const ProxyConfig &config)
     m_config = config;
 }
 
-void ProxyManager::generateProxy(const QString &originalFilePath)
+bool ProxyManager::enqueueProxy(const QString &path)
 {
-    if (!QFile::exists(originalFilePath))
-        return;
+    if (!QFile::exists(path))
+        return false;
 
-    const QString key = normalizePath(originalFilePath);
-    if (key.isEmpty())
-        return;
-
-    if (m_entries.contains(key)) {
-        auto status = m_entries[key].status;
-        if (status == ProxyStatus::Ready || status == ProxyStatus::Generating)
-            return;
+    const QString key = normalizePath(path);
+    if (key.isEmpty() || m_queue.contains(key))
+        return false;
+    auto active = m_activeJobs.find(key);
+    if (active != m_activeJobs.end()) {
+        if (active->cancelToken->load()) active->pendingRequeue = true;
+        return false;
     }
 
+    const auto it = m_entries.constFind(key);
+    if (it != m_entries.constEnd()
+        && (it->status == ProxyStatus::Generating
+            || (it->status == ProxyStatus::Ready && !isEntryStale(it.value()))))
+        return false;
+
+    if (it != m_entries.constEnd() && it->status == ProxyStatus::Ready)
+        m_previousEntries.insert(key, it.value());
     ProxyEntry entry;
     entry.originalPath = key;
     entry.proxyPath = proxyFilePath(key);
@@ -404,45 +200,23 @@ void ProxyManager::generateProxy(const QString &originalFilePath)
     m_entries[key] = entry;
 
     m_queue.append(key);
-    m_totalQueued = m_queue.size();
-    m_completed = 0;
+    ++m_totalQueued;
+    return true;
+}
 
-    if (!m_thread)
-        processNextInQueue();
+void ProxyManager::generateProxy(const QString &originalFilePath)
+{
+    if (!enqueueProxy(originalFilePath))
+        return;
+
+    processNextInQueue();
 }
 
 void ProxyManager::generateAllProxies(const QStringList &filePaths)
 {
-    m_totalQueued = 0;
-    m_completed = 0;
-
-    for (const auto &path : filePaths) {
-        if (!QFile::exists(path))
-            continue;
-
-        const QString key = normalizePath(path);
-        if (key.isEmpty())
-            continue;
-
-        if (m_entries.contains(key)) {
-            auto status = m_entries[key].status;
-            if (status == ProxyStatus::Ready || status == ProxyStatus::Generating)
-                continue;
-        }
-
-        ProxyEntry entry;
-        entry.originalPath = key;
-        entry.proxyPath = proxyFilePath(key);
-        entry.proxySize = QSize(m_config.proxyWidth, m_config.proxyHeight);
-        entry.status = ProxyStatus::Generating;
-        m_entries[key] = entry;
-
-        m_queue.append(key);
-    }
-
-    m_totalQueued = m_queue.size();
-    if (m_totalQueued > 0 && !m_thread)
-        processNextInQueue();
+    for (const auto &path : filePaths)
+        enqueueProxy(path);
+    processNextInQueue();
 }
 
 QString ProxyManager::getProxyPath(const QString &originalPath) const
@@ -455,9 +229,7 @@ QString ProxyManager::getProxyPath(const QString &originalPath, bool forceProxy)
     const QString key = normalizePath(originalPath);
     if ((m_proxyMode || forceProxy) && !key.isEmpty() && m_entries.contains(key)) {
         const auto &entry = m_entries[key];
-        if (entry.status == ProxyStatus::Ready
-            && !isEntryStale(entry)
-            && QFile::exists(entry.proxyPath))
+        if (entry.status == ProxyStatus::Ready && !isEntryStale(entry))
             return entry.proxyPath;
     }
     return originalPath;
@@ -469,9 +241,7 @@ bool ProxyManager::hasProxy(const QString &originalPath) const
     if (key.isEmpty() || !m_entries.contains(key))
         return false;
     const auto &entry = m_entries[key];
-    return entry.status == ProxyStatus::Ready
-        && !isEntryStale(entry)
-        && QFile::exists(entry.proxyPath);
+    return entry.status == ProxyStatus::Ready && !isEntryStale(entry);
 }
 
 bool ProxyManager::isGenerating(const QString &originalPath) const
@@ -484,17 +254,18 @@ bool ProxyManager::isGenerating(const QString &originalPath) const
 
 QString ProxyManager::currentEffectiveEncoder() const
 {
-    Q_UNUSED(m_encoderOverride);
-    return inProcessH264FallbackEncoderName();
+    if (!m_encoderOverride.isEmpty() && ffmpegHasEncoder(m_encoderOverride))
+        return m_encoderOverride;
+    return ProxyTranscoder::automaticEncoderForFingerprint();
 }
 
 bool ProxyManager::isEntryStale(const ProxyEntry &entry) const
 {
-    // Legacy entries (pre-2026-04-25) carry no fingerprint. Treat them as
-    // not-stale so existing proxies keep working until the user explicitly
-    // regenerates them — that pass will populate the fingerprint.
+    const QFileInfo proxy(entry.proxyPath);
+    if (!proxy.isFile() || proxy.size() < 1024)
+        return true;
     if (entry.configFingerprint.isEmpty())
-        return false;
+        return entry.status == ProxyStatus::Ready;
 
     const QString currentFp = computeConfigFingerprint(
         m_config, currentEffectiveEncoder(), m_qualityPreset);
@@ -515,10 +286,12 @@ QString ProxyManager::staleReason(const QString &originalPath) const
     if (key.isEmpty() || !m_entries.contains(key))
         return QString();
     const ProxyEntry &entry = m_entries[key];
-    if (entry.configFingerprint.isEmpty())
+    if (entry.configFingerprint.isEmpty() && entry.status != ProxyStatus::Ready)
         return QString();
 
     QStringList reasons;
+    if (QFileInfo(entry.proxyPath).size() < 1024)
+        reasons << QStringLiteral("プロキシが見つからないか破損しています");
     const QString currentFp = computeConfigFingerprint(
         m_config, currentEffectiveEncoder(), m_qualityPreset);
     if (entry.configFingerprint != currentFp)
@@ -543,18 +316,26 @@ void ProxyManager::deleteProxy(const QString &originalPath)
     if (key.isEmpty() || !m_entries.contains(key))
         return;
 
-    const auto &entry = m_entries[key];
-    QFile::remove(entry.proxyPath);
+    cancelJob(key);
+    if (m_activeJobs.contains(key)) {
+        const auto job = m_activeJobs.value(key);
+        job.thread->wait();
+        finishJob(key, job.cancelToken);
+    }
+    QFile::remove(m_entries.value(key).proxyPath);
     m_entries.remove(key);
     saveIndex();
 }
 
 void ProxyManager::deleteAllProxies()
 {
+    cancelGeneration();
     for (auto it = m_entries.constBegin(); it != m_entries.constEnd(); ++it)
         QFile::remove(it.value().proxyPath);
 
     m_entries.clear();
+    for (const auto &path : proxyFiles(false))
+        QFile::remove(path);
     saveIndex();
 }
 
@@ -624,11 +405,8 @@ void ProxyManager::setProxyStorageDir(const QString &dir)
 qint64 ProxyManager::diskUsage() const
 {
     qint64 total = 0;
-    QDirIterator it(proxyDir(), QDir::Files);
-    while (it.hasNext()) {
-        it.next();
-        total += it.fileInfo().size();
-    }
+    for (const auto &path : proxyFiles(false))
+        total += QFileInfo(path).size();
     return total;
 }
 
@@ -674,7 +452,9 @@ QString ProxyManager::proxyFilePath(const QString &originalPath) const
     // passing in, but doing it here too keeps the hash stable for any
     // private-only call site that forgets.
     QString hash = hashPath(normalizePath(originalPath));
-    return proxyDir() + "/" + hash + "." + m_config.format;
+    const QString fingerprint = computeConfigFingerprint(m_config, currentEffectiveEncoder(),
+                                                         m_qualityPreset);
+    return proxyDir() + "/" + hash + "-" + hashPath(fingerprint).left(8) + ".mp4";
 }
 
 // Returns the canonical path for proxy_index.json, intentionally stored
@@ -695,6 +475,11 @@ static QString proxyIndexPath()
 
 void ProxyManager::loadIndex()
 {
+    // Startup precedes worker launch, even when the index is absent or corrupt.
+    if (m_activeJobs.isEmpty()) {
+        for (const auto &path : proxyFiles(true))
+            QFile::remove(path);
+    }
     const QString indexPath = proxyIndexPath();
     // One-shot migration: if the new path doesn't exist but the legacy
     // proxyDir()/index.json does, copy it over and remove the old one.
@@ -704,16 +489,9 @@ void ProxyManager::loadIndex()
             QFile legacy(legacyPath);
             if (legacy.open(QIODevice::ReadOnly)) {
                 const QByteArray content = legacy.readAll();
-                legacy.close();
-                QFile dst(indexPath);
-                if (dst.open(QIODevice::WriteOnly)) {
-                    const qint64 written = dst.write(content);
-                    dst.close();
-                    // Only delete the legacy file once we have proof the
-                    // new copy holds the full payload. A short write (e.g.
-                    // disk full) would otherwise wipe the index entirely.
-                    if (written == content.size())
-                        QFile::remove(legacyPath);
+                if (legacy.error() == QFile::NoError && writeProxyIndex(indexPath, content)) {
+                    legacy.close();
+                    QFile::remove(legacyPath);
                 }
             }
         }
@@ -723,13 +501,23 @@ void ProxyManager::loadIndex()
     if (!file.open(QIODevice::ReadOnly))
         return;
 
-    QJsonDocument doc = QJsonDocument::fromJson(file.readAll());
+    const QByteArray data = file.readAll();
+    if (file.error() != QFile::NoError) return;
+    QJsonParseError error;
+    const QJsonDocument doc = QJsonDocument::fromJson(data, &error);
     file.close();
 
-    if (!doc.isObject())
+    if (error.error != QJsonParseError::NoError || !doc.isObject()) {
+        m_entries.clear();
+        const QString backup = indexPath + QStringLiteral(".bak");
+        if (!ProxyTranscoder::atomicReplace(indexPath, backup))
+            qWarning() << "Failed to back up corrupt proxy index" << indexPath;
         return;
+    }
 
     QJsonObject root = doc.object();
+    const int version = root.value("version").toInt(1);
+    if (version != 1 && version != 2) return;
     QJsonArray entries = root["entries"].toArray();
 
     // Migration (2026-04-25): pre-existing indices keyed entries on the
@@ -813,7 +601,8 @@ void ProxyManager::saveIndex()
     QJsonArray entries;
 
     for (auto it = m_entries.constBegin(); it != m_entries.constEnd(); ++it) {
-        const auto &entry = it.value();
+        const auto previous = m_previousEntries.constFind(it.key());
+        const auto &entry = previous == m_previousEntries.cend() ? it.value() : previous.value();
         if (entry.status != ProxyStatus::Ready)
             continue;
 
@@ -830,220 +619,208 @@ void ProxyManager::saveIndex()
     }
 
     QJsonObject root;
+    root["version"] = 2;
     root["entries"] = entries;
+    if (!writeProxyIndex(indexPath, QJsonDocument(root).toJson()))
+        qWarning() << "Failed to commit proxy index" << indexPath;
+}
 
-    QFile file(indexPath);
-    if (file.open(QIODevice::WriteOnly)) {
-        file.write(QJsonDocument(root).toJson());
-        file.close();
+int ProxyManager::effectiveThreadBudget() const
+{
+    return std::max(1, QThread::idealThreadCount() - 2);
+}
+
+void ProxyManager::setPlaybackActive(bool active)
+{
+    if (m_playbackActive == active) return;
+    m_playbackActive = active;
+    updatePlaybackGates();
+    processNextInQueue();
+}
+
+void ProxyManager::updatePlaybackGates()
+{
+    bool running = false;
+    for (const auto &job : std::as_const(m_activeJobs)) {
+        job.gate->setPaused(m_playbackActive && running);
+        running = true;
+        if (job.thread->isRunning())
+            job.thread->setPriority(m_playbackActive ? QThread::LowPriority : QThread::NormalPriority);
+    }
+}
+
+void ProxyManager::setMaxConcurrentJobsForTest(int maxJobs)
+{
+    m_maxConcurrentJobsForTest = std::max(0, maxJobs);
+    processNextInQueue();
+}
+
+void ProxyManager::resetMetricsForTest()
+{
+    m_peakConcurrentJobs = static_cast<int>(m_activeJobs.size());
+}
+
+void ProxyManager::restoreEntry(const QString &key, ProxyStatus fallback)
+{
+    if (m_previousEntries.contains(key))
+        m_entries[key] = m_previousEntries.take(key);
+    else if (m_entries.contains(key))
+        m_entries[key].status = fallback;
+}
+
+void ProxyManager::cancelJob(const QString &originalPath)
+{
+    const QString key = normalizePath(originalPath);
+    auto active = m_activeJobs.find(key);
+    if (active != m_activeJobs.end()) {
+        active->pendingRequeue = false;
+        active->cancel();
+    } else if (m_queue.removeOne(key)) {
+        restoreEntry(key, ProxyStatus::None);
+        --m_totalQueued;
+        emit proxyCancelled(QFileInfo(key).fileName());
+        processNextInQueue();
     }
 }
 
 void ProxyManager::cancelGeneration()
 {
-    qInfo().noquote() << QStringLiteral("[ProxyManager] cancellation requested by user");
-    m_cancelRequested.store(true, std::memory_order_release);
+    // Signal every worker before joining any of them. Queued finished signals
+    // are harmless after a synchronous join because finishJob checks identity.
+    for (auto &job : m_activeJobs)
+        job.pendingRequeue = false;
+    const auto jobs = m_activeJobs;
+    for (const auto &job : jobs)
+        job.cancel();
+    for (const QString &key : std::as_const(m_queue))
+        restoreEntry(key, ProxyStatus::None);
+    m_totalQueued -= static_cast<int>(m_queue.size());
     m_queue.clear();
-
-    // The worker observes m_cancelRequested inside its decode loop. Reset
-    // entries immediately so a later generateAllProxies call can queue them
-    // again after the worker has marshalled its cancellation completion.
-    for (auto it = m_entries.begin(); it != m_entries.end(); ++it) {
-        if (it.value().status == ProxyStatus::Generating)
-            it.value().status = ProxyStatus::None;
-    }
-
-    if (m_thread) {
-        // Synchronously join the worker before returning. Callers depend on
-        // this: MainWindow's regenerate path deletes the proxy file the
-        // instant cancelGeneration() returns, and the worker's libavcore
-        // FrameEncoder still holds that file open until run() unwinds —
-        // unlinking it mid-encode crashes the app. Without the join the
-        // worker could also still be alive when the next generateAllProxies
-        // arrives, allowing two overlapping transcodes.
-        //
-        // No deadlock: the worker's run() body finishes runProxyTranscode()
-        // (which exits its decode loop as soon as it sees m_cancelRequested)
-        // and then only POSTs the completion lambda via Qt::QueuedConnection
-        // before returning, so wait() on the main thread unblocks promptly.
-        //
-        // We deliberately do NOT delete the thread here. The completion
-        // lambda was already posted and will run later on the main thread;
-        // it calls workerThread->wait() (idempotent — a second wait() on a
-        // finished thread is safe) and owns the deleteLater(). Deleting the
-        // QThread here would leave that queued lambda dereferencing freed
-        // memory. m_thread therefore stays non-null until the lambda runs.
-        m_thread->wait();
-    }
-
-    // m_cancelRequested is left set while a worker is still in flight; the
-    // completion lambda is the single authority that clears it (and clears
-    // m_workerInFlight) once it has finished marshalling the cancelled
-    // result. Clearing it here would let the flag race a not-yet-delivered
-    // completion. When no worker exists there is nothing to wait on, so
-    // reset the per-job state immediately.
-    if (!m_thread && !m_workerInFlight) {
-        m_cancelRequested.store(false, std::memory_order_release);
-        m_currentClipName.clear();
-        m_currentSourceDurationUs = 0;
-    }
+    for (const auto &job : jobs)
+        job.thread->wait();
+    for (auto it = jobs.cbegin(); it != jobs.cend(); ++it)
+        finishJob(it.key(), it->cancelToken);
 }
 
 void ProxyManager::processNextInQueue()
 {
-    // Refuse to start a second worker while one is still in flight. m_thread
-    // is checked too, but it alone is insufficient: the completion lambda
-    // nulls m_thread before this function is re-entered, so a re-entrant
-    // caller (e.g. generateAllProxies arriving between worker run() returning
-    // and the queued completion lambda executing) could see m_thread ==
-    // nullptr and start an overlapping transcode. m_workerInFlight stays true
-    // for the whole worker lifetime — from start() until the completion
-    // lambda clears it — and closes that gap.
-    if (m_thread || m_workerInFlight)
-        return;
+    while (!m_queue.isEmpty()) {
+        const int budget = effectiveThreadBudget();
+        // Aim for four decode threads per job before sharing the full budget.
+        const int automatic = std::clamp(budget / 4, 1, 3);
+        const int limit = m_playbackActive ? 1
+            : m_maxConcurrentJobsForTest > 0 ? m_maxConcurrentJobsForTest : automatic;
+        if (m_activeJobs.size() >= limit) return;
 
-    if (m_queue.isEmpty()) {
+        // Existing jobs retain their allocations when the limit changes.
+        int remaining = budget;
+        for (const auto &job : std::as_const(m_activeJobs))
+            remaining -= job.decodeThreads;
+        if (remaining <= 0) return;
+        const int decodeThreads = std::min(remaining, std::max(1, budget / limit));
+        const QString key = m_queue.takeFirst();
+        launchJob(key, decodeThreads);
+    }
+    if (m_activeJobs.isEmpty() && m_totalQueued > 0) {
+        m_completed = m_totalQueued = 0;
         emit allProxiesReady();
-        return;
     }
+}
 
-    QString originalPath = m_queue.takeFirst();
-    if (!m_entries.contains(originalPath)) {
-        processNextInQueue();
-        return;
-    }
-
-    auto &entry = m_entries[originalPath];
-    entry.status = ProxyStatus::Generating;
-
-    m_currentClipName = QFileInfo(originalPath).fileName();
-    m_currentSourceDurationUs = probeDurationUs(originalPath);
-    const QString srcCodec = probeSourceCodec(originalPath);
-    m_cancelRequested.store(false, std::memory_order_release);
-    emit proxyStarted(m_currentClipName);
-    if (m_currentSourceDurationUs <= 0) {
-        // Probe failed or input has no duration (image, broken file). Push
-        // an indeterminate marker so the dialog stops sitting at 0%.
-        emit proxyProgress(m_currentClipName, -1);
-    }
-
-    const QString plannedEncoder = currentEffectiveEncoder();
-    const char *presetTag = "M";
-    switch (m_qualityPreset) {
-        case QualityPreset::High:   presetTag = "H"; break;
-        case QualityPreset::Medium: presetTag = "M"; break;
-        case QualityPreset::Low:    presetTag = "L"; break;
-    }
-    // bitrate is an ESTIMATE: the real source fps is only known once the
-    // worker opens the decoder, so this main-thread log uses a nominal
-    // 30 fps. The encoder still scales the bitrate to the actual fps via
-    // proxyVideoBitrateBits() inside runProxyTranscode(); only this
-    // diagnostic line is approximate.
-    appendEncoderLog(QString("[%1] job source=%2 encoder=%3 decoder=%4 bitrate~=%5(est@30fps) preset=%6")
-                     .arg(QDateTime::currentDateTimeUtc().toString(Qt::ISODate),
-                          m_currentClipName,
-                          plannedEncoder,
-                          srcCodec.isEmpty() ? QStringLiteral("<probe-failed>")
-                                             : srcCodec,
-                          QString::number(proxyVideoBitrateBits(
-                              m_config, m_qualityPreset, 30)),
-                          QString::fromLatin1(presetTag)));
-
+void ProxyManager::launchJob(const QString &key, int decodeThreads)
+{
+    const QString clipName = QFileInfo(key).fileName();
+    ProxyTranscodeOptions options;
+    options.decodeThreads = decodeThreads;
+    const auto token = std::make_shared<std::atomic_bool>(false);
+    options.cancelToken = token;
+    const auto gate = std::make_shared<PlaybackGate>();
     ProxyTranscodeJob job;
-    job.originalPath = originalPath;
-    job.proxyPath = entry.proxyPath;
-    job.clipName = m_currentClipName;
+    job.shouldCancel = [gate, token] { return gate->waitUntilRunnable(*token); };
+    job.originalPath = key;
+    job.proxyPath = proxyFilePath(key);
     job.config = m_config;
     job.preset = m_qualityPreset;
-    job.durationUs = m_currentSourceDurationUs;
+    job.progressCallback = [this, key, clipName, token](int percent) {
+        QMetaObject::invokeMethod(this, [this, key, clipName, token, percent] {
+            const auto it = m_activeJobs.constFind(key);
+            if (it != m_activeJobs.cend() && it->cancelToken == token && !token->load())
+                emit proxyProgress(clipName, percent);
+        }, Qt::QueuedConnection);
+    };
+    auto &entry = m_entries[key];
+    entry.proxyPath = job.proxyPath;
+    entry.proxySize = QSize(job.config.proxyWidth, job.config.proxyHeight);
 
-    // Mark the worker in flight BEFORE start() so any re-entrant
-    // processNextInQueue() (or a generateAllProxies racing the queued
-    // completion lambda) is structurally blocked from launching a second
-    // transcode. Cleared only by the completion lambda below.
-    m_workerInFlight = true;
-
-    m_thread = QThread::create([this, originalPath, job]() {
-        ProxyTranscodeResult result =
-            runProxyTranscode(job, m_cancelRequested);
-        QThread *workerThread = QThread::currentThread();
-        QMetaObject::invokeMethod(
-            this,
-            [this, originalPath, job, result, workerThread]() {
-                if (m_thread == workerThread) {
-                    workerThread->wait();
-                    m_thread = nullptr;
-                    workerThread->deleteLater();
-                }
-                // The worker is fully retired (run() returned, thread
-                // joined). Drop the in-flight guard now so the
-                // processNextInQueue() call below — and any external caller
-                // — can launch the next job.
-                m_workerInFlight = false;
-
-                const bool wasCancelled =
-                    result.cancelled
-                    || m_cancelRequested.load(std::memory_order_acquire);
-                const bool success = result.success && !wasCancelled;
-                const QString clipName = job.clipName;
-                const QString activeEncoder =
-                    result.activeEncoderName.isEmpty()
-                        ? currentEffectiveEncoder()
-                        : result.activeEncoderName;
-
-                if (m_entries.contains(originalPath)) {
-                    auto &entry = m_entries[originalPath];
-                    if (success && QFile::exists(entry.proxyPath)) {
-                        entry.status = ProxyStatus::Ready;
-                        entry.configFingerprint = computeConfigFingerprint(
-                            m_config, activeEncoder, m_qualityPreset);
-                        entry.sourceMtimeMs =
-                            QFileInfo(originalPath).lastModified()
-                                .toMSecsSinceEpoch();
-                        saveIndex();
-                        emit proxyGenerated(originalPath, entry.proxyPath);
-                    } else {
-                        entry.status = wasCancelled ? ProxyStatus::None
-                                                    : ProxyStatus::Error;
-                        QFile::remove(entry.proxyPath);
-                    }
-                }
-
-                m_completed++;
-                if (m_totalQueued > 0) {
-                    int percent =
-                        static_cast<int>(m_completed * 100 / m_totalQueued);
-                    emit progressChanged(percent);
-                }
-
-                if (wasCancelled)
-                    emit proxyCancelled(clipName);
-                else
-                    emit proxyFinished(clipName, success);
-
-                if (!success && !wasCancelled && !result.error.isEmpty()) {
-                    appendEncoderLog(QString("[%1] failed source=%2 error=%3")
-                        .arg(QDateTime::currentDateTimeUtc()
-                                 .toString(Qt::ISODate),
-                             clipName,
-                             result.error));
-                }
-
-                m_currentClipName.clear();
-                m_currentSourceDurationUs = 0;
-                m_cancelRequested.store(false, std::memory_order_release);
-
-                if (wasCancelled) {
-                    if (!m_queue.isEmpty())
-                        processNextInQueue();
-                    return;
-                }
-
-                processNextInQueue();
-            },
-            Qt::QueuedConnection);
+    const auto result = std::make_shared<ProxyTranscodeResult>();
+    // Cache identity follows the launch settings even when a registered
+    // encoder fails to open. The completion log records the actual encoder.
+    const QString encoder = currentEffectiveEncoder();
+    entry.configFingerprint = computeConfigFingerprint(job.config, encoder, job.preset);
+    const QString encoderOverride = encoder == m_encoderOverride ? encoder : QString();
+    QThread *thread = QThread::create([job, options, result, encoderOverride] {
+        *result = ProxyTranscoder::transcodeWithEncoder(job, options, encoderOverride);
     });
-    m_thread->start();
+    connect(thread, &QThread::finished, this, [this, key, token] {
+        finishJob(key, token);
+    }, Qt::QueuedConnection);
+    m_activeJobs.insert(key, ActiveJob{thread, token, job, decodeThreads,
+                                      QFileInfo(key).lastModified().toMSecsSinceEpoch(), result, gate});
+    m_peakConcurrentJobs = std::max(m_peakConcurrentJobs, static_cast<int>(m_activeJobs.size()));
+    thread->start(m_playbackActive ? QThread::LowPriority : QThread::NormalPriority);
+    emit proxyStarted(clipName);
+}
+
+void ProxyManager::finishJob(const QString &key, const std::shared_ptr<std::atomic_bool> &token)
+{
+    auto it = m_activeJobs.find(key);
+    if (it == m_activeJobs.end() || it->cancelToken != token) return;
+    const ActiveJob active = it.value();
+    m_activeJobs.erase(it);
+    active.thread->wait();
+    active.thread->deleteLater();
+    if (m_playbackActive) updatePlaybackGates();
+
+    const auto &job = active.snapshot;
+    const auto &result = *active.result;
+    const QString clipName = QFileInfo(key).fileName();
+    const QString fingerprint = computeConfigFingerprint(job.config, result.activeEncoderName,
+                                                         job.preset);
+    appendEncoderLog(QStringLiteral("[%1] job source=%2 config=%3 decoder=%4 bitrate=%5")
+        .arg(QDateTime::currentDateTimeUtc().toString(Qt::ISODate),
+             clipName, fingerprint, result.sourceCodec, QString::number(result.videoBitrateBits)));
+
+    // A cancellation arriving after the atomic rename cannot undo the commit.
+    const bool cancelled = result.cancelled || (!result.success && token->load());
+    auto current = m_entries.find(key);
+    const bool success = result.success && current != m_entries.end() && QFile::exists(job.proxyPath);
+    ++m_completed;
+    if (success) {
+        const auto previous = m_previousEntries.constFind(key);
+        if (previous != m_previousEntries.cend()
+            && normalizePath(previous->proxyPath) != normalizePath(current->proxyPath))
+            QFile::remove(previous->proxyPath);
+        m_previousEntries.remove(key);
+        current->status = ProxyStatus::Ready;
+        current->sourceMtimeMs = active.sourceMtimeMs;
+        saveIndex();
+        emit proxyGenerated(key, job.proxyPath);
+    } else {
+        restoreEntry(key, cancelled ? ProxyStatus::None : ProxyStatus::Error);
+    }
+
+    if (active.pendingRequeue) enqueueProxy(key);
+    if (m_totalQueued > 0)
+        emit progressChanged(m_completed * 100 / m_totalQueued);
+    if (cancelled) {
+        emit proxyCancelled(clipName);
+    } else {
+        if (!success && !result.error.isEmpty())
+            appendEncoderLog(QStringLiteral("[%1] failed source=%2 error=%3")
+                .arg(QDateTime::currentDateTimeUtc().toString(Qt::ISODate), clipName, result.error));
+        emit proxyFinished(clipName, success);
+    }
+    processNextInQueue();
 }
 
 bool ProxyManager::ffmpegHasEncoder(const QString &encoderName)
@@ -1086,31 +863,6 @@ bool ProxyManager::ffmpegHasDecoder(const QString &decoderName)
         cache.insert(decoderName, has);
     }
     return has;
-}
-
-qint64 ProxyManager::probeDurationUs(const QString &path)
-{
-    static QHash<QString, qint64> cache;
-    static QMutex mutex;
-
-    {
-        QMutexLocker lock(&mutex);
-        auto it = cache.constFind(path);
-        if (it != cache.constEnd())
-            return it.value();
-    }
-
-    const std::string pathUtf8 = path.toUtf8().constData();
-    const std::optional<int64_t> probed =
-        libavcore::probeDurationMicroseconds(pathUtf8);
-    const qint64 us = (probed && *probed > 0)
-        ? static_cast<qint64>(*probed)
-        : 0;
-    {
-        QMutexLocker lock(&mutex);
-        cache.insert(path, us);
-    }
-    return us;
 }
 
 QString ProxyManager::probeSourceCodec(const QString &path)

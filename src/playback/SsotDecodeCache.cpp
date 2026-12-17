@@ -173,6 +173,43 @@ struct SwsConverter {
             swsMatrix = useSwsMatrix;
         }
 
+        // P1-7: 行バイト数 (width*4) が 64 の倍数なら、av_malloc した 64 バイト整列
+        // バッファを QImage で包んで sws_scale の出力先にし、memcpy を省く。
+        // stride は従来の QImage 既定 (width*4) と同一で、従来の av_image_alloc
+        // (align 64) の stride とも一致するため、sws の経路・出力バイト・
+        // sizeInBytes()/bytesPerLine() はすべて従来と同じ。
+        // 寿命: バッファは QImage の cleanupFunction (av_free) だけが解放する。
+        // 暗黙共有のコピーが残る間は解放されず、最後の参照が消えた時に 1 回だけ
+        // 呼ばれる (detach したコピーは自前のメモリを持つ)。SwsConverter は
+        // このバッファを保持しないので、セッション破棄後も画像は安全。
+        // 64 の倍数でない幅は従来経路 (中間バッファ + 行ごとコピー) で
+        // bytesPerLine == width*4 と出力バイト一致を保つ。
+        const int rowBytesInt = decCtx->width * 4;
+        if (rowBytesInt % 64 == 0) {
+            const std::size_t bufBytes =
+                static_cast<std::size_t>(rowBytesInt) * static_cast<std::size_t>(decCtx->height)
+                + 64; // 末尾パディング (SIMD の書き込み超過対策)
+            auto *buf = static_cast<uchar *>(av_malloc(bufBytes));
+            if (!buf)
+                return QImage();
+            QImage wrapped(buf, decCtx->width, decCtx->height, rowBytesInt,
+                           QImage::Format_RGBA8888,
+                           [](void *p) { av_free(p); }, buf);
+            if (wrapped.isNull()) {
+                av_free(buf);
+                return QImage();
+            }
+            uint8_t *dstData[4] = { buf, nullptr, nullptr, nullptr };
+            int dstStride[4] = { rowBytesInt, 0, 0, 0 };
+            const int scaled = sws_scale(ctx, src->data, src->linesize, 0, decCtx->height,
+                                         dstData, dstStride);
+            // 失敗・変換行数不足なら未初期化バッファを返さない。
+            // wrapped の破棄で cleanupFunction が av_free するので手動解放は不要。
+            if (scaled <= 0 || scaled < decCtx->height)
+                return QImage();
+            return wrapped;
+        }
+
         if (!tmpData[0] || tmpW != decCtx->width || tmpH != decCtx->height) {
             if (tmpData[0]) {
                 av_freep(&tmpData[0]);
@@ -187,8 +224,12 @@ struct SwsConverter {
         }
 
         QImage rgba(decCtx->width, decCtx->height, QImage::Format_RGBA8888);
-        sws_scale(ctx, src->data, src->linesize, 0, decCtx->height,
-                  tmpData, tmpStride);
+        if (rgba.isNull())
+            return QImage();
+        const int scaled = sws_scale(ctx, src->data, src->linesize, 0, decCtx->height,
+                                     tmpData, tmpStride);
+        if (scaled <= 0 || scaled < decCtx->height)
+            return QImage();
         const std::size_t rowBytes = static_cast<std::size_t>(decCtx->width) * 4;
         for (int y = 0; y < decCtx->height; ++y) {
             std::memcpy(rgba.scanLine(y), tmpData[0] + y * tmpStride[0], rowBytes);
@@ -377,6 +418,7 @@ void SsotDecodeCache::setMemoryBudgetBytes(qint64 bytes)
     m_budgetBytes = std::max<qint64>(0, bytes);
     if (m_budgetBytes == 0) {
         m_lruFrames.clear();
+        m_framesByFile.clear();
         m_currentBytes = 0;
     } else {
         evictFramesToFitLocked(0);
@@ -403,6 +445,7 @@ void SsotDecodeCache::clear()
     {
         QMutexLocker lock(&m_cacheMutex);
         m_lruFrames.clear();
+        m_framesByFile.clear();
         m_currentBytes = 0;
     }
     {
@@ -445,9 +488,23 @@ void SsotDecodeCache::resetStats()
 void SsotDecodeCache::evictFramesToFitLocked(qint64 neededBytes)
 {
     while (!m_lruFrames.empty() && m_currentBytes + neededBytes > m_budgetBytes) {
-        m_currentBytes -= m_lruFrames.front().bytes;
-        m_lruFrames.pop_front();
+        // The global LRU frame is also the LRU frame of its file, i.e. the front
+        // of its index list (the index keeps m_lruFrames' relative order).
+        auto idx = m_framesByFile.find(m_lruFrames.front().filePath);
+        Q_ASSERT(idx != m_framesByFile.end() && !idx->empty()
+                 && idx->front() == m_lruFrames.begin());
+        eraseFrameLocked(*idx, idx->begin());
+        if (idx->empty())
+            m_framesByFile.erase(idx);
     }
+}
+
+SsotDecodeCache::FrameIndexList::iterator SsotDecodeCache::eraseFrameLocked(
+    FrameIndexList &indexList, FrameIndexList::iterator indexIt)
+{
+    m_currentBytes -= (*indexIt)->bytes;
+    m_lruFrames.erase(*indexIt);
+    return indexList.erase(indexIt);
 }
 
 bool SsotDecodeCache::lookupFrameCache(const QString &filePath,
@@ -463,10 +520,17 @@ bool SsotDecodeCache::lookupFrameCache(const QString &filePath,
     if (m_budgetBytes <= 0 || m_lruFrames.empty())
         return false;
 
-    // Search from most-recently-used to least-recently-used.
-    for (auto it = m_lruFrames.end(); it != m_lruFrames.begin(); ) {
-        --it;
-        if (it->filePath != filePath || it->fp != fp || it->swsMatrix != swsMatrix)
+    const auto idx = m_framesByFile.find(filePath);
+    if (idx == m_framesByFile.end())
+        return false;
+    FrameIndexList &indexList = *idx;
+
+    // Search this file's frames from most-recently-used to least-recently-used
+    // (same relative order as m_lruFrames, so the first match is unchanged).
+    for (auto idxIt = indexList.end(); idxIt != indexList.begin(); ) {
+        --idxIt;
+        const FrameIter it = *idxIt;
+        if (it->fp != fp || it->swsMatrix != swsMatrix)
             continue;
         if (it->usePreviousSourceFrame != usePreviousSourceFrame)
             continue;
@@ -500,6 +564,9 @@ bool SsotDecodeCache::lookupFrameCache(const QString &filePath,
             if (nextIt != m_lruFrames.end()) {
                 m_lruFrames.splice(m_lruFrames.end(), m_lruFrames, it);
             }
+            if (std::next(idxIt) != indexList.end()) {
+                indexList.splice(indexList.end(), indexList, idxIt);
+            }
             return true;
         }
     }
@@ -521,34 +588,41 @@ void SsotDecodeCache::insertFrameCache(FrameEntry entry)
 
     entry.bytes = imgBytes;
 
-    // Drop stale entries for the same file path whose fingerprint changed.
-    for (auto it = m_lruFrames.begin(); it != m_lruFrames.end(); ) {
-        if (it->filePath == entry.filePath && it->fp != entry.fp) {
-            m_currentBytes -= it->bytes;
-            it = m_lruFrames.erase(it);
-        } else {
-            ++it;
-        }
-    }
+    const auto idx = m_framesByFile.find(entry.filePath);
+    if (idx != m_framesByFile.end()) {
+        FrameIndexList &indexList = *idx;
 
-    // Avoid duplicate entries for the exact same frame PTS and mode.
-    for (auto it = m_lruFrames.begin(); it != m_lruFrames.end(); ++it) {
-        if (it->filePath == entry.filePath
-            && it->fp == entry.fp
-            && it->swsMatrix == entry.swsMatrix
-            && it->usePreviousSourceFrame == entry.usePreviousSourceFrame
-            && it->exactOnly == entry.exactOnly
-            && it->framePts == entry.framePts
-            && (!entry.exactOnly || it->requestedSourceSec == entry.requestedSourceSec)) {
-            m_currentBytes -= it->bytes;
-            m_lruFrames.erase(it);
-            break;
+        // Drop stale entries for the same file path whose fingerprint changed.
+        for (auto idxIt = indexList.begin(); idxIt != indexList.end(); ) {
+            if ((*idxIt)->fp != entry.fp)
+                idxIt = eraseFrameLocked(indexList, idxIt);
+            else
+                ++idxIt;
         }
+
+        // Avoid duplicate entries for the exact same frame PTS and mode
+        // (first match in LRU order, as before).
+        for (auto idxIt = indexList.begin(); idxIt != indexList.end(); ++idxIt) {
+            const FrameIter it = *idxIt;
+            if (it->fp == entry.fp
+                && it->swsMatrix == entry.swsMatrix
+                && it->usePreviousSourceFrame == entry.usePreviousSourceFrame
+                && it->exactOnly == entry.exactOnly
+                && it->framePts == entry.framePts
+                && (!entry.exactOnly || it->requestedSourceSec == entry.requestedSourceSec)) {
+                eraseFrameLocked(indexList, idxIt);
+                break;
+            }
+        }
+
+        if (indexList.empty())
+            m_framesByFile.erase(idx);
     }
 
     evictFramesToFitLocked(imgBytes);
     m_currentBytes += imgBytes;
     m_lruFrames.push_back(std::move(entry));
+    m_framesByFile[m_lruFrames.back().filePath].push_back(std::prev(m_lruFrames.end()));
 }
 
 std::unique_ptr<SsotDecodeCache::DecoderSession> SsotDecodeCache::checkoutSession(
@@ -653,7 +727,8 @@ QImage SsotDecodeCache::decodeOneShot(const QString &filePath,
                                      previousFrame->data[0] ? previousFrame : frame,
                                      swsMatrix);
                 av_frame_unref(frame);
-                decoded = !result.isNull();
+                // 変換失敗でも探索は終了し、空の result を返す(後続フレームで代替しない)。
+                decoded = true;
                 break;
             }
             if (framePts + 1e-6 < sourceSec) {
@@ -685,7 +760,8 @@ QImage SsotDecodeCache::decodeOneShot(const QString &filePath,
                                      previousFrame->data[0] ? previousFrame : frame,
                                      swsMatrix);
                 av_frame_unref(frame);
-                decoded = !result.isNull();
+                // 変換失敗でも探索は終了し、空の result を返す(後続フレームで代替しない)。
+                decoded = true;
                 break;
             }
             if (strictFlushPts && framePts + 1e-6 < sourceSec) {
@@ -855,7 +931,13 @@ QImage SsotDecodeCache::decodeWithSession(DecoderSession &session,
                     usedPredecessor = false;
                 }
                 av_frame_unref(session.frame);
-                decoded = !result.isNull();
+                // 変換失敗はここで打ち切る。break だけだと外側ループが続き、
+                // 次フレームを先頭フレームとして返却・キャッシュしてしまう。
+                if (result.isNull()) {
+                    av_frame_unref(session.previousFrame);
+                    return QImage();
+                }
+                decoded = true;
                 session.reverseGopEndPts = framePts;
                 session.reverseGopValid = !session.reverseGop.empty();
                 break;
@@ -888,7 +970,13 @@ QImage SsotDecodeCache::decodeWithSession(DecoderSession &session,
                     usedPredecessor = false;
                 }
                 av_frame_unref(session.frame);
-                decoded = !result.isNull();
+                // 変換失敗はここで打ち切る。break だけだと外側ループが続き、
+                // 次フレームを先頭フレームとして返却・キャッシュしてしまう。
+                if (result.isNull()) {
+                    av_frame_unref(session.previousFrame);
+                    return QImage();
+                }
+                decoded = true;
                 session.reverseGopEndPts = framePts;
                 session.reverseGopValid = !session.reverseGop.empty();
                 break;
