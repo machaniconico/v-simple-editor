@@ -7,6 +7,14 @@
 #include <memory>
 #include <QTemporaryDir>
 #include <atomic>
+#include <condition_variable>
+#include <cstddef>
+#include <deque>
+#include <mutex>
+#include <thread>
+#include <type_traits>
+#include <utility>
+#include <QScopeGuard>
 #include "TimelineFrameRenderer.h"
 #include "ProjectFile.h"
 #include "Timeline.h"
@@ -115,18 +123,33 @@ std::vector<libavcore::SubtitleCue> RenderQueue::subtitleCues(
     return result;
 }
 
-void RenderQueue::paintSubtitles(QImage &frame, const QJsonObject &config, qint64 timeUs)
+// 焼き込み字幕のレンダラを config から 1 回だけ構築する。焼き込み対象外
+// (モード無効・トラック空)なら nullptr。書き出しループはジョブ単位で 1 回
+// 呼び、毎フレームの fromJson を避ける。
+static std::unique_ptr<SubtitleTrackRenderer> makeBurnInRenderer(const QJsonObject &config)
 {
     const auto mode = static_cast<subtitle::ExportMode>(config.value("subtitleMode").toInt(1));
-    if (!subtitle::burns(mode)) return;
+    if (!subtitle::burns(mode)) return nullptr;
     QJsonObject data = config.value("subtitleBurnInTrack").toObject();
     if (data.isEmpty() && mode == subtitle::ExportMode::Both)
         data = config.value("subtitleTrack").toObject();
-    if (data.isEmpty()) return;
-    SubtitleTrackRenderer renderer;
-    renderer.fromJson(data);
+    if (data.isEmpty()) return nullptr;
+    auto renderer = std::make_unique<SubtitleTrackRenderer>();
+    renderer->fromJson(data);
+    return renderer;
+}
+
+static void paintBurnIn(QImage &frame, const SubtitleTrackRenderer *renderer, qint64 timeUs)
+{
+    if (!renderer) return;
     QPainter painter(&frame);
-    renderer.paintOnto(painter, QRectF(frame.rect()), timeUs / 1e6);
+    renderer->paintOnto(painter, QRectF(frame.rect()), timeUs / 1e6);
+}
+
+void RenderQueue::paintSubtitles(QImage &frame, const QJsonObject &config, qint64 timeUs)
+{
+    const auto renderer = makeBurnInRenderer(config);
+    paintBurnIn(frame, renderer.get(), timeUs);
 }
 
 // Shared by the render paths and the export-meta selftest.
@@ -532,6 +555,127 @@ int runRenderQueueFpsRationalSelftest()
     return failed == 0 ? 0 : 1;
 }
 
+namespace {
+std::atomic<int> s_exportPipelineQueueDepth{4};
+}
+
+void RenderQueue::setExportPipelineQueueDepthForTest(int depth)
+{
+    s_exportPipelineQueueDepth.store(depth);
+}
+
+int RenderQueue::exportPipelineQueueDepthForTest()
+{
+    return s_exportPipelineQueueDepth.load();
+}
+
+struct RenderQueue::ExportPipeline {
+    struct ExportQueuedFrame {
+        qint64 pts;
+        bool isRgba;
+        QByteArray rgb24Data;
+        QImage rgbaFrame;
+        int stride;
+        qint64 frameIndex;
+    };
+
+    explicit ExportPipeline(int depth) : capacity(static_cast<std::size_t>(depth)) {}
+
+    ~ExportPipeline()
+    {
+        if (consumer.joinable()) {
+            stop();
+            consumer.join();
+        }
+    }
+
+    void stop()
+    {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            stopped = true;
+            frames.clear();
+        }
+        cvNotEmpty.notify_all();
+        cvNotFull.notify_all();
+    }
+
+    bool push(ExportQueuedFrame frame)
+    {
+        std::unique_lock<std::mutex> lock(mutex);
+        cvNotFull.wait(lock, [&] { return stopped || frames.size() < capacity; });
+        if (stopped)
+            return false;
+        frames.push_back(std::move(frame));
+        lock.unlock();
+        cvNotEmpty.notify_one();
+        return true;
+    }
+
+    void start(libavcore::FrameEncoder &encoder)
+    {
+        consumer = std::thread([this, &encoder] {
+            try {
+                for (;;) {
+                    std::unique_lock<std::mutex> lock(mutex);
+                    cvNotEmpty.wait(lock, [&] { return stopped || done || !frames.empty(); });
+                    if (stopped || frames.empty())
+                        return;
+                    auto frame = std::move(frames.front());
+                    frames.pop_front();
+                    lock.unlock();
+                    cvNotFull.notify_one();
+
+                    const bool ok = frame.isRgba
+                        ? encoder.pushFrameRgba32(frame.rgbaFrame.constBits(), frame.stride, frame.pts)
+                        : encoder.pushFrameRgb24(
+                            reinterpret_cast<const uint8_t *>(frame.rgb24Data.constData()),
+                            frame.stride, frame.pts);
+                    if (!ok) {
+                        failedFrame = frame.frameIndex;
+                        stop();
+                        return;
+                    }
+                }
+            } catch (...) {
+                consumerThrew = true;
+                stop();
+            }
+        });
+    }
+
+    void drain()
+    {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            done = true;
+        }
+        cvNotEmpty.notify_one();
+        consumer.join();
+    }
+
+    std::atomic<bool> stopped{false};
+    // Written only by the consumer, read by the producer after join.
+    qint64 failedFrame = -1;
+    bool consumerThrew = false;
+
+private:
+    const std::size_t capacity;
+    std::mutex mutex;
+    std::condition_variable cvNotEmpty, cvNotFull;
+    std::deque<ExportQueuedFrame> frames;
+    bool done = false;
+    std::thread consumer;
+};
+
+void RenderQueue::requestRenderCancellation()
+{
+    QMutexLocker locker(&m_pipelineMutex);
+    m_cancelRequested = true;
+    if (m_pipeline)
+        m_pipeline->stop();
+}
+
 RenderQueue::RenderQueue(QObject *parent)
     : QObject(parent)
 {
@@ -540,7 +684,7 @@ RenderQueue::RenderQueue(QObject *parent)
 
 RenderQueue::~RenderQueue()
 {
-    m_cancelRequested = true;
+    requestRenderCancellation();
     // US-MF-6: if the HDR (HDR10/HLG) subprocess branch is mid-encode, kill
     // the ffmpeg.exe process so the worker thread's stdin write unblocks and
     // the thread can be joined below.
@@ -957,10 +1101,7 @@ void RenderQueue::cancelCurrent()
     if (m_currentJobIndex < 0 || m_currentJobIndex >= m_jobs.size())
         return;
 
-    // Signal the S8 render-pipe worker (if running) to stop encoding frames;
-    // it polls m_cancelRequested between frames exactly like
-    // VideoStabilizer::m_cancelled.
-    m_cancelRequested = true;
+    requestRenderCancellation();
 
     // US-MF-6: if the 10-bit HDR subprocess branch is mid-encode, kill the
     // ffmpeg.exe process so a worker blocked inside a stdin write/flush
@@ -1788,119 +1929,201 @@ void RenderQueue::startRenderPipe(int jobIndex)
 
             const QSize outSize(outW, outH);
             const int rgbRowBytes = outW * 3;
-            QByteArray frameData;
-            frameData.resize(static_cast<qsizetype>(rgbRowBytes)
-                             * static_cast<qsizetype>(outH));
+            const qsizetype rgbBytes = static_cast<qsizetype>(rgbRowBytes) * outH;
 
             int lastPct = -1;
             bool encodeOk = true;
             bool cancelled = false;
-            qint64 pts = 0;
-            for (qint64 f = 0; f < totalFrames; ++f) {
-                if (m_cancelRequested) {
-                    cancelled = true;
-                    failMsg = QStringLiteral("cancelled");
-                    break;
-                }
-
-                const qint64 usec =
-                    startUsec + static_cast<qint64>(f * usecPerFrame);
-                QImage frame = tlrender::renderFrameAt(tl, usec, outSize, usecPerFrame);
-                if (frame.isNull()) {
-                    failMsg = QStringLiteral(
-                        "renderFrameAt returned a null image at frame ")
-                        + QString::number(f);
-                    encodeOk = false;
-                    break;
-                }
-                if (frame.format() != QImage::Format_RGBA8888)
-                    frame = frame.convertToFormat(QImage::Format_RGBA8888);
-                if (frame.width() != outW || frame.height() != outH)
-                    frame = frame.scaled(outSize, Qt::IgnoreAspectRatio,
-                                          Qt::SmoothTransformation)
-                                .convertToFormat(QImage::Format_RGBA8888);
-
-                // AC: ACES カラーマネジメントを production export に適用する。
-                // frame は Format_RGBA8888。applyPipelineToImage は RGBA8888 を
-                // 返すので後段の RGB888 flatten 契約を壊さない。applyAces は
-                // (enabled && !HDR && !ProRes) のときだけ真 → 8bit 経路限定。
-                // enabled=false 時は呼ばれずビット同一 (回帰ゼロ)。
-                if (applyAces)
-                    frame = aces::applyPipelineToImage(frame, acesPipe);
-
-                paintSubtitles(frame, jobCopy.exportConfig, usec);
-
-                if (!request.keepAlpha) {
-                ++s_blackCompositeCount;
-                // A video file is OPAQUE — it has no alpha channel. The SSOT
-                // frame can be partially transparent (a per-clip mask with no
-                // lower track leaves alpha=0 regions). The genuine preview
-                // displays that composite over a BLACK canvas
-                // (VideoPlayer ARGB32_Premultiplied base, VideoPlayer.cpp:1939
-                // fills black) and the genuine Exporter encodes through an
-                // opaque Format_RGB888 (Exporter.cpp:482/499, AV_PIX_FMT_RGB24)
-                // which carries no alpha. So the correct deliverable is the
-                // SSOT flattened onto opaque black. Compose onto a black
-                // Format_RGB888 and feed libavcore rgb24 (3 bytes/px, no
-                // alpha) — identical pixel semantics to the Exporter's RGB24
-                // path.
-                QImage rgb(outW, outH, QImage::Format_RGB888);
-                rgb.fill(Qt::black);
-                {
-                    QPainter pp(&rgb);
-                    pp.setCompositionMode(QPainter::CompositionMode_SourceOver);
-                    pp.drawImage(0, 0, frame);
-                    if (timecodeRenderer.has_value()) {
-                        const double timelineSec =
-                            static_cast<double>(usec) / 1'000'000.0;
-                        timecodeRenderer->paintOnto(
-                            pp, QRectF(0, 0, outW, outH), timelineSec, fps,
-                            timecodeBurnInClipNameAt(tl, timelineSec));
+            // Compile out all queue operations for the serial reference path.
+            const auto burnInRenderer = makeBurnInRenderer(jobCopy.exportConfig);
+            const auto renderFrames = [&](auto pipeline) {
+                constexpr bool pipelined = !std::is_same_v<decltype(pipeline), std::nullptr_t>;
+                QByteArray frameData;
+                if constexpr (!pipelined)
+                    frameData.resize(rgbBytes);
+                qint64 pts = 0;
+                for (qint64 f = 0; f < totalFrames; ++f) {
+                    if (m_cancelRequested) {
+                        cancelled = true;
+                        failMsg = QStringLiteral("cancelled");
+                        break;
                     }
-                }
 
-                // FrameEncoder receives packed RGB24. Qt pads Format_RGB888
-                // scanlines to a 4-byte boundary, so compact into a contiguous
-                // W*H*3 buffer before pushFrameRgb24(width*3 stride).
-                char *dst = frameData.data();
-                for (int y = 0; y < outH; ++y) {
-                    std::memcpy(dst + static_cast<qsizetype>(y) * rgbRowBytes,
-                                rgb.constScanLine(y),
-                                static_cast<std::size_t>(rgbRowBytes));
-                }
-
-                if (!encoder.pushFrameRgb24(
-                        reinterpret_cast<const uint8_t *>(frameData.constData()),
-                        rgbRowBytes,
-                        pts++)) {
-                    failMsg = QStringLiteral("encoder frame push failed");
-                    encodeOk = false;
-                    break;
-                }
-
-                } else {
-                    frame = frame.convertToFormat(QImage::Format_RGBA8888);
-                    if (timecodeRenderer.has_value()) {
-                        QPainter pp(&frame);
-                        const double timelineSec = static_cast<double>(usec) / 1'000'000.0;
-                        timecodeRenderer->paintOnto(
-                            pp, QRectF(0, 0, outW, outH), timelineSec, fps,
-                            timecodeBurnInClipNameAt(tl, timelineSec));
+                    if constexpr (pipelined) {
+                        if (pipeline->stopped)
+                            break;
                     }
-                    if (!encoder.pushFrameRgba32(frame.constBits(), frame.bytesPerLine(), pts++)) {
-                        failMsg = QStringLiteral("アルファ付きフレームの書き出しに失敗しました");
+
+                    const qint64 usec =
+                        startUsec + static_cast<qint64>(f * usecPerFrame);
+                    QImage frame = tlrender::renderFrameAt(tl, usec, outSize, usecPerFrame);
+                    if constexpr (pipelined) {
+                        if (pipeline->stopped)
+                            break;
+                    }
+                    if (frame.isNull()) {
+                        failMsg = QStringLiteral(
+                            "renderFrameAt returned a null image at frame ")
+                            + QString::number(f);
                         encodeOk = false;
                         break;
                     }
-                }
+                    if (frame.format() != QImage::Format_RGBA8888)
+                        frame = frame.convertToFormat(QImage::Format_RGBA8888);
+                    if (frame.width() != outW || frame.height() != outH)
+                        frame = frame.scaled(outSize, Qt::IgnoreAspectRatio,
+                                              Qt::SmoothTransformation)
+                                    .convertToFormat(QImage::Format_RGBA8888);
 
-                const int pct = qBound(0, static_cast<int>(
-                    (static_cast<double>(f + 1)
-                        / static_cast<double>(totalFrames)) * 100.0), 99);
-                if (pct != lastPct) {
-                    lastPct = pct;
-                    emit jobProgress(jobCopy.id, pct);
-                    emit jobProgressUuid(jobCopy.uuid, pct);
+                    // AC: ACES カラーマネジメントを production export に適用する。
+                    // frame は Format_RGBA8888。applyPipelineToImage は RGBA8888 を
+                    // 返すので後段の RGB888 flatten 契約を壊さない。applyAces は
+                    // (enabled && !HDR && !ProRes) のときだけ真 → 8bit 経路限定。
+                    // enabled=false 時は呼ばれずビット同一 (回帰ゼロ)。
+                    if (applyAces)
+                        frame = aces::applyPipelineToImage(frame, acesPipe);
+
+                    paintBurnIn(frame, burnInRenderer.get(), usec);
+
+                    if (!request.keepAlpha) {
+                        ++s_blackCompositeCount;
+                        // A video file is OPAQUE — it has no alpha channel. The SSOT
+                        // frame can be partially transparent (a per-clip mask with no
+                        // lower track leaves alpha=0 regions). The genuine preview
+                        // displays that composite over a BLACK canvas
+                        // (VideoPlayer ARGB32_Premultiplied base, VideoPlayer.cpp:1939
+                        // fills black) and the genuine Exporter encodes through an
+                        // opaque Format_RGB888 (Exporter.cpp:482/499, AV_PIX_FMT_RGB24)
+                        // which carries no alpha. So the correct deliverable is the
+                        // SSOT flattened onto opaque black. Compose onto a black
+                        // Format_RGB888 and feed libavcore rgb24 (3 bytes/px, no
+                        // alpha) — identical pixel semantics to the Exporter's RGB24
+                        // path.
+                        QImage rgb(outW, outH, QImage::Format_RGB888);
+                        // 確保失敗(null)や寸法違いのまま constScanLine/memcpy に進まない。
+                        if (rgb.isNull() || rgb.width() != outW || rgb.height() != outH) {
+                            failMsg = QStringLiteral(
+                                "RGB888 frame allocation failed at frame ")
+                                + QString::number(f);
+                            encodeOk = false;
+                            break;
+                        }
+                        rgb.fill(Qt::black);
+                        {
+                            QPainter pp(&rgb);
+                            pp.setCompositionMode(QPainter::CompositionMode_SourceOver);
+                            pp.drawImage(0, 0, frame);
+                            if (timecodeRenderer.has_value()) {
+                                const double timelineSec =
+                                    static_cast<double>(usec) / 1'000'000.0;
+                                timecodeRenderer->paintOnto(
+                                    pp, QRectF(0, 0, outW, outH), timelineSec, fps,
+                                    timecodeBurnInClipNameAt(tl, timelineSec));
+                            }
+                        }
+
+                        // FrameEncoder receives packed RGB24. Qt pads Format_RGB888
+                        // scanlines to a 4-byte boundary, so compact into a contiguous
+                        // W*H*3 buffer before pushFrameRgb24(width*3 stride).
+                        if constexpr (pipelined)
+                            frameData.resize(rgbBytes);
+                        if (frameData.size() < rgbBytes) {
+                            failMsg = QStringLiteral(
+                                "frame buffer too small at frame ")
+                                + QString::number(f);
+                            encodeOk = false;
+                            break;
+                        }
+                        char *dst = frameData.data();
+                        for (int y = 0; y < outH; ++y) {
+                            std::memcpy(dst + static_cast<qsizetype>(y) * rgbRowBytes,
+                                        rgb.constScanLine(y),
+                                        static_cast<std::size_t>(rgbRowBytes));
+                        }
+
+                        if constexpr (pipelined) {
+                            if (!pipeline->push({pts++, false, std::move(frameData), {}, rgbRowBytes, f}))
+                                break;
+                        } else if (!encoder.pushFrameRgb24(
+                                reinterpret_cast<const uint8_t *>(frameData.constData()),
+                                rgbRowBytes,
+                                pts++)) {
+                            failMsg = QStringLiteral("encoder frame push failed");
+                            encodeOk = false;
+                            break;
+                        }
+
+                    } else {
+                        frame = frame.convertToFormat(QImage::Format_RGBA8888);
+                        if (timecodeRenderer.has_value()) {
+                            QPainter pp(&frame);
+                            const double timelineSec = static_cast<double>(usec) / 1'000'000.0;
+                            timecodeRenderer->paintOnto(
+                                pp, QRectF(0, 0, outW, outH), timelineSec, fps,
+                                timecodeBurnInClipNameAt(tl, timelineSec));
+                        }
+                        if constexpr (pipelined) {
+                            const int stride = static_cast<int>(frame.bytesPerLine());
+                            if (!pipeline->push({pts++, true, {}, std::move(frame), stride, f}))
+                                break;
+                        } else if (!encoder.pushFrameRgba32(frame.constBits(), frame.bytesPerLine(), pts++)) {
+                            failMsg = QStringLiteral("アルファ付きフレームの書き出しに失敗しました");
+                            encodeOk = false;
+                            break;
+                        }
+                    }
+
+                    const int pct = qBound(0, static_cast<int>(
+                        (static_cast<double>(f + 1)
+                            / static_cast<double>(totalFrames)) * 100.0), 99);
+                    if (pct != lastPct) {
+                        lastPct = pct;
+                        emit jobProgress(jobCopy.id, pct);
+                        emit jobProgressUuid(jobCopy.uuid, pct);
+                    }
+                }
+            };
+
+            const int queueDepth = exportPipelineQueueDepthForTest();
+            if (queueDepth <= 1) {
+                renderFrames(nullptr);
+            } else {
+                try {
+                    ExportPipeline pipeline(queueDepth);
+                    {
+                        QMutexLocker locker(&m_pipelineMutex);
+                        // A cancellation before registration is caught at the
+                        // first render iteration, before any frame is queued.
+                        m_pipeline = &pipeline;
+                    }
+                    const auto unregister = qScopeGuard([this] {
+                        QMutexLocker locker(&m_pipelineMutex);
+                        m_pipeline = nullptr;
+                    });
+
+                    pipeline.start(encoder);
+                    renderFrames(&pipeline);
+                    if (!encodeOk || cancelled)
+                        pipeline.stop();
+                    pipeline.drain();
+                    if (pipeline.failedFrame >= 0) {
+                        failMsg = (request.keepAlpha
+                            ? QStringLiteral("アルファ付きフレームの書き出しに失敗しました")
+                            : QStringLiteral("encoder frame push failed"))
+                            + QStringLiteral(" (%1)").arg(pipeline.failedFrame);
+                    } else if (pipeline.consumerThrew) {
+                        failMsg = QStringLiteral("encoder worker failed");
+                    }
+                    encodeOk = !pipeline.stopped;
+                } catch (...) {
+                    // The pipeline destructor stops and joins on exceptional exits.
+                    failMsg = QStringLiteral("export pipeline failed");
+                    encodeOk = false;
+                }
+                if (!encodeOk || m_cancelRequested) {
+                    encoder.abort();
+                    QFile::remove(jobCopy.outputPath);
+                    return false;
                 }
             }
 
@@ -2293,6 +2516,7 @@ void RenderQueue::startRenderPipeSubprocess(int jobIndex)
             const QSize outSize(outW, outH);
             const int rgbRowBytes = outW * 3;
             int lastPct = -1;
+            const auto burnInRenderer = makeBurnInRenderer(jobCopy.exportConfig);
             for (qint64 f = 0; f < totalFrames; ++f) {
                 if (m_cancelRequested) {
                     proc->kill();
@@ -2326,8 +2550,19 @@ void RenderQueue::startRenderPipeSubprocess(int jobIndex)
                 // A video file is OPAQUE — flatten the (possibly partially
                 // transparent) SSOT composite onto opaque black and feed
                 // rgb24, identical to the in-process branch.
-                paintSubtitles(frame, jobCopy.exportConfig, usec);
+                paintBurnIn(frame, burnInRenderer.get(), usec);
                 QImage rgb(outW, outH, QImage::Format_RGB888);
+                // 確保失敗(null)や寸法違いのまま painting/constScanLine に進まない。
+                if (rgb.isNull() || rgb.width() != outW || rgb.height() != outH) {
+                    proc->kill();
+                    proc->waitForFinished(3000);
+                    clearProcess();
+                    proc->deleteLater();
+                    failMsg = QStringLiteral(
+                        "RGB888 frame allocation failed at frame ")
+                        + QString::number(f);
+                    return false;
+                }
                 rgb.fill(Qt::black);
                 {
                     QPainter pp(&rgb);

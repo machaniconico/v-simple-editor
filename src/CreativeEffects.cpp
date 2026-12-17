@@ -1,5 +1,7 @@
 #include "CreativeEffects.h"
 
+#include "VideoEffect.h"
+
 #include <QCheckBox>
 #include <QDialogButtonBox>
 #include <QDoubleSpinBox>
@@ -17,6 +19,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <functional>
 #include <vector>
 
 namespace creative {
@@ -86,42 +89,50 @@ void boxBlurScalar1D(const std::vector<float> &src, std::vector<float> &dst,
         return;
     }
     const float invWindow = 1.0f / static_cast<float>(2 * radius + 1);
+    // 各行(水平)/各列(垂直)は互いに独立で、出力は自分の行/列にのみ書く。
+    // 行内/列内のスライディング合計は従来どおり直列なので浮動小数の加算順は不変。
     if (horizontal) {
-        for (int y = 0; y < h; ++y) {
-            const float *row = src.data() + static_cast<size_t>(y) * w;
-            float *outRow = dst.data() + static_cast<size_t>(y) * w;
-            float sum = 0.0f;
-            for (int k = -radius; k <= radius; ++k)
-                sum += row[qBound(0, k, w - 1)];
-            outRow[0] = sum * invWindow;
-            for (int x = 1; x < w; ++x) {
-                const int addIdx = qMin(w - 1, x + radius);
-                const int subIdx = qMax(0, x - radius - 1);
-                sum += row[addIdx] - row[subIdx];
-                outRow[x] = sum * invWindow;
+        videoeffect::parallelRows(h, 16, [&](int yStart, int yEnd) {
+            for (int y = yStart; y < yEnd; ++y) {
+                const float *row = src.data() + static_cast<size_t>(y) * w;
+                float *outRow = dst.data() + static_cast<size_t>(y) * w;
+                float sum = 0.0f;
+                for (int k = -radius; k <= radius; ++k)
+                    sum += row[qBound(0, k, w - 1)];
+                outRow[0] = sum * invWindow;
+                for (int x = 1; x < w; ++x) {
+                    const int addIdx = qMin(w - 1, x + radius);
+                    const int subIdx = qMax(0, x - radius - 1);
+                    sum += row[addIdx] - row[subIdx];
+                    outRow[x] = sum * invWindow;
+                }
             }
-        }
+        });
     } else {
-        for (int x = 0; x < w; ++x) {
-            float sum = 0.0f;
-            for (int k = -radius; k <= radius; ++k)
-                sum += src[static_cast<size_t>(qBound(0, k, h - 1)) * w + x];
-            dst[x] = sum * invWindow;
-            for (int y = 1; y < h; ++y) {
-                const int addIdx = qMin(h - 1, y + radius);
-                const int subIdx = qMax(0, y - radius - 1);
-                sum += src[static_cast<size_t>(addIdx) * w + x]
-                     - src[static_cast<size_t>(subIdx) * w + x];
-                dst[static_cast<size_t>(y) * w + x] = sum * invWindow;
+        videoeffect::parallelRows(w, 16, [&](int xStart, int xEnd) {
+            for (int x = xStart; x < xEnd; ++x) {
+                float sum = 0.0f;
+                for (int k = -radius; k <= radius; ++k)
+                    sum += src[static_cast<size_t>(qBound(0, k, h - 1)) * w + x];
+                dst[x] = sum * invWindow;
+                for (int y = 1; y < h; ++y) {
+                    const int addIdx = qMin(h - 1, y + radius);
+                    const int subIdx = qMax(0, y - radius - 1);
+                    sum += src[static_cast<size_t>(addIdx) * w + x]
+                         - src[static_cast<size_t>(subIdx) * w + x];
+                    dst[static_cast<size_t>(y) * w + x] = sum * invWindow;
+                }
             }
-        }
+        });
     }
 }
 
-void gaussianApproxBlurScalar(std::vector<float> &buf, int w, int h, double radiusPx)
+// tmp は呼び出し側が確保する作業用バッファ(buf と同サイズ)。各パスで全要素を
+// 上書きするので初期値は不問。複数チャンネルで使い回してアロケーションを省く。
+void gaussianApproxBlurScalar(std::vector<float> &buf, std::vector<float> &tmp,
+                              int w, int h, double radiusPx)
 {
     const int r = qBound(1, static_cast<int>(std::lround(radiusPx * 0.58)), 64);
-    std::vector<float> tmp(buf.size(), 0.0f);
     for (int pass = 0; pass < 3; ++pass) {
         boxBlurScalar1D(buf, tmp, w, h, r, /*horizontal=*/true);
         boxBlurScalar1D(tmp, buf, w, h, r, /*horizontal=*/false);
@@ -228,49 +239,58 @@ QImage applyFilmHalation(const QImage &src, const HalationParams &params)
     const float invSpan = 1.0f / std::max(0.01f, 1.0f - thr);
     const float strength = static_cast<float>(qBound(0.0, params.strength, 2.0));
 
-    std::vector<float> mask(static_cast<size_t>(w) * h, 0.0f);
-    for (int y = 0; y < h; ++y) {
-        const uchar *line = img.constScanLine(y);
-        float *mRow = mask.data() + static_cast<size_t>(y) * w;
-        for (int x = 0; x < w; ++x) {
-            const float r = line[x * 4 + 0] * (1.0f / 255.0f);
-            const float g = line[x * 4 + 1] * (1.0f / 255.0f);
-            const float b = line[x * 4 + 2] * (1.0f / 255.0f);
-            const float a = line[x * 4 + 3] * (1.0f / 255.0f);
-            const float luma = 0.2126f * r + 0.7152f * g + 0.0722f * b;
-            if (luma > thr)
-                mRow[x] = std::min(1.0f, (luma - thr) * invSpan) * a;
-        }
-    }
+    // bits() は並列区間の前に 1 回だけ呼ぶ(非 const scanLine のスレッド間 detach を避ける)。
+    uchar *const bits = img.bits();
+    const qsizetype stride = img.bytesPerLine();
 
-    gaussianApproxBlurScalar(mask, w, h, params.radiusPx);
+    std::vector<float> mask(static_cast<size_t>(w) * h, 0.0f);
+    videoeffect::parallelRows(h, 16, [&](int yStart, int yEnd) {
+        for (int y = yStart; y < yEnd; ++y) {
+            const uchar *line = bits + static_cast<qsizetype>(y) * stride;
+            float *mRow = mask.data() + static_cast<size_t>(y) * w;
+            for (int x = 0; x < w; ++x) {
+                const float r = line[x * 4 + 0] * (1.0f / 255.0f);
+                const float g = line[x * 4 + 1] * (1.0f / 255.0f);
+                const float b = line[x * 4 + 2] * (1.0f / 255.0f);
+                const float a = line[x * 4 + 3] * (1.0f / 255.0f);
+                const float luma = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+                if (luma > thr)
+                    mRow[x] = std::min(1.0f, (luma - thr) * invSpan) * a;
+            }
+        }
+    });
+
+    std::vector<float> blurTmp(mask.size(), 0.0f);
+    gaussianApproxBlurScalar(mask, blurTmp, w, h, params.radiusPx);
 
     // Classic 35mm film anti-halation backing reflection: deep red-orange scatter
     // screen-blended onto the frame while leaving source alpha untouched.
-    for (int y = 0; y < h; ++y) {
-        uchar *line = img.scanLine(y);
-        const float *mRow = mask.data() + static_cast<size_t>(y) * w;
-        for (int x = 0; x < w; ++x) {
-            const float bleed = mRow[x] * strength;
-            if (bleed <= 1e-5f)
-                continue;
-            const float hR = std::min(1.0f, bleed * 1.00f);
-            const float hG = std::min(1.0f, bleed * 0.28f);
-            const float hB = std::min(1.0f, bleed * 0.05f);
+    videoeffect::parallelRows(h, 16, [&](int yStart, int yEnd) {
+        for (int y = yStart; y < yEnd; ++y) {
+            uchar *line = bits + static_cast<qsizetype>(y) * stride;
+            const float *mRow = mask.data() + static_cast<size_t>(y) * w;
+            for (int x = 0; x < w; ++x) {
+                const float bleed = mRow[x] * strength;
+                if (bleed <= 1e-5f)
+                    continue;
+                const float hR = std::min(1.0f, bleed * 1.00f);
+                const float hG = std::min(1.0f, bleed * 0.28f);
+                const float hB = std::min(1.0f, bleed * 0.05f);
 
-            const float baseR = line[x * 4 + 0] * (1.0f / 255.0f);
-            const float baseG = line[x * 4 + 1] * (1.0f / 255.0f);
-            const float baseB = line[x * 4 + 2] * (1.0f / 255.0f);
+                const float baseR = line[x * 4 + 0] * (1.0f / 255.0f);
+                const float baseG = line[x * 4 + 1] * (1.0f / 255.0f);
+                const float baseB = line[x * 4 + 2] * (1.0f / 255.0f);
 
-            const float outR = 1.0f - (1.0f - baseR) * (1.0f - hR);
-            const float outG = 1.0f - (1.0f - baseG) * (1.0f - hG);
-            const float outB = 1.0f - (1.0f - baseB) * (1.0f - hB);
+                const float outR = 1.0f - (1.0f - baseR) * (1.0f - hR);
+                const float outG = 1.0f - (1.0f - baseG) * (1.0f - hG);
+                const float outB = 1.0f - (1.0f - baseB) * (1.0f - hB);
 
-            line[x * 4 + 0] = static_cast<uchar>(qBound(0, static_cast<int>(std::lround(outR * 255.0f)), 255));
-            line[x * 4 + 1] = static_cast<uchar>(qBound(0, static_cast<int>(std::lround(outG * 255.0f)), 255));
-            line[x * 4 + 2] = static_cast<uchar>(qBound(0, static_cast<int>(std::lround(outB * 255.0f)), 255));
+                line[x * 4 + 0] = static_cast<uchar>(qBound(0, static_cast<int>(std::lround(outR * 255.0f)), 255));
+                line[x * 4 + 1] = static_cast<uchar>(qBound(0, static_cast<int>(std::lround(outG * 255.0f)), 255));
+                line[x * 4 + 2] = static_cast<uchar>(qBound(0, static_cast<int>(std::lround(outB * 255.0f)), 255));
+            }
         }
-    }
+    });
 
     return img;
 }
@@ -315,42 +335,50 @@ QImage applyCameraDofBlur(const QImage &src, double radiusPx)
     std::vector<float> chR(n), chG(n), chB(n), chA(n);
 
     // Premultiply RGB by alpha so bokeh blur never bleeds opaque black halos.
-    for (int y = 0; y < h; ++y) {
-        const uchar *line = img.constScanLine(y);
-        const size_t rowOff = static_cast<size_t>(y) * w;
-        for (int x = 0; x < w; ++x) {
-            const float a = line[x * 4 + 3] * (1.0f / 255.0f);
-            chR[rowOff + x] = (line[x * 4 + 0] * (1.0f / 255.0f)) * a;
-            chG[rowOff + x] = (line[x * 4 + 1] * (1.0f / 255.0f)) * a;
-            chB[rowOff + x] = (line[x * 4 + 2] * (1.0f / 255.0f)) * a;
-            chA[rowOff + x] = a;
+    videoeffect::parallelRows(h, 16, [&](int yStart, int yEnd) {
+        for (int y = yStart; y < yEnd; ++y) {
+            const uchar *line = img.constScanLine(y);
+            const size_t rowOff = static_cast<size_t>(y) * w;
+            for (int x = 0; x < w; ++x) {
+                const float a = line[x * 4 + 3] * (1.0f / 255.0f);
+                chR[rowOff + x] = (line[x * 4 + 0] * (1.0f / 255.0f)) * a;
+                chG[rowOff + x] = (line[x * 4 + 1] * (1.0f / 255.0f)) * a;
+                chB[rowOff + x] = (line[x * 4 + 2] * (1.0f / 255.0f)) * a;
+                chA[rowOff + x] = a;
+            }
         }
-    }
+    });
 
-    gaussianApproxBlurScalar(chR, w, h, radiusPx);
-    gaussianApproxBlurScalar(chG, w, h, radiusPx);
-    gaussianApproxBlurScalar(chB, w, h, radiusPx);
-    gaussianApproxBlurScalar(chA, w, h, radiusPx);
+    // 4 チャンネルで作業バッファを共有(チャンネルは直列、各ブラー内部が並列)。
+    std::vector<float> blurTmp(n, 0.0f);
+    gaussianApproxBlurScalar(chR, blurTmp, w, h, radiusPx);
+    gaussianApproxBlurScalar(chG, blurTmp, w, h, radiusPx);
+    gaussianApproxBlurScalar(chB, blurTmp, w, h, radiusPx);
+    gaussianApproxBlurScalar(chA, blurTmp, w, h, radiusPx);
 
     QImage out(w, h, QImage::Format_RGBA8888);
-    for (int y = 0; y < h; ++y) {
-        uchar *line = out.scanLine(y);
-        const size_t rowOff = static_cast<size_t>(y) * w;
-        for (int x = 0; x < w; ++x) {
-            const float a = std::clamp(chA[rowOff + x], 0.0f, 1.0f);
-            float r = 0.0f, g = 0.0f, b = 0.0f;
-            if (a > 1e-4f) {
-                const float invA = 1.0f / a;
-                r = std::clamp(chR[rowOff + x] * invA, 0.0f, 1.0f);
-                g = std::clamp(chG[rowOff + x] * invA, 0.0f, 1.0f);
-                b = std::clamp(chB[rowOff + x] * invA, 0.0f, 1.0f);
+    uchar *const outBits = out.bits();
+    const qsizetype outStride = out.bytesPerLine();
+    videoeffect::parallelRows(h, 16, [&](int yStart, int yEnd) {
+        for (int y = yStart; y < yEnd; ++y) {
+            uchar *line = outBits + static_cast<qsizetype>(y) * outStride;
+            const size_t rowOff = static_cast<size_t>(y) * w;
+            for (int x = 0; x < w; ++x) {
+                const float a = std::clamp(chA[rowOff + x], 0.0f, 1.0f);
+                float r = 0.0f, g = 0.0f, b = 0.0f;
+                if (a > 1e-4f) {
+                    const float invA = 1.0f / a;
+                    r = std::clamp(chR[rowOff + x] * invA, 0.0f, 1.0f);
+                    g = std::clamp(chG[rowOff + x] * invA, 0.0f, 1.0f);
+                    b = std::clamp(chB[rowOff + x] * invA, 0.0f, 1.0f);
+                }
+                line[x * 4 + 0] = static_cast<uchar>(std::lround(r * 255.0f));
+                line[x * 4 + 1] = static_cast<uchar>(std::lround(g * 255.0f));
+                line[x * 4 + 2] = static_cast<uchar>(std::lround(b * 255.0f));
+                line[x * 4 + 3] = static_cast<uchar>(std::lround(a * 255.0f));
             }
-            line[x * 4 + 0] = static_cast<uchar>(std::lround(r * 255.0f));
-            line[x * 4 + 1] = static_cast<uchar>(std::lround(g * 255.0f));
-            line[x * 4 + 2] = static_cast<uchar>(std::lround(b * 255.0f));
-            line[x * 4 + 3] = static_cast<uchar>(std::lround(a * 255.0f));
         }
-    }
+    });
     return out;
 }
 

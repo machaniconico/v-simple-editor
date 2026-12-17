@@ -1,6 +1,7 @@
 #include "VfxFootageLibrary.h"
 
 #include "LayerCompositor.h"
+#include "VideoEffect.h"
 #include "libavcore/Decode.h"
 
 #include <QCoreApplication>
@@ -10,6 +11,7 @@
 #include <QtMath>
 
 #include <cmath>
+#include <cstdint>
 #include <optional>
 #include <string>
 
@@ -289,14 +291,21 @@ QImage VfxFootageLibrary::applyBlackLevel(const QImage &source, int threshold)
         return source;
 
     QImage result = source.convertToFormat(QImage::Format_ARGB32);
-    for (int y = 0; y < result.height(); ++y) {
-        QRgb *line = reinterpret_cast<QRgb *>(result.scanLine(y));
-        for (int x = 0; x < result.width(); ++x) {
-            const QRgb pixel = line[x];
-            if (qGray(pixel) <= t)
-                line[x] = qRgba(0, 0, 0, qAlpha(pixel));
+    uchar *const bits = result.bits(); // detach before the workers start
+    if (result.isNull())
+        return source;
+    const qsizetype bpl = result.bytesPerLine();
+    const int width = result.width();
+    videoeffect::parallelRows(result.height(), 16, [&](int yStart, int yEnd) {
+        for (int y = yStart; y < yEnd; ++y) {
+            QRgb *line = reinterpret_cast<QRgb *>(bits + y * bpl);
+            for (int x = 0; x < width; ++x) {
+                const QRgb pixel = line[x];
+                if (qGray(pixel) <= t)
+                    line[x] = qRgba(0, 0, 0, qAlpha(pixel));
+            }
         }
-    }
+    });
     return result;
 }
 
@@ -307,17 +316,27 @@ QImage VfxFootageLibrary::applyIntensity(const QImage &source, double gain)
         return source;
 
     QImage result = source.convertToFormat(QImage::Format_ARGB32);
-    for (int y = 0; y < result.height(); ++y) {
-        QRgb *line = reinterpret_cast<QRgb *>(result.scanLine(y));
-        for (int x = 0; x < result.width(); ++x) {
-            const QRgb pixel = line[x];
-            line[x] = qRgba(
-                qBound(0, qRound(qRed(pixel) * safeGain), 255),
-                qBound(0, qRound(qGreen(pixel) * safeGain), 255),
-                qBound(0, qRound(qBlue(pixel) * safeGain), 255),
-                qAlpha(pixel));
-        }
+    uchar *const bits = result.bits(); // detach before the workers start
+    if (result.isNull())
+        return source;
+    std::uint8_t lut[256];
+    for (int i = 0; i < 256; ++i) {
+        // qMin keeps qRound's int conversion defined for very large gains.
+        lut[i] = static_cast<std::uint8_t>(
+            qBound(0, qRound(qMin(i * safeGain, 255.0)), 255));
     }
+    const qsizetype bpl = result.bytesPerLine();
+    const int width = result.width();
+    videoeffect::parallelRows(result.height(), 16, [&](int yStart, int yEnd) {
+        for (int y = yStart; y < yEnd; ++y) {
+            QRgb *line = reinterpret_cast<QRgb *>(bits + y * bpl);
+            for (int x = 0; x < width; ++x) {
+                const QRgb pixel = line[x];
+                line[x] = qRgba(lut[qRed(pixel)], lut[qGreen(pixel)],
+                                lut[qBlue(pixel)], qAlpha(pixel));
+            }
+        }
+    });
     return result;
 }
 

@@ -1,10 +1,16 @@
 #include "WarpDistortion.h"
 
+#include "VideoEffect.h"
+
 #include <QDebug>
 
 #include <algorithm>
+#include <cfenv>
 #include <cmath>
+#include <cstring>
 #include <limits>
+#include <new>
+#include <vector>
 
 namespace {
 
@@ -139,6 +145,137 @@ bool mapPoint(const planartrack::Homography &H, double x, double y, double &outX
     }
     outX = wx / w;
     outY = wy / w;
+    return true;
+}
+
+// クランプ付きバイリニア補間。fetch(px, py) は画像内の画素を返す。
+template <typename Fetch>
+inline QRgb bilinearSampleClamped(int w, int h, double x, double y, Fetch fetch)
+{
+    // NaN は std::clamp を素通りし、整数化すると範囲外読みになる。
+    // 旧実装 (QImage::pixel 経由) の結果と同じ 0 を返す。
+    if (std::isnan(x) || std::isnan(y)) return 0;
+
+    // Clamp to valid range
+    x = std::clamp(x, 0.0, static_cast<double>(w - 1));
+    y = std::clamp(y, 0.0, static_cast<double>(h - 1));
+
+    const int x0 = static_cast<int>(std::floor(x));
+    const int y0 = static_cast<int>(std::floor(y));
+    const int x1 = std::min(x0 + 1, w - 1);
+    const int y1 = std::min(y0 + 1, h - 1);
+
+    const double fx = x - x0;
+    const double fy = y - y0;
+
+    const QRgb c00 = fetch(x0, y0);
+    const QRgb c10 = fetch(x1, y0);
+    const QRgb c01 = fetch(x0, y1);
+    const QRgb c11 = fetch(x1, y1);
+
+    auto lerp = [](double a, double b, double t) -> double {
+        return a + (b - a) * t;
+    };
+
+    const int r = static_cast<int>(lerp(
+        lerp(qRed(c00), qRed(c10), fx),
+        lerp(qRed(c01), qRed(c11), fx), fy));
+    const int g = static_cast<int>(lerp(
+        lerp(qGreen(c00), qGreen(c10), fx),
+        lerp(qGreen(c01), qGreen(c11), fx), fy));
+    const int b = static_cast<int>(lerp(
+        lerp(qBlue(c00), qBlue(c10), fx),
+        lerp(qBlue(c01), qBlue(c11), fx), fy));
+    const int a = static_cast<int>(lerp(
+        lerp(qAlpha(c00), qAlpha(c10), fx),
+        lerp(qAlpha(c01), qAlpha(c11), fx), fy));
+
+    return qRgba(r, g, b, a);
+}
+
+// Format_ARGB32 の生バッファ版。w, h は 1 以上であること。
+inline QRgb bilinearSampleArgb32(const uchar *bits, qsizetype stride, int w, int h,
+                                 double x, double y)
+{
+    return bilinearSampleClamped(w, h, x, y, [bits, stride](int px, int py) {
+        return reinterpret_cast<const QRgb *>(
+            bits + static_cast<qsizetype>(py) * stride)[px];
+    });
+}
+
+struct Argb32Source {
+    const uchar *bits = nullptr;
+    qsizetype stride = 0;
+    int width = 0;
+    int height = 0;
+
+    const QRgb *row(int y) const
+    {
+        return reinterpret_cast<const QRgb *>(bits + static_cast<qsizetype>(y) * stride);
+    }
+
+    QRgb sample(double x, double y) const
+    {
+        return bilinearSampleArgb32(bits, stride, width, height, x, y);
+    }
+};
+
+// rowFn(src, dstRow, py) を行並列で呼ぶ。dst は未初期化なので rowFn は
+// 行内の全画素を書くこと。確保に失敗した場合は入力をそのまま返す。
+template <typename RowFn>
+QImage warpArgb32Rows(const QImage &image, RowFn rowFn)
+{
+    const QImage src = (image.format() == QImage::Format_ARGB32)
+        ? image
+        : image.convertToFormat(QImage::Format_ARGB32);
+    QImage dst(image.width(), image.height(), QImage::Format_ARGB32);
+    if (src.isNull() || dst.isNull()) return image;
+
+    // bits() はここで 1 回だけ取る (ワーカー内で detach させない)。
+    const Argb32Source source{src.constBits(), src.bytesPerLine(), src.width(), src.height()};
+    uchar *const dstBits = dst.bits();
+    const qsizetype dstStride = dst.bytesPerLine();
+
+    const auto runRows = [&](int yStart, int yEnd) {
+        for (int py = yStart; py < yEnd; ++py) {
+            rowFn(source,
+                  reinterpret_cast<QRgb *>(dstBits + static_cast<qsizetype>(py) * dstStride),
+                  py);
+        }
+    };
+
+    // ワーカースレッドは呼び出し元の丸めモードを継承しない。既定以外なら
+    // 呼び出し元スレッドで直列実行して結果を丸めモードに一致させる。
+    if (std::fegetround() != FE_TONEAREST) {
+        runRows(0, source.height);
+        return dst;
+    }
+
+    // parallelRows は投入済みワーカーの完了を待ってから例外を再送出するので、
+    // ここで捕捉して dst を破棄しても安全。
+    try {
+        videoeffect::parallelRows(source.height, 16, runRows);
+    } catch (const std::bad_alloc &) {
+        return image;
+    }
+
+    return dst;
+}
+
+// 行全体が半径の外なら入力行を複写して true を返す。
+// 画素単位の判定 dist = sqrt(dx*dx + dy*dy) >= radius の行版。|dy| ではなく
+// sqrt(dy*dy) と比べるのは、FE_DOWNWARD 等の非既定丸めでも dx*dx >= +0 から
+// dx*dx + dy*dy >= dy*dy (加算・FMA の丸めは単調)、sqrt は全丸めモードで単調な
+// ので sqrt(dx*dx + dy*dy) >= sqrt(dy*dy) が成り立ち、行判定が真なら全画素の
+// 判定も必ず真になるため。dy*dy が +inf に溢れても dist も +inf、下位桁あふれで
+// +0/非正規化数になっても単調性は保たれる。dy か radius が NaN の場合は偽になり、
+// 画素ループで従来の式をそのまま評価する。centerX が NaN の場合も dist が NaN に
+// なるため、複写せず画素ループに入る。
+inline bool copyRowIfOutsideRadius(const Argb32Source &src, QRgb *dstRow, int py,
+                                   double dy, double radius, double centerX)
+{
+    if (!(std::sqrt(dy * dy) >= radius) || std::isnan(centerX)) return false;
+    std::memcpy(dstRow, src.row(py), static_cast<size_t>(src.width) * sizeof(QRgb));
     return true;
 }
 
@@ -412,42 +549,14 @@ QRgb WarpDistortion::bilinearSample(const QImage &image, double x, double y)
 {
     const int w = image.width();
     const int h = image.height();
+    if (image.isNull() || w <= 0 || h <= 0) return 0;
 
-    // Clamp to valid range
-    x = std::clamp(x, 0.0, static_cast<double>(w - 1));
-    y = std::clamp(y, 0.0, static_cast<double>(h - 1));
-
-    const int x0 = static_cast<int>(std::floor(x));
-    const int y0 = static_cast<int>(std::floor(y));
-    const int x1 = std::min(x0 + 1, w - 1);
-    const int y1 = std::min(y0 + 1, h - 1);
-
-    const double fx = x - x0;
-    const double fy = y - y0;
-
-    const QRgb c00 = image.pixel(x0, y0);
-    const QRgb c10 = image.pixel(x1, y0);
-    const QRgb c01 = image.pixel(x0, y1);
-    const QRgb c11 = image.pixel(x1, y1);
-
-    auto lerp = [](double a, double b, double t) -> double {
-        return a + (b - a) * t;
-    };
-
-    const int r = static_cast<int>(lerp(
-        lerp(qRed(c00), qRed(c10), fx),
-        lerp(qRed(c01), qRed(c11), fx), fy));
-    const int g = static_cast<int>(lerp(
-        lerp(qGreen(c00), qGreen(c10), fx),
-        lerp(qGreen(c01), qGreen(c11), fx), fy));
-    const int b = static_cast<int>(lerp(
-        lerp(qBlue(c00), qBlue(c10), fx),
-        lerp(qBlue(c01), qBlue(c11), fx), fy));
-    const int a = static_cast<int>(lerp(
-        lerp(qAlpha(c00), qAlpha(c10), fx),
-        lerp(qAlpha(c01), qAlpha(c11), fx), fy));
-
-    return qRgba(r, g, b, a);
+    if (image.format() == QImage::Format_ARGB32) {
+        return bilinearSampleArgb32(image.constBits(), image.bytesPerLine(), w, h, x, y);
+    }
+    return bilinearSampleClamped(w, h, x, y, [&image](int px, int py) {
+        return image.pixel(px, py);
+    });
 }
 
 // ============================================================
@@ -519,18 +628,15 @@ QImage WarpDistortion::applyMeshWarp(const QImage &image, const MeshGrid &mesh)
     // Need at least 2x2 grid
     if (mesh.rows < 2 || mesh.cols < 2) return image;
     if (mesh.controlPoints.size() < mesh.rows) return image;
-
-    QImage src = image.convertToFormat(QImage::Format_ARGB32);
-    QImage dst(w, h, QImage::Format_ARGB32);
-    dst.fill(Qt::transparent);
+    for (int r = 0; r < mesh.rows; ++r) {
+        if (mesh.controlPoints[r].size() < mesh.cols) return image;
+    }
 
     // Cell size in original (uniform) space
     const double cellW = static_cast<double>(w) / (mesh.cols - 1);
     const double cellH = static_cast<double>(h) / (mesh.rows - 1);
 
-    for (int py = 0; py < h; ++py) {
-        auto *scanline = reinterpret_cast<QRgb *>(dst.scanLine(py));
-
+    return warpArgb32Rows(image, [&](const Argb32Source &src, QRgb *dstRow, int py) {
         for (int px = 0; px < w; ++px) {
             // Which cell does this output pixel belong to?
             double gx = px / cellW;
@@ -559,12 +665,12 @@ QImage WarpDistortion::applyMeshWarp(const QImage &image, const MeshGrid &mesh)
                         + v       * ((1 - u) * p01.y() + u * p11.y());
 
             if (srcX >= 0 && srcX < w && srcY >= 0 && srcY < h) {
-                scanline[px] = bilinearSample(src, srcX, srcY);
+                dstRow[px] = src.sample(srcX, srcY);
+            } else {
+                dstRow[px] = 0;
             }
         }
-    }
-
-    return dst;
+    });
 }
 
 // ============================================================
@@ -578,26 +684,41 @@ QImage WarpDistortion::applyPuppetPin(const QImage &image, const QVector<WarpPin
     const int w = image.width();
     const int h = image.height();
 
-    QImage src = image.convertToFormat(QImage::Format_ARGB32);
-    QImage dst(w, h, QImage::Format_ARGB32);
-    dst.fill(Qt::transparent);
+    // 画素に依存しないピンごとの項。radius <= 0 も従来の式のまま扱う
+    // (負の半径は r2 > 0 なので有効、0 は中心画素の変位を打ち消す)。
+    struct PinTerm {
+        double x, y;
+        double radius, r2;
+        double dispX, dispY;
+        double stiffScale;
+    };
+    std::vector<PinTerm> terms;
+    try {
+        terms.reserve(static_cast<size_t>(pins.size()));
+    } catch (const std::bad_alloc &) {
+        return image;
+    }
+    for (const auto &pin : pins) {
+        terms.push_back({pin.originalPos.x(), pin.originalPos.y(),
+                         pin.radius, pin.radius * pin.radius,
+                         pin.deformedPos.x() - pin.originalPos.x(),
+                         pin.deformedPos.y() - pin.originalPos.y(),
+                         0.5 + 0.5 * pin.stiffness});
+    }
 
-    for (int py = 0; py < h; ++py) {
-        auto *scanline = reinterpret_cast<QRgb *>(dst.scanLine(py));
-
+    return warpArgb32Rows(image, [&](const Argb32Source &src, QRgb *dstRow, int py) {
         for (int px = 0; px < w; ++px) {
             double totalWeight = 0.0;
             double dispX = 0.0;
             double dispY = 0.0;
 
-            for (const auto &pin : pins) {
-                double dx = px - pin.originalPos.x();
-                double dy = py - pin.originalPos.y();
+            for (const PinTerm &pin : terms) {
+                double dx = px - pin.x;
+                double dy = py - pin.y;
                 double dist2 = dx * dx + dy * dy;
 
                 // Outside influence radius — skip
-                double r2 = pin.radius * pin.radius;
-                if (dist2 > r2) continue;
+                if (dist2 > pin.r2) continue;
 
                 // Weight: inverse-square distance, scaled by stiffness
                 double weight;
@@ -611,13 +732,10 @@ QImage WarpDistortion::applyPuppetPin(const QImage &image, const QVector<WarpPin
                 double distNorm = std::sqrt(dist2) / pin.radius;
                 double falloff = 1.0 - distNorm * distNorm;
                 falloff = std::max(falloff, 0.0);
-                weight *= falloff * (0.5 + 0.5 * pin.stiffness);
+                weight *= falloff * pin.stiffScale;
 
-                double pinDispX = pin.deformedPos.x() - pin.originalPos.x();
-                double pinDispY = pin.deformedPos.y() - pin.originalPos.y();
-
-                dispX += weight * pinDispX;
-                dispY += weight * pinDispY;
+                dispX += weight * pin.dispX;
+                dispY += weight * pin.dispY;
                 totalWeight += weight;
             }
 
@@ -630,12 +748,12 @@ QImage WarpDistortion::applyPuppetPin(const QImage &image, const QVector<WarpPin
             }
 
             if (srcX >= 0 && srcX < w && srcY >= 0 && srcY < h) {
-                scanline[px] = bilinearSample(src, srcX, srcY);
+                dstRow[px] = src.sample(srcX, srcY);
+            } else {
+                dstRow[px] = 0;
             }
         }
-    }
-
-    return dst;
+    });
 }
 
 // ============================================================
@@ -648,22 +766,18 @@ QImage WarpDistortion::applyBulge(const QImage &image, QPointF center,
     if (image.isNull()) return image;
 
     const int w = image.width();
-    const int h = image.height();
 
-    QImage src = image.convertToFormat(QImage::Format_ARGB32);
-    QImage dst(w, h, QImage::Format_ARGB32);
-    dst.fill(Qt::transparent);
-
-    for (int py = 0; py < h; ++py) {
-        auto *scanline = reinterpret_cast<QRgb *>(dst.scanLine(py));
+    return warpArgb32Rows(image, [&](const Argb32Source &src, QRgb *dstRow, int py) {
+        const double dy = py - center.y();
+        if (copyRowIfOutsideRadius(src, dstRow, py, dy, radius, center.x())) return;
+        const QRgb *srcRow = src.row(py);
 
         for (int px = 0; px < w; ++px) {
             double dx = px - center.x();
-            double dy = py - center.y();
             double dist = std::sqrt(dx * dx + dy * dy);
 
             if (dist >= radius || dist < 0.001) {
-                scanline[px] = src.pixel(px, py);
+                dstRow[px] = srcRow[px];
                 continue;
             }
 
@@ -673,11 +787,9 @@ QImage WarpDistortion::applyBulge(const QImage &image, QPointF center,
             double srcX = center.x() + dx * scale;
             double srcY = center.y() + dy * scale;
 
-            scanline[px] = bilinearSample(src, srcX, srcY);
+            dstRow[px] = src.sample(srcX, srcY);
         }
-    }
-
-    return dst;
+    });
 }
 
 // ============================================================
@@ -690,22 +802,18 @@ QImage WarpDistortion::applyPinch(const QImage &image, QPointF center,
     if (image.isNull()) return image;
 
     const int w = image.width();
-    const int h = image.height();
 
-    QImage src = image.convertToFormat(QImage::Format_ARGB32);
-    QImage dst(w, h, QImage::Format_ARGB32);
-    dst.fill(Qt::transparent);
-
-    for (int py = 0; py < h; ++py) {
-        auto *scanline = reinterpret_cast<QRgb *>(dst.scanLine(py));
+    return warpArgb32Rows(image, [&](const Argb32Source &src, QRgb *dstRow, int py) {
+        const double dy = py - center.y();
+        if (copyRowIfOutsideRadius(src, dstRow, py, dy, radius, center.x())) return;
+        const QRgb *srcRow = src.row(py);
 
         for (int px = 0; px < w; ++px) {
             double dx = px - center.x();
-            double dy = py - center.y();
             double dist = std::sqrt(dx * dx + dy * dy);
 
             if (dist >= radius || dist < 0.001) {
-                scanline[px] = src.pixel(px, py);
+                dstRow[px] = srcRow[px];
                 continue;
             }
 
@@ -717,11 +825,9 @@ QImage WarpDistortion::applyPinch(const QImage &image, QPointF center,
             double srcX = center.x() + (dx / dist) * srcDist;
             double srcY = center.y() + (dy / dist) * srcDist;
 
-            scanline[px] = bilinearSample(src, srcX, srcY);
+            dstRow[px] = src.sample(srcX, srcY);
         }
-    }
-
-    return dst;
+    });
 }
 
 // ============================================================
@@ -734,23 +840,19 @@ QImage WarpDistortion::applyTwirl(const QImage &image, QPointF center,
     if (image.isNull()) return image;
 
     const int w = image.width();
-    const int h = image.height();
     const double angleRad = angle * M_PI / 180.0;
 
-    QImage src = image.convertToFormat(QImage::Format_ARGB32);
-    QImage dst(w, h, QImage::Format_ARGB32);
-    dst.fill(Qt::transparent);
-
-    for (int py = 0; py < h; ++py) {
-        auto *scanline = reinterpret_cast<QRgb *>(dst.scanLine(py));
+    return warpArgb32Rows(image, [&](const Argb32Source &src, QRgb *dstRow, int py) {
+        const double dy = py - center.y();
+        if (copyRowIfOutsideRadius(src, dstRow, py, dy, radius, center.x())) return;
+        const QRgb *srcRow = src.row(py);
 
         for (int px = 0; px < w; ++px) {
             double dx = px - center.x();
-            double dy = py - center.y();
             double dist = std::sqrt(dx * dx + dy * dy);
 
             if (dist >= radius) {
-                scanline[px] = src.pixel(px, py);
+                dstRow[px] = srcRow[px];
                 continue;
             }
 
@@ -765,11 +867,9 @@ QImage WarpDistortion::applyTwirl(const QImage &image, QPointF center,
             double srcX = center.x() + dx * cosT - dy * sinT;
             double srcY = center.y() + dx * sinT + dy * cosT;
 
-            scanline[px] = bilinearSample(src, srcX, srcY);
+            dstRow[px] = src.sample(srcX, srcY);
         }
-    }
-
-    return dst;
+    });
 }
 
 // ============================================================
@@ -784,24 +884,33 @@ QImage WarpDistortion::applyWave(const QImage &image, double amplitude,
     const int w = image.width();
     const int h = image.height();
 
-    QImage src = image.convertToFormat(QImage::Format_ARGB32);
-    QImage dst(w, h, QImage::Format_ARGB32);
-    dst.fill(Qt::transparent);
-
-    for (int py = 0; py < h; ++py) {
-        auto *scanline = reinterpret_cast<QRgb *>(dst.scanLine(py));
-
-        for (int px = 0; px < w; ++px) {
-            double srcX = px;
-            double srcY = py - amplitude * std::sin(px * frequency + phase);
-
-            if (srcX >= 0 && srcX < w && srcY >= 0 && srcY < h) {
-                scanline[px] = bilinearSample(src, srcX, srcY);
-            }
-        }
+    // Y オフセットは列だけで決まるので 1 回だけ計算する。
+    std::vector<double> sinOff;
+    try {
+        sinOff.resize(static_cast<size_t>(w));
+    } catch (const std::bad_alloc &) {
+        return image;
+    }
+    // ベクトル版 sin はスカラー版と 1 ULP ずれ得るので自動ベクトル化させない。
+#if defined(_MSC_VER)
+#pragma loop(no_vector)
+#endif
+    for (int px = 0; px < w; ++px) {
+        sinOff[px] = amplitude * std::sin(px * frequency + phase);
     }
 
-    return dst;
+    return warpArgb32Rows(image, [&](const Argb32Source &src, QRgb *dstRow, int py) {
+        for (int px = 0; px < w; ++px) {
+            double srcX = px;
+            double srcY = py - sinOff[px];
+
+            if (srcX >= 0 && srcX < w && srcY >= 0 && srcY < h) {
+                dstRow[px] = src.sample(srcX, srcY);
+            } else {
+                dstRow[px] = 0;
+            }
+        }
+    });
 }
 
 // ============================================================
@@ -814,22 +923,17 @@ QImage WarpDistortion::applyRipple(const QImage &image, QPointF center,
     if (image.isNull()) return image;
 
     const int w = image.width();
-    const int h = image.height();
 
-    QImage src = image.convertToFormat(QImage::Format_ARGB32);
-    QImage dst(w, h, QImage::Format_ARGB32);
-    dst.fill(Qt::transparent);
-
-    for (int py = 0; py < h; ++py) {
-        auto *scanline = reinterpret_cast<QRgb *>(dst.scanLine(py));
+    return warpArgb32Rows(image, [&](const Argb32Source &src, QRgb *dstRow, int py) {
+        const double dy = py - center.y();
+        const QRgb *srcRow = src.row(py);
 
         for (int px = 0; px < w; ++px) {
             double dx = px - center.x();
-            double dy = py - center.y();
             double dist = std::sqrt(dx * dx + dy * dy);
 
             if (dist < 0.001) {
-                scanline[px] = src.pixel(px, py);
+                dstRow[px] = srcRow[px];
                 continue;
             }
 
@@ -837,11 +941,9 @@ QImage WarpDistortion::applyRipple(const QImage &image, QPointF center,
             double srcX = px + (dx / dist) * offset;
             double srcY = py + (dy / dist) * offset;
 
-            scanline[px] = bilinearSample(src, srcX, srcY);
+            dstRow[px] = src.sample(srcX, srcY);
         }
-    }
-
-    return dst;
+    });
 }
 
 // ============================================================
@@ -854,22 +956,18 @@ QImage WarpDistortion::applySpherize(const QImage &image, QPointF center,
     if (image.isNull()) return image;
 
     const int w = image.width();
-    const int h = image.height();
 
-    QImage src = image.convertToFormat(QImage::Format_ARGB32);
-    QImage dst(w, h, QImage::Format_ARGB32);
-    dst.fill(Qt::transparent);
-
-    for (int py = 0; py < h; ++py) {
-        auto *scanline = reinterpret_cast<QRgb *>(dst.scanLine(py));
+    return warpArgb32Rows(image, [&](const Argb32Source &src, QRgb *dstRow, int py) {
+        const double dy = py - center.y();
+        if (copyRowIfOutsideRadius(src, dstRow, py, dy, radius, center.x())) return;
+        const QRgb *srcRow = src.row(py);
 
         for (int px = 0; px < w; ++px) {
             double dx = px - center.x();
-            double dy = py - center.y();
             double dist = std::sqrt(dx * dx + dy * dy);
 
             if (dist >= radius) {
-                scanline[px] = src.pixel(px, py);
+                dstRow[px] = srcRow[px];
                 continue;
             }
 
@@ -890,11 +988,9 @@ QImage WarpDistortion::applySpherize(const QImage &image, QPointF center,
             double srcX = center.x() + dx * scale;
             double srcY = center.y() + dy * scale;
 
-            scanline[px] = bilinearSample(src, srcX, srcY);
+            dstRow[px] = src.sample(srcX, srcY);
         }
-    }
-
-    return dst;
+    });
 }
 
 // ============================================================
@@ -907,22 +1003,18 @@ QImage WarpDistortion::applyFisheye(const QImage &image, QPointF center,
     if (image.isNull()) return image;
 
     const int w = image.width();
-    const int h = image.height();
 
-    QImage src = image.convertToFormat(QImage::Format_ARGB32);
-    QImage dst(w, h, QImage::Format_ARGB32);
-    dst.fill(Qt::transparent);
-
-    for (int py = 0; py < h; ++py) {
-        auto *scanline = reinterpret_cast<QRgb *>(dst.scanLine(py));
+    return warpArgb32Rows(image, [&](const Argb32Source &src, QRgb *dstRow, int py) {
+        const double dy = py - center.y();
+        if (copyRowIfOutsideRadius(src, dstRow, py, dy, radius, center.x())) return;
+        const QRgb *srcRow = src.row(py);
 
         for (int px = 0; px < w; ++px) {
             double dx = px - center.x();
-            double dy = py - center.y();
             double dist = std::sqrt(dx * dx + dy * dy);
 
             if (dist >= radius) {
-                scanline[px] = src.pixel(px, py);
+                dstRow[px] = srcRow[px];
                 continue;
             }
 
@@ -940,11 +1032,9 @@ QImage WarpDistortion::applyFisheye(const QImage &image, QPointF center,
                 srcY = center.y();
             }
 
-            scanline[px] = bilinearSample(src, srcX, srcY);
+            dstRow[px] = src.sample(srcX, srcY);
         }
-    }
-
-    return dst;
+    });
 }
 
 // ============================================================

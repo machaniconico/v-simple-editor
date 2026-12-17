@@ -145,6 +145,11 @@ public:
     static void resetBlackCompositeCountForTest();
     static int blackCompositeCountForTest();
 
+    // Bounded render-to-encode pipeline queue depth:
+    // <= 1 disables pipelining (pure serial render+encode); >= 2 enables bounded async encode queue (default 4).
+    static void setExportPipelineQueueDepthForTest(int depth);
+    static int exportPipelineQueueDepthForTest();
+
     static QStringList buildLoudnessAudioFilterArgs(double gainDb);
     // Called before submission by MainWindow; OFF does not access the file.
     static QString measureAutoLoudness(QJsonObject &config, const QString &mixPath);
@@ -274,11 +279,13 @@ private:
     bool m_running = false;
     bool m_paused = false;
 
-    // S8 render-pipe worker state. m_renderThread runs the synchronous
-    // frame-render + in-process encode loop; m_cancelRequested is the cross-thread
-    // cancellation flag (mirrors VideoStabilizer::m_cancelled).
+    // The render worker owns the optional pipeline for the duration of one job.
     QThread *m_renderThread = nullptr;
     std::atomic<bool> m_cancelRequested{false};
+    struct ExportPipeline;
+    QMutex m_pipelineMutex;
+    ExportPipeline *m_pipeline = nullptr;
+    void requestRenderCancellation();
 
     // US-MF-6: ffmpeg.exe subprocess handle for the 10-bit HDR (HDR10/HLG)
     // render branch. Only the HDR subprocess path sets this; the in-process

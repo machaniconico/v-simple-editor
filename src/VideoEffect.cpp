@@ -2,13 +2,30 @@
 #include "EffectParamSchema.h"
 #include "FractalNoise.h"
 #include "WarpDistortion.h"
+#include <QColorSpace>
 #include <QPainter>
 #include <QTransform>
 #include <QtMath>
 #include <QRandomGenerator>
+#include <QStringList>
+#include <QThread>
+#include <QThreadPool>
 #include <algorithm>
+#include <atomic>
+#include <climits>
 #include <cmath>
+#include <condition_variable>
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <exception>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <new>
+#include <type_traits>
+#include <utility>
+#include <vector>
 
 // --- Helpers ---
 
@@ -66,12 +83,184 @@ static inline double rgbSaturation01(int r, int g, int b)
     return static_cast<double>(maxC - minC) / 255.0;
 }
 
-static inline QRgb sampleArgbPixel(const QImage &img, int x, int y)
+// ===== RGBA8888 直接読み出し (P2-2) =====
+// clip stage の主な入力は straight alpha の RGBA8888。出力形式は各エフェクトの従来どおりに保ち、
+// 中間の convertToFormat() 複写だけを省く。
+
+// convertToFormat() が引き継ぐメタデータを、新しく確保した出力にも写す。
+static void copyImageMetadata(const QImage &from, QImage &to)
 {
-    const int sx = qBound(0, x, img.width() - 1);
-    const int sy = qBound(0, y, img.height() - 1);
-    const QRgb *line = reinterpret_cast<const QRgb*>(img.constScanLine(sy));
-    return line[sx];
+    to.setDevicePixelRatio(from.devicePixelRatio());
+    to.setDotsPerMeterX(from.dotsPerMeterX());
+    to.setDotsPerMeterY(from.dotsPerMeterY());
+    to.setOffset(from.offset());
+    to.setColorSpace(from.colorSpace());
+    const QStringList keys = from.textKeys();
+    for (const QString &key : keys)
+        to.setText(key, from.text(key));
+}
+
+namespace {
+// 画素を QRgb として読むビュー。RGBA8888 は複写せず読み出し時に並べ替え、
+// それ以外は従来どおり ARGB32 へ変換してから読む。
+class ArgbSource
+{
+public:
+    explicit ArgbSource(const QImage &input)
+        : m_image(input.format() == QImage::Format_RGBA8888
+                      ? input : input.convertToFormat(QImage::Format_ARGB32))
+        , m_bits(m_image.constBits())
+        , m_bytesPerLine(m_image.bytesPerLine())
+        , m_width(m_image.width())
+        , m_height(m_image.height())
+        , m_rgba(m_image.format() == QImage::Format_RGBA8888)
+    {
+    }
+
+    const QImage &image() const { return m_image; }
+    int width() const { return m_width; }
+    int height() const { return m_height; }
+
+    // 座標は端クランプ。
+    QRgb pixel(int x, int y) const
+    {
+        const uchar *p = m_bits + qBound(0, y, m_height - 1) * m_bytesPerLine
+                         + qBound(0, x, m_width - 1) * 4;
+        return m_rgba ? qRgba(p[0], p[1], p[2], p[3]) : *reinterpret_cast<const QRgb *>(p);
+    }
+
+    // y 行を QRgb の並びで返す。scratch は RGBA8888 のときだけ使う (スレッドごとに持つこと)。
+    const QRgb *row(int y, std::vector<QRgb> &scratch) const
+    {
+        const uchar *p = m_bits + y * m_bytesPerLine;
+        if (!m_rgba)
+            return reinterpret_cast<const QRgb *>(p);
+        scratch.resize(static_cast<std::size_t>(m_width));
+        QRgb *const out = scratch.data();
+        for (int x = 0; x < m_width; ++x)
+            out[x] = qRgba(p[x * 4], p[x * 4 + 1], p[x * 4 + 2], p[x * 4 + 3]);
+        return out;
+    }
+
+private:
+    QImage m_image;
+    const uchar *m_bits;
+    qsizetype m_bytesPerLine;
+    int m_width;
+    int m_height;
+    bool m_rgba;
+};
+} // namespace
+
+// img を行単位で並列に上書きする。fn(line, y)。
+template <typename Fn>
+static void parallelImageRows(QImage &img, Fn fn)
+{
+    // bits() は呼び出し側で 1 回だけ取る (scanLine() の detach をワーカーで競合させない)。
+    uchar *const bits = img.bits();
+    const qsizetype bpl = img.bytesPerLine();
+    videoeffect::parallelRows(img.height(), 16, [&](int yStart, int yEnd) {
+        for (int y = yStart; y < yEnd; ++y)
+            fn(bits + y * bpl, y);
+    });
+}
+
+// 新しい ARGB32 を行単位で並列に埋める。fn(dstLine, y)。
+template <typename Fn>
+static QImage generateArgbRows(int w, int h, Fn fn)
+{
+    QImage result(w, h, QImage::Format_ARGB32);
+    parallelImageRows(result, [&](uchar *line, int y) {
+        fn(reinterpret_cast<QRgb *>(line), y);
+    });
+    return result;
+}
+
+// 出力画素を座標から作る (任意位置を参照する幾何変換用)。fn(x, y) -> QRgb。
+template <typename Fn>
+static QImage generateArgb(int w, int h, Fn fn)
+{
+    return generateArgbRows(w, h, [&](QRgb *dst, int y) {
+        for (int x = 0; x < w; ++x)
+            dst[x] = fn(x, y);
+    });
+}
+
+// 同じ位置の入力画素から出力画素を作る。op(px, x, y) -> QRgb。
+template <typename Op>
+static QImage mapArgb(const ArgbSource &src, Op op)
+{
+    const int w = src.width();
+    QImage result(w, src.height(), QImage::Format_ARGB32);
+    uchar *const bits = result.bits();
+    const qsizetype bpl = result.bytesPerLine();
+    videoeffect::parallelRows(result.height(), 16, [&](int yStart, int yEnd) {
+        std::vector<QRgb> scratch;
+        for (int y = yStart; y < yEnd; ++y) {
+            const QRgb *line = src.row(y, scratch);
+            QRgb *dst = reinterpret_cast<QRgb *>(bits + y * bpl);
+            for (int x = 0; x < w; ++x)
+                dst[x] = op(line[x], x, y);
+        }
+    });
+    return result;
+}
+
+// 上書き用の ARGB32 を返す。RGBA8888 は行並列で並べ替える。
+static QImage argb32Copy(const QImage &input)
+{
+    if (input.format() != QImage::Format_RGBA8888)
+        return input.convertToFormat(QImage::Format_ARGB32);
+    const ArgbSource src(input);
+    QImage out = mapArgb(src, [](QRgb px, int, int) { return px; });
+    copyImageMetadata(input, out);
+    return out;
+}
+
+// RGB888 を返すエフェクトの点演算。op(s, d, x, y) は s[0..2] を読んでから d[0..2] を書く。
+// RGBA8888 入力は 4 byte 刻みで直接読み (alpha は捨てる)、それ以外は従来どおり
+// RGB888 へ変換して同じバッファを上書きする。
+template <typename Op>
+static QImage mapRgb888(const QImage &input, Op op)
+{
+    const bool rgba = input.format() == QImage::Format_RGBA8888;
+    QImage out = rgba ? QImage(input.size(), QImage::Format_RGB888)
+                      : input.convertToFormat(QImage::Format_RGB888);
+    if (rgba)
+        copyImageMetadata(input, out);
+    const int w = out.width();
+    uchar *const dstBits = out.bits();
+    const qsizetype dstBpl = out.bytesPerLine();
+    const uchar *const srcBits = rgba ? input.constBits() : dstBits;
+    const qsizetype srcBpl = rgba ? input.bytesPerLine() : dstBpl;
+    // 入力の 1 画素の byte 数はコンパイル時定数にして内側ループの番地計算を固定する。
+    auto rows = [&](auto step) {
+        videoeffect::parallelRows(out.height(), 16, [&](int yStart, int yEnd) {
+            for (int y = yStart; y < yEnd; ++y) {
+                const uchar *s = srcBits + y * srcBpl;
+                uchar *d = dstBits + y * dstBpl;
+                for (int x = 0; x < w; ++x)
+                    op(s + x * step(), d + x * 3, x, y);
+            }
+        });
+    };
+    if (rgba)
+        rows(std::integral_constant<int, 4>{});
+    else
+        rows(std::integral_constant<int, 3>{});
+    return out;
+}
+
+// RGB888 の作業バッファを返す。
+static QImage rgb888Copy(const QImage &input)
+{
+    if (input.format() != QImage::Format_RGBA8888)
+        return input.convertToFormat(QImage::Format_RGB888);
+    return mapRgb888(input, [](const uchar *s, uchar *d, int, int) {
+        d[0] = s[0];
+        d[1] = s[1];
+        d[2] = s[2];
+    });
 }
 
 static inline std::uint32_t glitchHash(int row, int seed)
@@ -96,24 +285,25 @@ static inline std::uint32_t grainHash(std::uint32_t value)
     return value;
 }
 
-static std::uint32_t grainImageSeed(const QImage &image)
+static std::uint32_t grainImageSeed(const ArgbSource &image)
 {
     std::uint32_t hash = 2166136261u;
     hash = (hash ^ static_cast<std::uint32_t>(image.width())) * 16777619u;
     hash = (hash ^ static_cast<std::uint32_t>(image.height())) * 16777619u;
+    std::vector<QRgb> scratch;
     for (int y = 0; y < image.height(); ++y) {
-        const QRgb *line = reinterpret_cast<const QRgb *>(image.constScanLine(y));
+        const QRgb *line = image.row(y, scratch);
         for (int x = 0; x < image.width(); ++x)
             hash = (hash ^ static_cast<std::uint32_t>(line[x])) * 16777619u;
     }
     return grainHash(hash);
 }
 
-static inline void addPremultipliedArgbSample(const QImage &img, int x, int y,
+static inline void addPremultipliedArgbSample(const ArgbSource &img, int x, int y,
                                               double &rSum, double &gSum,
                                               double &bSum, double &aSum)
 {
-    const QRgb px = sampleArgbPixel(img, x, y);
+    const QRgb px = img.pixel(x, y);
     const double alpha = static_cast<double>(qAlpha(px));
     const double alphaWeight = alpha / 255.0;
     rSum += qRed(px) * alphaWeight;
@@ -145,53 +335,116 @@ static inline QRgb rgbaFromPremultipliedSums(double rSum, double gSum,
                                          aSum / sampleCount);
 }
 
-static QVector<double> boxBlurRgbBuffer(const QVector<double> &src, int w, int h, int radius)
+// 各出力画素の加算列 (kx / ky 昇順、端クランプ込み) を元実装と同一に保つ。
+// 移動和は double の丸め順序が変わり 1 LSB ずれうるため使わない。
+// 代わりに出力 kSumBlock 要素ぶんの和を局所配列に持ち、k 昇順に 1 タップずつ足す
+// (各要素の加算列は 0.0 + p[-r] + ... + p[+r] のままで、要素間だけを並べて計算する)。
+// buf を横パスで tmp へ、縦パスで buf へ書き戻す。tmp は buf と同じ要素数の作業領域。
+static bool boxBlurRgbBufferInPlace(double *buf, double *tmp, int w, int h, int radius)
 {
     if (radius <= 0 || w <= 0 || h <= 0)
-        return src;
+        return true; // 何もしないのは失敗ではない
 
-    QVector<double> tmp(src.size(), 0.0);
-    QVector<double> dst(src.size(), 0.0);
+    const int count = radius * 2 + 1;
+    const int rowLen = w * 3;
+    constexpr int kSumBlock = 16;
+    constexpr int kColumnTile = 256; // 縦パスの列タイル (double 数)。参照行をキャッシュに留める
 
-    for (int y = 0; y < h; ++y) {
-        for (int x = 0; x < w; ++x) {
-            double sums[3] = { 0.0, 0.0, 0.0 };
-            int count = 0;
-            for (int kx = -radius; kx <= radius; ++kx) {
-                const int sx = qBound(0, x + kx, w - 1);
-                const int idx = (y * w + sx) * 3;
-                sums[0] += src[idx];
-                sums[1] += src[idx + 1];
-                sums[2] += src[idx + 2];
-                ++count;
+    // 作業バッファの確保失敗はここで受け、例外を外へ出さず false を返す。
+    // 失敗時の buf の内容は不定なので、呼び出し側は使わないこと。
+    std::atomic<bool> allocFailed{false};
+
+    // 外側の try は parallelRows 自体の確保失敗 (呼び出し側スレッド) を受ける。
+    try {
+        // 横パス: 左右 radius 画素ぶん端の値を複製した行を作れば、端も内側と同じ k 昇順の和になる。
+        videoeffect::parallelRows(h, 16, [&](int yStart, int yEnd) {
+            try {
+                std::vector<double> padded(static_cast<std::size_t>(w + 2 * radius) * 3);
+                double *const pad = padded.data();
+                for (int y = yStart; y < yEnd; ++y) {
+                    const double *row = buf + static_cast<std::ptrdiff_t>(y) * rowLen;
+                    std::memcpy(pad + radius * 3, row, static_cast<std::size_t>(rowLen) * sizeof(double));
+                    for (int e = 0; e < radius; ++e) {
+                        double *left = pad + e * 3;
+                        double *right = pad + (radius + w + e) * 3;
+                        const double *last = row + (w - 1) * 3;
+                        left[0] = row[0];
+                        left[1] = row[1];
+                        left[2] = row[2];
+                        right[0] = last[0];
+                        right[1] = last[1];
+                        right[2] = last[2];
+                    }
+                    double *out = tmp + static_cast<std::ptrdiff_t>(y) * rowLen;
+                    int i = 0;
+                    for (; i + kSumBlock <= rowLen; i += kSumBlock) {
+                        double acc[kSumBlock] = {};
+                        const double *p = pad + i;
+                        for (int k = 0; k < count; ++k, p += 3) {
+                            for (int t = 0; t < kSumBlock; ++t)
+                                acc[t] += p[t];
+                        }
+                        for (int t = 0; t < kSumBlock; ++t)
+                            out[i + t] = acc[t] / count;
+                    }
+                    for (; i < rowLen; ++i) {
+                        double acc = 0.0;
+                        // 添字で読む (p += 3 だと最終反復で配列末尾を越えるポインタを作る)。
+                        const double *base = pad + i;
+                        for (int k = 0; k < count; ++k)
+                            acc += base[static_cast<std::ptrdiff_t>(k) * 3];
+                        out[i] = acc / count;
+                    }
+                }
+            } catch (const std::bad_alloc &) {
+                allocFailed.store(true);
             }
-            const int dstIdx = (y * w + x) * 3;
-            tmp[dstIdx] = sums[0] / count;
-            tmp[dstIdx + 1] = sums[1] / count;
-            tmp[dstIdx + 2] = sums[2] / count;
-        }
+        });
+
+        // 横パスが一部でも失敗すると tmp に未初期化の行が残るので、縦パスへ進まない。
+        if (allocFailed.load())
+            return false;
+
+        // 縦パス: 出力行ごとに完結する。列タイル単位で ky 昇順に足す (各要素の加算順は元実装と同一)。
+        videoeffect::parallelRows(h, 16, [&](int yStart, int yEnd) {
+            try {
+                std::vector<const double *> rows(static_cast<std::size_t>(count));
+                for (int j0 = 0; j0 < rowLen; j0 += kColumnTile) {
+                    const int j1 = std::min(rowLen, j0 + kColumnTile);
+                    for (int y = yStart; y < yEnd; ++y) {
+                        for (int k = 0; k < count; ++k) {
+                            rows[k] = tmp
+                                + static_cast<std::ptrdiff_t>(qBound(0, y - radius + k, h - 1)) * rowLen;
+                        }
+                        double *out = buf + static_cast<std::ptrdiff_t>(y) * rowLen;
+                        int j = j0;
+                        for (; j + kSumBlock <= j1; j += kSumBlock) {
+                            double acc[kSumBlock] = {};
+                            for (int k = 0; k < count; ++k) {
+                                const double *r = rows[k] + j;
+                                for (int t = 0; t < kSumBlock; ++t)
+                                    acc[t] += r[t];
+                            }
+                            for (int t = 0; t < kSumBlock; ++t)
+                                out[j + t] = acc[t] / count;
+                        }
+                        for (; j < j1; ++j) {
+                            double acc = 0.0;
+                            for (int k = 0; k < count; ++k)
+                                acc += rows[k][j];
+                            out[j] = acc / count;
+                        }
+                    }
+                }
+            } catch (const std::bad_alloc &) {
+                allocFailed.store(true);
+            }
+        });
+    } catch (const std::bad_alloc &) {
+        return false;
     }
 
-    for (int y = 0; y < h; ++y) {
-        for (int x = 0; x < w; ++x) {
-            double sums[3] = { 0.0, 0.0, 0.0 };
-            int count = 0;
-            for (int ky = -radius; ky <= radius; ++ky) {
-                const int sy = qBound(0, y + ky, h - 1);
-                const int idx = (sy * w + x) * 3;
-                sums[0] += tmp[idx];
-                sums[1] += tmp[idx + 1];
-                sums[2] += tmp[idx + 2];
-                ++count;
-            }
-            const int dstIdx = (y * w + x) * 3;
-            dst[dstIdx] = sums[0] / count;
-            dst[dstIdx + 1] = sums[1] / count;
-            dst[dstIdx + 2] = sums[2] / count;
-        }
-    }
-
-    return dst;
+    return !allocFailed.load();
 }
 
 static QVector<QPointF> sanitizedCurvePoints(const QVector<QPointF> &input)
@@ -211,7 +464,7 @@ static QVector<QPointF> sanitizedCurvePoints(const QVector<QPointF> &input)
     return pts;
 }
 
-static QVector<int> buildCurveLut(const QVector<QPointF> &input)
+static QVector<int> buildCurveLutUncached(const QVector<QPointF> &input)
 {
     QVector<int> out(256);
     const QVector<QPointF> pts = sanitizedCurvePoints(input);
@@ -280,6 +533,34 @@ static QVector<int> buildCurveLut(const QVector<QPointF> &input)
     out[0] = std::clamp(static_cast<int>(std::lround(pts.first().y())), 0, 255);
     out[255] = std::clamp(static_cast<int>(std::lround(pts.last().y())), 0, 255);
     return out;
+}
+
+// toLuts() は毎フレーム R/G/B/Luma の 4 本を作るので、スレッドごとに直近 4 本を保持する。
+// 制御点はビット単位で比較する (QPointF::operator== はファジー比較のため使わない)。
+static QVector<int> buildCurveLut(const QVector<QPointF> &input)
+{
+    struct Entry {
+        QVector<QPointF> points;
+        QVector<int> lut;
+    };
+    constexpr int kEntries = 4;
+    thread_local Entry cache[kEntries];
+    thread_local int nextSlot = 0;
+
+    for (const Entry &entry : cache) {
+        if (entry.lut.size() == 256 && entry.points.size() == input.size()
+            && (input.isEmpty()
+                || std::memcmp(entry.points.constData(), input.constData(),
+                               sizeof(QPointF) * static_cast<std::size_t>(input.size())) == 0))
+            return entry.lut;
+    }
+    Entry &slot = cache[nextSlot];
+    nextSlot = (nextSlot + 1) % kEntries;
+    // 先にローカルで構築してから差し替える (bad_alloc 時に points と lut が食い違わない)。
+    QVector<int> newLut = buildCurveLutUncached(input);
+    slot.lut = std::move(newLut);
+    slot.points = input;
+    return slot.lut;
 }
 
 static bool isIdentityPointSet(const QVector<QPointF> &pts)
@@ -1402,27 +1683,111 @@ void apply(float &r, float &g, float &b, const HueSatWarp &warp)
 QImage VideoEffectProcessor::applyColorCorrection(const QImage &input, const ColorCorrection &cc)
 {
     if (cc.isDefault()) return input;
-    QImage img = input.convertToFormat(QImage::Format_RGB888);
+    QImage img = rgb888Copy(input);
 
     const bool hasWarp = !colorwarper::disabledForTest && !cc.hueSatWarp.isDefault();
     const bool hasLog = cc.logShadowR != 0.0 || cc.logShadowG != 0.0 || cc.logShadowB != 0.0
                      || cc.logMidR != 0.0 || cc.logMidG != 0.0 || cc.logMidB != 0.0
                      || cc.logHighR != 0.0 || cc.logHighG != 0.0 || cc.logHighB != 0.0;
 
-    if (cc.exposure != 0.0)
-        adjustExposure(img, cc.exposure);
-    if (cc.brightness != 0.0 || cc.contrast != 0.0)
-        adjustBrightnessContrast(img, cc.brightness, cc.contrast);
-    if (cc.highlights != 0.0 || cc.shadows != 0.0)
+    // 8bit のチャンネル独立段 (Exposure / Brightness・Contrast / Temperature・Tint /
+    // Gamma / 非 Log 時の LGG) は、各 adjust* と同じ式・丸めで作った 256 エントリ LUT を
+    // チャンネル別に L2[L1[v]] と合成しておき、非独立段の直前と最後にまとめて 1 パスで適用する。
+    uint8_t lut[3][256];
+    bool lutPending = false;
+    auto resetLut = [&]() {
+        for (int c = 0; c < 3; ++c)
+            for (int i = 0; i < 256; ++i)
+                lut[c][i] = static_cast<uint8_t>(i);
+        lutPending = false;
+    };
+    auto composeLut = [&](const uint8_t (&stage)[3][256]) {
+        for (int c = 0; c < 3; ++c)
+            for (int i = 0; i < 256; ++i)
+                lut[c][i] = stage[c][lut[c][i]];
+        lutPending = true;
+    };
+    auto flushLut = [&]() {
+        if (!lutPending)
+            return;
+        const int w = img.width(), h = img.height();
+        // bits() は呼び出し側で 1 回だけ取る (scanLine() の detach をワーカーで競合させない)。
+        uchar *const bits = img.bits();
+        const qsizetype bpl = img.bytesPerLine();
+        videoeffect::parallelRows(h, 16, [&](int yStart, int yEnd) {
+            for (int y = yStart; y < yEnd; ++y) {
+                uint8_t *line = bits + y * bpl;
+                for (int x = 0; x < w; ++x) {
+                    line[x * 3 + 0] = lut[0][line[x * 3 + 0]];
+                    line[x * 3 + 1] = lut[1][line[x * 3 + 1]];
+                    line[x * 3 + 2] = lut[2][line[x * 3 + 2]];
+                }
+            }
+        });
+        resetLut();
+    };
+    // adjustTemperatureTint と同じ式のチャンネル別 LUT。
+    auto composeTemperatureTint = [&](double temperature, double tint) {
+        double rShift = temperature * 0.5;   // warm = +red
+        double bShift = -temperature * 0.5;  // warm = -blue
+        double gShift = -tint * 0.3;         // +tint = -green (magenta)
+        double mShift = tint * 0.2;          // +tint = +red/blue (magenta)
+        uint8_t stage[3][256];
+        for (int i = 0; i < 256; ++i) {
+            stage[0][i] = static_cast<uint8_t>(clamp255(i + static_cast<int>(rShift + mShift)));
+            stage[1][i] = static_cast<uint8_t>(clamp255(i + static_cast<int>(gShift)));
+            stage[2][i] = static_cast<uint8_t>(clamp255(i + static_cast<int>(bShift + mShift)));
+        }
+        composeLut(stage);
+    };
+    resetLut();
+
+    if (cc.exposure != 0.0) {
+        // adjustExposure と同じ式。
+        double factor = std::pow(2.0, cc.exposure);
+        uint8_t stage[3][256];
+        for (int i = 0; i < 256; ++i)
+            stage[0][i] = stage[1][i] = stage[2][i] =
+                static_cast<uint8_t>(clamp255(static_cast<int>(i * factor)));
+        composeLut(stage);
+    }
+    if (cc.brightness != 0.0 || cc.contrast != 0.0) {
+        // adjustBrightnessContrast と同じ式。
+        double bFactor = cc.brightness * 2.55;
+        double cFactor = (100.0 + cc.contrast) / 100.0;
+        cFactor *= cFactor;
+        uint8_t stage[3][256];
+        for (int i = 0; i < 256; ++i) {
+            double v = i + bFactor;
+            v = ((v / 255.0 - 0.5) * cFactor + 0.5) * 255.0;
+            stage[0][i] = stage[1][i] = stage[2][i] =
+                static_cast<uint8_t>(clamp255(static_cast<int>(v)));
+        }
+        composeLut(stage);
+    }
+    if (cc.highlights != 0.0 || cc.shadows != 0.0) {
+        flushLut();
         adjustHighlightsShadows(img, cc.highlights, cc.shadows);
-    if (!hasLog && !hasWarp && cc.saturation != 0.0)
+    }
+    if (!hasLog && !hasWarp && cc.saturation != 0.0) {
+        flushLut();
         adjustSaturation(img, cc.saturation);
-    if (cc.hue != 0.0)
+    }
+    if (cc.hue != 0.0) {
+        flushLut();
         adjustHue(img, cc.hue);
+    }
     if (!hasLog && !hasWarp && (cc.temperature != 0.0 || cc.tint != 0.0))
-        adjustTemperatureTint(img, cc.temperature, cc.tint);
-    if (cc.gamma != 1.0)
-        adjustGamma(img, cc.gamma);
+        composeTemperatureTint(cc.temperature, cc.tint);
+    if (cc.gamma != 1.0) {
+        // adjustGamma と同じ式。
+        uint8_t stage[3][256];
+        double invGamma = 1.0 / cc.gamma;
+        for (int i = 0; i < 256; ++i)
+            stage[0][i] = stage[1][i] = stage[2][i] =
+                static_cast<uint8_t>(clamp255(static_cast<int>(std::pow(i / 255.0, invGamma) * 255.0)));
+        composeLut(stage);
+    }
 
     // Lift/Gamma/Gain followed by Log range wheels — must match GLSL
     // applyLiftGammaGain() and applyLogWheels().
@@ -1431,89 +1796,120 @@ QImage VideoEffectProcessor::applyColorCorrection(const QImage &input, const Col
                      || cc.gammaR != 0.0 || cc.gammaG != 0.0 || cc.gammaB != 0.0
                      || cc.gainR != 0.0 || cc.gainG != 0.0 || cc.gainB != 0.0;
     if (hasLGG || hasLog) {
-        auto smoothstep = [](double edge0, double edge1, double value) {
-            const double t = qBound(0.0, (value - edge0) / (edge1 - edge0), 1.0);
-            return t * t * (3.0 - 2.0 * t);
+        // Stage 2 / 3 のループ不変量 (画素ループ内と同じ式の値)。
+        const double invIg[3] = {
+            1.0 / std::max(std::pow(2.0, cc.gammaR), 1e-3),
+            1.0 / std::max(std::pow(2.0, cc.gammaG), 1e-3),
+            1.0 / std::max(std::pow(2.0, cc.gammaB), 1e-3),
         };
-        const int w = img.width(), h = img.height();
-        for (int y = 0; y < h; ++y) {
-            uint8_t *line = img.scanLine(y);
-            for (int x = 0; x < w; ++x) {
-                double r = line[x * 3 + 0] / 255.0;
-                double g = line[x * 3 + 1] / 255.0;
-                double b = line[x * 3 + 2] / 255.0;
+        const double gainFactor[3] = {
+            std::pow(2.0, cc.gainR * 2.0),
+            std::pow(2.0, cc.gainG * 2.0),
+            std::pow(2.0, cc.gainB * 2.0),
+        };
+        const double lift[3] = { cc.liftR, cc.liftG, cc.liftB };
+        const double offset[3] = { cc.offsetR, cc.offsetG, cc.offsetB };
 
+        // Log 前の値はチャンネル独立なので、8bit 入力 (保留中の LUT 適用後) → double の表にする。
+        double pre[3][256];
+        for (int c = 0; c < 3; ++c) {
+            for (int i = 0; i < 256; ++i) {
+                double v = lut[c][i] / 255.0;
                 if (hasLGG) {
                     // Stage 1 — Lift: additive offset (matches GLSL: color + uLift where uLift = liftR*0.5)
-                    r += cc.liftR * 0.5;
-                    g += cc.liftG * 0.5;
-                    b += cc.liftB * 0.5;
-
+                    v += lift[c] * 0.5;
                     // Offset uses the same Stage 1 scale as lift: uniform across
                     // shadows and highlights, before the gamma/gain transforms.
-                    if (hasOffset) {
-                        r += cc.offsetR * 0.5;
-                        g += cc.offsetG * 0.5;
-                        b += cc.offsetB * 0.5;
-                    }
-
-                    // Stage 2 — Gamma: power curve; internalGamma = pow(2, gammaR) — matches GPU contract
-                    // cc.gammaR in [-1,1], neutral=0 → internalGamma=1 → identity pow(in,1)
-                    double igR = std::max(std::pow(2.0, cc.gammaR), 1e-3);
-                    double igG = std::max(std::pow(2.0, cc.gammaG), 1e-3);
-                    double igB = std::max(std::pow(2.0, cc.gammaB), 1e-3);
-                    r = std::pow(std::max(r, 0.0), 1.0 / igR);
-                    g = std::pow(std::max(g, 0.0), 1.0 / igG);
-                    b = std::pow(std::max(b, 0.0), 1.0 / igB);
-
+                    if (hasOffset)
+                        v += offset[c] * 0.5;
+                    // Stage 2 — Gamma: internalGamma = pow(2, gammaR) — matches GPU contract
+                    v = std::pow(std::max(v, 0.0), invIg[c]);
                     // Stage 3 — Gain: multiplicative scaling; matches GPU pow(2, gainR*2)
-                    // cc.gainR in [-1,1], neutral=0 → factor=1 → identity
-                    r *= std::pow(2.0, cc.gainR * 2.0);
-                    g *= std::pow(2.0, cc.gainG * 2.0);
-                    b *= std::pow(2.0, cc.gainB * 2.0);
+                    v *= gainFactor[c];
                 }
-
-                if (hasLog) {
-                    r = qBound(0.0, r, 1.0);
-                    g = qBound(0.0, g, 1.0);
-                    b = qBound(0.0, b, 1.0);
-                    const double luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-                    const double wS = 1.0 - smoothstep(0.15, 0.45, luminance);
-                    const double wH = smoothstep(0.55, 0.85, luminance);
-                    const double wM = qBound(0.0, 1.0 - wS - wH, 1.0);
-                    r += 0.5 * (wS * cc.logShadowR + wM * cc.logMidR + wH * cc.logHighR);
-                    g += 0.5 * (wS * cc.logShadowG + wM * cc.logMidG + wH * cc.logHighG);
-                    b += 0.5 * (wS * cc.logShadowB + wM * cc.logMidB + wH * cc.logHighB);
-                }
-
-                line[x * 3 + 0] = static_cast<uint8_t>(qBound(0.0, r, 1.0) * 255.0);
-                line[x * 3 + 1] = static_cast<uint8_t>(qBound(0.0, g, 1.0) * 255.0);
-                line[x * 3 + 2] = static_cast<uint8_t>(qBound(0.0, b, 1.0) * 255.0);
+                pre[c][i] = v;
             }
+        }
+
+        if (!hasLog) {
+            uint8_t stage[3][256];
+            for (int c = 0; c < 3; ++c)
+                for (int i = 0; i < 256; ++i)
+                    stage[c][i] = static_cast<uint8_t>(qBound(0.0, pre[c][i], 1.0) * 255.0);
+            // pre は保留中の LUT を合成済みなので、置き換える。
+            for (int c = 0; c < 3; ++c)
+                for (int i = 0; i < 256; ++i)
+                    lut[c][i] = stage[c][i];
+            lutPending = true;
+        } else {
+            auto smoothstep = [](double edge0, double edge1, double value) {
+                const double t = qBound(0.0, (value - edge0) / (edge1 - edge0), 1.0);
+                return t * t * (3.0 - 2.0 * t);
+            };
+            const int w = img.width(), h = img.height();
+            uchar *const bits = img.bits();
+            const qsizetype bpl = img.bytesPerLine();
+            videoeffect::parallelRows(h, 16, [&](int yStart, int yEnd) {
+                for (int y = yStart; y < yEnd; ++y) {
+                    uint8_t *line = bits + y * bpl;
+                    for (int x = 0; x < w; ++x) {
+                        double r = pre[0][line[x * 3 + 0]];
+                        double g = pre[1][line[x * 3 + 1]];
+                        double b = pre[2][line[x * 3 + 2]];
+
+                        r = qBound(0.0, r, 1.0);
+                        g = qBound(0.0, g, 1.0);
+                        b = qBound(0.0, b, 1.0);
+                        const double luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                        const double wS = 1.0 - smoothstep(0.15, 0.45, luminance);
+                        const double wH = smoothstep(0.55, 0.85, luminance);
+                        const double wM = qBound(0.0, 1.0 - wS - wH, 1.0);
+                        r += 0.5 * (wS * cc.logShadowR + wM * cc.logMidR + wH * cc.logHighR);
+                        g += 0.5 * (wS * cc.logShadowG + wM * cc.logMidG + wH * cc.logHighG);
+                        b += 0.5 * (wS * cc.logShadowB + wM * cc.logMidB + wH * cc.logHighB);
+
+                        line[x * 3 + 0] = static_cast<uint8_t>(qBound(0.0, r, 1.0) * 255.0);
+                        line[x * 3 + 1] = static_cast<uint8_t>(qBound(0.0, g, 1.0) * 255.0);
+                        line[x * 3 + 2] = static_cast<uint8_t>(qBound(0.0, b, 1.0) * 255.0);
+                    }
+                }
+            });
+            // 保留中の LUT は pre に合成済み。
+            resetLut();
         }
     }
 
     if (hasWarp) {
+        flushLut();
         // Count branch entries, not pixels, to keep instrumentation inexpensive.
+        // 回数は呼び出し側スレッドで数える (並列領域の外)。
         if (colorwarper::callsForTest < 2147483647) ++colorwarper::callsForTest;
-        for (int y = 0; y < img.height(); ++y) {
-            uchar *line = img.scanLine(y);
-            for (int x = 0; x < img.width(); ++x) {
-                float r = line[3*x] / 255.0f;
-                float g = line[3*x+1] / 255.0f;
-                float b = line[3*x+2] / 255.0f;
-                colorwarper::apply(r, g, b, cc.hueSatWarp);
-                line[3*x] = static_cast<uchar>(std::clamp(r, 0.0f, 1.0f) * 255.0f + 0.5f);
-                line[3*x+1] = static_cast<uchar>(std::clamp(g, 0.0f, 1.0f) * 255.0f + 0.5f);
-                line[3*x+2] = static_cast<uchar>(std::clamp(b, 0.0f, 1.0f) * 255.0f + 0.5f);
+        const int w = img.width();
+        uchar *const bits = img.bits();
+        const qsizetype bpl = img.bytesPerLine();
+        videoeffect::parallelRows(img.height(), 16, [&](int yStart, int yEnd) {
+            for (int y = yStart; y < yEnd; ++y) {
+                uchar *line = bits + y * bpl;
+                for (int x = 0; x < w; ++x) {
+                    float r = line[3*x] / 255.0f;
+                    float g = line[3*x+1] / 255.0f;
+                    float b = line[3*x+2] / 255.0f;
+                    colorwarper::apply(r, g, b, cc.hueSatWarp);
+                    line[3*x] = static_cast<uchar>(std::clamp(r, 0.0f, 1.0f) * 255.0f + 0.5f);
+                    line[3*x+1] = static_cast<uchar>(std::clamp(g, 0.0f, 1.0f) * 255.0f + 0.5f);
+                    line[3*x+2] = static_cast<uchar>(std::clamp(b, 0.0f, 1.0f) * 255.0f + 0.5f);
+                }
             }
-        }
+        });
     }
 
-    if ((hasLog || hasWarp) && cc.saturation != 0.0)
+    if ((hasLog || hasWarp) && cc.saturation != 0.0) {
+        flushLut();
         adjustSaturation(img, cc.saturation);
+    }
     if ((hasLog || hasWarp) && (cc.temperature != 0.0 || cc.tint != 0.0))
-        adjustTemperatureTint(img, cc.temperature, cc.tint);
+        composeTemperatureTint(cc.temperature, cc.tint);
+    flushLut();
 
     return img;
 }
@@ -1534,9 +1930,9 @@ QImage VideoEffectProcessor::applyHslSecondary(const QImage &input,
     const double lumaMax = std::clamp(hsl.lumaMax, 0.0, 1.0);
     const double satEdge = softness * 0.01;
 
-    for (int y = 0; y < img.height(); ++y) {
-        uchar *line = img.scanLine(y);
-        for (int x = 0; x < img.width(); ++x) {
+    const int w = img.width();
+    parallelImageRows(img, [&](uchar *line, int) {
+        for (int x = 0; x < w; ++x) {
             uchar *px = line + x * 4;
             const double r0 = px[0] / 255.0;
             const double g0 = px[1] / 255.0;
@@ -1577,7 +1973,7 @@ QImage VideoEffectProcessor::applyHslSecondary(const QImage &input,
             px[1] = static_cast<uchar>(clamp255d(outG * 255.0));
             px[2] = static_cast<uchar>(clamp255d(outB * 255.0));
         }
-    }
+    });
     return img;
 }
 
@@ -1601,32 +1997,80 @@ QImage VideoEffectProcessor::applyRgbLumaCurves(const QImage &input,
         return input;
     }
 
-    QImage img = input.convertToFormat(QImage::Format_RGBA8888);
-    for (int y = 0; y < img.height(); ++y) {
-        uchar *line = img.scanLine(y);
-        for (int x = 0; x < img.width(); ++x) {
-            uchar *px = line + x * 4;
-            double r = sampleCurveLutLinear(curves[ClipCurveData::ChannelR],
-                                            px[0] / 255.0);
-            double g = sampleCurveLutLinear(curves[ClipCurveData::ChannelG],
-                                            px[1] / 255.0);
-            double b = sampleCurveLutLinear(curves[ClipCurveData::ChannelB],
-                                            px[2] / 255.0);
-
-            const double y709 = std::clamp(0.299 * r + 0.587 * g + 0.114 * b,
-                                           0.0, 1.0);
-            const double yCurved =
-                sampleCurveLutLinear(curves[ClipCurveData::ChannelLuma], y709);
-            const double dy = yCurved - y709;
-            r += dy;
-            g += dy;
-            b += dy;
-
-            px[0] = static_cast<uchar>(clamp255d(r * 255.0));
-            px[1] = static_cast<uchar>(clamp255d(g * 255.0));
-            px[2] = static_cast<uchar>(clamp255d(b * 255.0));
-        }
+    // R/G/B の曲線値は入力 byte i に対する sampleCurveLutLinear(lut, i / 255.0) を前計算する
+    // (画素ごとの px / 255.0 と同じ引数なので値はビット単位で同一)。
+    double rLut[256];
+    double gLut[256];
+    double bLut[256];
+    for (int i = 0; i < 256; ++i) {
+        rLut[i] = sampleCurveLutLinear(curves[ClipCurveData::ChannelR], i / 255.0);
+        gLut[i] = sampleCurveLutLinear(curves[ClipCurveData::ChannelG], i / 255.0);
+        bLut[i] = sampleCurveLutLinear(curves[ClipCurveData::ChannelB], i / 255.0);
     }
+    // 輝度曲線は y709 が連続値なので、sampleCurveLutLinear を同じ式のまま展開する。
+    // lumaTexels[i] は std::clamp(lut[i] / 255.0, 0.0, 1.0) と同じ値。
+    const QVector<int> &lumaLut = curves[ClipCurveData::ChannelLuma];
+    const bool lumaSampled = lumaLut.size() == 256;
+    double lumaTexels[256] = {};
+    if (lumaSampled) {
+        for (int i = 0; i < 256; ++i)
+            lumaTexels[i] = std::clamp(lumaLut[i] / 255.0, 0.0, 1.0);
+    }
+    const double *const lt = lumaTexels;
+    const auto sampleLuma = [lt, lumaSampled](double coord01) {
+        if (!lumaSampled)
+            return std::clamp(coord01, 0.0, 1.0);
+        const double texel = std::clamp(coord01, 0.0, 1.0) * 256.0 - 0.5;
+        if (texel <= 0.0)
+            return lt[0];
+        if (texel >= 255.0)
+            return lt[255];
+        // 0 < texel < 255 なので切り捨て == floor、i0 + 1 <= 255。
+        const int i0 = static_cast<int>(texel);
+        const double t = texel - i0;
+        const double v0 = lt[i0];
+        const double v1 = lt[i0 + 1];
+        return v0 + (v1 - v0) * t;
+    };
+
+    // RGBA8888 入力は複写せず新しい出力へ直接書く (alpha はそのまま写す)。
+    const bool rgba = input.format() == QImage::Format_RGBA8888;
+    QImage img = rgba ? QImage(input.size(), QImage::Format_RGBA8888)
+                      : input.convertToFormat(QImage::Format_RGBA8888);
+    if (rgba)
+        copyImageMetadata(input, img);
+    const int w = img.width();
+    uchar *const dstBits = img.bits();
+    const qsizetype dstBpl = img.bytesPerLine();
+    const uchar *const srcBits = rgba ? input.constBits() : dstBits;
+    const qsizetype srcBpl = rgba ? input.bytesPerLine() : dstBpl;
+    videoeffect::parallelRows(img.height(), 16, [&](int yStart, int yEnd) {
+        for (int y = yStart; y < yEnd; ++y) {
+            const uchar *s = srcBits + y * srcBpl;
+            uchar *d = dstBits + y * dstBpl;
+            for (int x = 0; x < w; ++x) {
+                const uchar *sp = s + x * 4;
+                uchar *px = d + x * 4;
+                double r = rLut[sp[0]];
+                double g = gLut[sp[1]];
+                double b = bLut[sp[2]];
+                const uchar alpha = sp[3];
+
+                const double y709 = std::clamp(0.299 * r + 0.587 * g + 0.114 * b,
+                                               0.0, 1.0);
+                const double yCurved = sampleLuma(y709);
+                const double dy = yCurved - y709;
+                r += dy;
+                g += dy;
+                b += dy;
+
+                px[0] = static_cast<uchar>(clamp255d(r * 255.0));
+                px[1] = static_cast<uchar>(clamp255d(g * 255.0));
+                px[2] = static_cast<uchar>(clamp255d(b * 255.0));
+                px[3] = alpha;
+            }
+        }
+    });
     return img;
 }
 
@@ -1654,9 +2098,9 @@ void VideoEffectProcessor::adjustBrightnessContrast(QImage &img, double brightne
 void VideoEffectProcessor::adjustSaturation(QImage &img, double saturation)
 {
     double factor = (saturation + 100.0) / 100.0;
-    for (int y = 0; y < img.height(); ++y) {
-        uint8_t *line = img.scanLine(y);
-        for (int x = 0; x < img.width(); ++x) {
+    const int w = img.width();
+    parallelImageRows(img, [&](uchar *line, int) {
+        for (int x = 0; x < w; ++x) {
             int idx = x * 3;
             int r = line[idx], g = line[idx + 1], b = line[idx + 2];
             double lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
@@ -1664,7 +2108,7 @@ void VideoEffectProcessor::adjustSaturation(QImage &img, double saturation)
             line[idx + 1] = clamp255d(lum + factor * (g - lum));
             line[idx + 2] = clamp255d(lum + factor * (b - lum));
         }
-    }
+    });
 }
 
 void VideoEffectProcessor::adjustHue(QImage &img, double hue)
@@ -1684,16 +2128,16 @@ void VideoEffectProcessor::adjustHue(QImage &img, double hue)
     double m21 = 0.072 - 0.072 * cosA - 0.283 * sinA;
     double m22 = 0.072 + 0.928 * cosA + 0.072 * sinA;
 
-    for (int y = 0; y < img.height(); ++y) {
-        uint8_t *line = img.scanLine(y);
-        for (int x = 0; x < img.width(); ++x) {
+    const int w = img.width();
+    parallelImageRows(img, [&](uchar *line, int) {
+        for (int x = 0; x < w; ++x) {
             int idx = x * 3;
             double r = line[idx], g = line[idx + 1], b = line[idx + 2];
             line[idx]     = clamp255d(m00 * r + m10 * g + m20 * b);
             line[idx + 1] = clamp255d(m01 * r + m11 * g + m21 * b);
             line[idx + 2] = clamp255d(m02 * r + m12 * g + m22 * b);
         }
-    }
+    });
 }
 
 void VideoEffectProcessor::adjustTemperatureTint(QImage &img, double temperature, double tint)
@@ -1734,9 +2178,9 @@ void VideoEffectProcessor::adjustHighlightsShadows(QImage &img, double highlight
     double hFactor = highlights / 100.0;
     double sFactor = shadows / 100.0;
 
-    for (int y = 0; y < img.height(); ++y) {
-        uint8_t *line = img.scanLine(y);
-        for (int x = 0; x < img.width(); ++x) {
+    const int w = img.width();
+    parallelImageRows(img, [&](uchar *line, int) {
+        for (int x = 0; x < w; ++x) {
             int idx = x * 3;
             int r = line[idx], g = line[idx + 1], b = line[idx + 2];
             double lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0;
@@ -1750,7 +2194,7 @@ void VideoEffectProcessor::adjustHighlightsShadows(QImage &img, double highlight
             line[idx + 1] = clamp255(g + static_cast<int>(adjust));
             line[idx + 2] = clamp255(b + static_cast<int>(adjust));
         }
-    }
+    });
 }
 
 void VideoEffectProcessor::adjustExposure(QImage &img, double exposure)
@@ -1789,10 +2233,11 @@ QImage applySafeLeaveColor(const QImage &input, const VideoEffect &effect)
     if (!broadcast && amount == 0.0) return input;
     const double tolerance = safeUnit(effect.param1, 0.15) * 180.0;
     const double targetHue = std::max(0.0, double(effect.keyColor.hsvHueF()) * 360.0);
-    QImage result = input.convertToFormat(QImage::Format_ARGB32);
-    for (int y = 0; y < result.height(); ++y) {
-        auto *row = reinterpret_cast<QRgb *>(result.scanLine(y));
-        for (int x = 0; x < result.width(); ++x) {
+    QImage result = argb32Copy(input);
+    const int w = result.width();
+    parallelImageRows(result, [&](uchar *line, int) {
+        auto *row = reinterpret_cast<QRgb *>(line);
+        for (int x = 0; x < w; ++x) {
             const QRgb pixel = row[x];
             if (broadcast) {
                 // Full-scale BT.709 Y'CbCr code values: clamp, don't rescale
@@ -1819,7 +2264,7 @@ QImage applySafeLeaveColor(const QImage &input, const VideoEffect &effect)
                 row[x] = qRgba(muted.red(), muted.green(), muted.blue(), qAlpha(pixel));
             }
         }
-    }
+    });
     return result;
 }
 } // namespace
@@ -1865,16 +2310,62 @@ QImage VideoEffectProcessor::blendEffectMask(const QImage &before, const QImage 
         mask.expansion *= shortSide;
     }
     const QImage coverage = MaskSystem::generateMaskImage(masks, before.size());
-    QImage result = before.convertToFormat(QImage::Format_RGBA8888);
-    const QImage output = after.convertToFormat(QImage::Format_RGBA8888);
-    for (int y = 0; y < result.height(); ++y) {
-        uchar *dst = result.scanLine(y);
-        const uchar *src = output.constScanLine(y);
-        const uchar *alpha = coverage.constScanLine(y);
-        for (int x = 0; x < result.width(); ++x)
-            for (int c = 0; c < 4; ++c)
-                dst[4*x+c] = (dst[4*x+c] * (255-alpha[x]) + src[4*x+c] * alpha[x] + 127) / 255;
-    }
+
+    // RGBA8888 / RGB888 / ARGB32 は複写せず行ごとに RGBA の並びで読む。
+    auto readable = [](const QImage &image) {
+        switch (image.format()) {
+        case QImage::Format_RGBA8888:
+        case QImage::Format_RGB888:
+        case QImage::Format_ARGB32:
+            return image;
+        default:
+            return image.convertToFormat(QImage::Format_RGBA8888);
+        }
+    };
+    const QImage base = readable(before);
+    const QImage over = readable(after);
+    const int width = before.width();
+    auto rgbaRow = [width](const QImage &image, int y, std::vector<uchar> &scratch) -> const uchar * {
+        const uchar *p = image.constScanLine(y);
+        if (image.format() == QImage::Format_RGBA8888)
+            return p;
+        scratch.resize(static_cast<std::size_t>(width) * 4);
+        uchar *const out = scratch.data();
+        if (image.format() == QImage::Format_RGB888) {
+            for (int x = 0; x < width; ++x) {
+                out[4 * x] = p[3 * x];
+                out[4 * x + 1] = p[3 * x + 1];
+                out[4 * x + 2] = p[3 * x + 2];
+                out[4 * x + 3] = 255;
+            }
+        } else {
+            const QRgb *argb = reinterpret_cast<const QRgb *>(p);
+            for (int x = 0; x < width; ++x) {
+                out[4 * x] = static_cast<uchar>(qRed(argb[x]));
+                out[4 * x + 1] = static_cast<uchar>(qGreen(argb[x]));
+                out[4 * x + 2] = static_cast<uchar>(qBlue(argb[x]));
+                out[4 * x + 3] = static_cast<uchar>(qAlpha(argb[x]));
+            }
+        }
+        return out;
+    };
+
+    QImage result(before.size(), QImage::Format_RGBA8888);
+    copyImageMetadata(before, result);
+    uchar *const bits = result.bits();
+    const qsizetype bpl = result.bytesPerLine();
+    videoeffect::parallelRows(result.height(), 16, [&](int yStart, int yEnd) {
+        std::vector<uchar> baseScratch, overScratch;
+        for (int y = yStart; y < yEnd; ++y) {
+            uchar *dst = bits + y * bpl;
+            const uchar *under = rgbaRow(base, y, baseScratch);
+            const uchar *src = rgbaRow(over, y, overScratch);
+            const uchar *alpha = coverage.constScanLine(y);
+            for (int x = 0; x < width; ++x)
+                for (int c = 0; c < 4; ++c)
+                    dst[4*x+c] = (under[4*x+c] * (255-alpha[x]) + src[4*x+c] * alpha[x] + 127) / 255;
+        }
+    });
     return result;
 }
 
@@ -1975,114 +2466,207 @@ QImage VideoEffectProcessor::applyEffectStack(const QImage &input, const ColorCo
 // --- Box blur (applied N times for Gaussian approximation) ---
 QImage VideoEffectProcessor::applyBlur(const QImage &input, double radius)
 {
-    QImage img = input.convertToFormat(QImage::Format_RGB888);
+    // RGBA8888 は最初の横パスで直接読むので、RGB888 への複写は作らない。
+    const bool rgba = input.format() == QImage::Format_RGBA8888;
+    QImage img = rgba ? QImage(input.size(), QImage::Format_RGB888)
+                      : input.convertToFormat(QImage::Format_RGB888);
+    if (rgba)
+        copyImageMetadata(input, img);
     int r = qMax(1, static_cast<int>(radius));
     int w = img.width(), h = img.height();
+    if (w <= 0 || h <= 0)
+        return img;
     QImage tmp(w, h, QImage::Format_RGB888);
+    const int count = 2 * r + 1;
+    const int rowLen = w * 3;
+    // 書き込み先の先頭は呼び出し側で取る (scanLine() の detach をワーカーで競合させない)。
+    uchar *const imgBits = img.bits();
+    const qsizetype imgBpl = img.bytesPerLine();
+    uchar *const tmpBits = tmp.bits();
+    const qsizetype tmpBpl = tmp.bytesPerLine();
 
-    // 3-pass box blur approximates Gaussian
+    // 3-pass box blur approximates Gaussian.
+    // 各パスは端クランプした窓の整数和を移動和で求める (O(W·H))。和は整数なので
+    // 窓ごとに再集計する場合と完全に一致し、各パス後の整数除算も同一。
     for (int pass = 0; pass < 3; ++pass) {
-        // Horizontal pass
-        for (int y = 0; y < h; ++y) {
-            const uint8_t *src = img.constScanLine(y);
-            uint8_t *dst = tmp.scanLine(y);
-            for (int x = 0; x < w; ++x) {
-                int rSum = 0, gSum = 0, bSum = 0, count = 0;
-                for (int kx = -r; kx <= r; ++kx) {
-                    int sx = qBound(0, x + kx, w - 1);
-                    rSum += src[sx * 3];
-                    gSum += src[sx * 3 + 1];
-                    bSum += src[sx * 3 + 2];
-                    ++count;
+        // Horizontal pass: 窓 [x-r, x+r] (クランプ) の和
+        // 初期窓 = (r+1)*p[0] + Σ_{k=1..r} p[min(k, w-1)]
+        const int innerX = qMin(r, w - 1);
+        const int tailX = r - innerX;
+        const bool fromInput = rgba && pass == 0;
+        const uchar *const inBits = fromInput ? input.constBits() : imgBits;
+        const qsizetype inBpl = fromInput ? input.bytesPerLine() : imgBpl;
+        const int step = fromInput ? 4 : 3;
+        videoeffect::parallelRows(h, 16, [&](int yStart, int yEnd) {
+            for (int y = yStart; y < yEnd; ++y) {
+                const uint8_t *src = inBits + y * inBpl;
+                uint8_t *dst = tmpBits + y * tmpBpl;
+                int rSum = (r + 1) * src[0];
+                int gSum = (r + 1) * src[1];
+                int bSum = (r + 1) * src[2];
+                for (int k = 1; k <= innerX; ++k) {
+                    rSum += src[k * step];
+                    gSum += src[k * step + 1];
+                    bSum += src[k * step + 2];
                 }
-                dst[x * 3]     = static_cast<uint8_t>(rSum / count);
-                dst[x * 3 + 1] = static_cast<uint8_t>(gSum / count);
-                dst[x * 3 + 2] = static_cast<uint8_t>(bSum / count);
-            }
-        }
-        // Vertical pass
-        for (int x = 0; x < w; ++x) {
-            for (int y = 0; y < h; ++y) {
-                int rSum = 0, gSum = 0, bSum = 0, count = 0;
-                for (int ky = -r; ky <= r; ++ky) {
-                    int sy = qBound(0, y + ky, h - 1);
-                    const uint8_t *srcLine = tmp.constScanLine(sy);
-                    rSum += srcLine[x * 3];
-                    gSum += srcLine[x * 3 + 1];
-                    bSum += srcLine[x * 3 + 2];
-                    ++count;
+                const int last = (w - 1) * step;
+                rSum += tailX * src[last];
+                gSum += tailX * src[last + 1];
+                bSum += tailX * src[last + 2];
+                for (int x = 0; x < w; ++x) {
+                    dst[x * 3]     = static_cast<uint8_t>(rSum / count);
+                    dst[x * 3 + 1] = static_cast<uint8_t>(gSum / count);
+                    dst[x * 3 + 2] = static_cast<uint8_t>(bSum / count);
+                    const int outX = qBound(0, x - r, w - 1) * step;
+                    const int inX = qBound(0, x + 1 + r, w - 1) * step;
+                    rSum += src[inX] - src[outX];
+                    gSum += src[inX + 1] - src[outX + 1];
+                    bSum += src[inX + 2] - src[outX + 2];
                 }
-                uint8_t *dstLine = img.scanLine(y);
-                dstLine[x * 3]     = static_cast<uint8_t>(rSum / count);
-                dstLine[x * 3 + 1] = static_cast<uint8_t>(gSum / count);
-                dstLine[x * 3 + 2] = static_cast<uint8_t>(bSum / count);
             }
-        }
+        });
+        // Vertical pass: 列ごとの和を行方向に移動させる。
+        // チャンク先頭行 y0 の窓和 Σ_{k=-r..r} tmp[clamp(y0+k)] を整数で直接求めてから移動させる。
+        // 整数和なので先頭行 0 から移動させてきた場合と完全に一致する。
+        videoeffect::parallelRows(h, 16, [&](int yStart, int yEnd) {
+            std::vector<int> colSum(static_cast<std::size_t>(rowLen), 0);
+            // 窓 [yStart-r, yStart+r] をクランプしたときの各ソース行の重複数。
+            const long long lo = static_cast<long long>(yStart) - r;
+            const long long hi = static_cast<long long>(yStart) + r;
+            const long long firstMid = std::max<long long>(lo, 1);
+            const long long lastMid = std::min<long long>(hi, h - 2);
+            long long topCount = 0;    // クランプで行 0 になる数
+            long long bottomCount = 0; // クランプで行 h-1 になる数
+            if (h == 1) {
+                topCount = count;
+            } else {
+                topCount = std::max<long long>(0, std::min<long long>(hi, 0) - lo + 1);
+                bottomCount = std::max<long long>(0, hi - std::max<long long>(lo, h - 1) + 1);
+            }
+            if (topCount > 0) {
+                const uint8_t *row = tmpBits;
+                const int m = static_cast<int>(topCount);
+                for (int i = 0; i < rowLen; ++i)
+                    colSum[i] += m * row[i];
+            }
+            if (bottomCount > 0) {
+                const uint8_t *row = tmpBits + (h - 1) * tmpBpl;
+                const int m = static_cast<int>(bottomCount);
+                for (int i = 0; i < rowLen; ++i)
+                    colSum[i] += m * row[i];
+            }
+            for (long long sy = firstMid; sy <= lastMid; ++sy) {
+                const uint8_t *row = tmpBits + static_cast<qsizetype>(sy) * tmpBpl;
+                for (int i = 0; i < rowLen; ++i)
+                    colSum[i] += row[i];
+            }
+            for (int y = yStart; y < yEnd; ++y) {
+                uint8_t *dstLine = imgBits + y * imgBpl;
+                for (int i = 0; i < rowLen; ++i)
+                    dstLine[i] = static_cast<uint8_t>(colSum[i] / count);
+                const uint8_t *outRow = tmpBits + qBound(0, y - r, h - 1) * tmpBpl;
+                const uint8_t *inRow = tmpBits + qBound(0, y + 1 + r, h - 1) * tmpBpl;
+                for (int i = 0; i < rowLen; ++i)
+                    colSum[i] += inRow[i] - outRow[i];
+            }
+        });
     }
     return img;
 }
 
-QImage VideoEffectProcessor::applySharpen(const QImage &input, double amount)
+// Step は入力の 1 画素の byte 数。コンパイル時定数にして内側ループの番地計算を固定する。
+template <int Step>
+static void sharpenRows(const QImage &source, QImage &img, double amount)
 {
-    QImage img = input.convertToFormat(QImage::Format_RGB888);
-    QImage result = img.copy();
-    int w = img.width(), h = img.height();
-
+    const int w = source.width(), h = source.height();
     // Unsharp mask: original + amount * (original - blur)
-    for (int y = 1; y < h - 1; ++y) {
-        const uint8_t *prev = img.constScanLine(y - 1);
-        const uint8_t *curr = img.constScanLine(y);
-        const uint8_t *next = img.constScanLine(y + 1);
-        uint8_t *dst = result.scanLine(y);
-
+    parallelImageRows(img, [&](uchar *dst, int y) {
+        const uchar *curr = source.constScanLine(y);
+        if constexpr (Step == 3) {
+            std::memcpy(dst, curr, static_cast<std::size_t>(w) * 3);
+        } else {
+            for (int x = 0; x < w; ++x) {
+                dst[x * 3] = curr[x * Step];
+                dst[x * 3 + 1] = curr[x * Step + 1];
+                dst[x * 3 + 2] = curr[x * Step + 2];
+            }
+        }
+        if (y == 0 || y == h - 1)
+            return;
+        const uchar *prev = source.constScanLine(y - 1);
+        const uchar *next = source.constScanLine(y + 1);
         for (int x = 1; x < w - 1; ++x) {
             for (int c = 0; c < 3; ++c) {
-                int idx = x * 3 + c;
+                const int idx = x * Step + c;
                 // 3x3 Laplacian kernel center
                 int center = curr[idx] * 5
                     - prev[idx] - next[idx]
-                    - curr[(x - 1) * 3 + c] - curr[(x + 1) * 3 + c];
+                    - curr[idx - Step] - curr[idx + Step];
                 double v = curr[idx] + amount * (center - curr[idx]) * 0.25;
-                dst[idx] = clamp255d(v);
+                dst[x * 3 + c] = static_cast<uint8_t>(clamp255d(v));
             }
         }
-    }
-    return result;
+    });
+}
+
+QImage VideoEffectProcessor::applySharpen(const QImage &input, double amount)
+{
+    const bool rgba = input.format() == QImage::Format_RGBA8888;
+    // 近傍は元画素を参照するので、入力は読み取り専用にして別の出力へ書く。
+    const QImage source = rgba ? input : input.convertToFormat(QImage::Format_RGB888);
+    const int w = source.width(), h = source.height();
+    if (w < 3 || h < 3)
+        return rgba ? rgb888Copy(input) : source;
+
+    QImage img(w, h, QImage::Format_RGB888);
+    copyImageMetadata(source, img);
+    if (rgba)
+        sharpenRows<4>(source, img, amount);
+    else
+        sharpenRows<3>(source, img, amount);
+    return img;
 }
 
 QImage VideoEffectProcessor::applyMosaic(const QImage &input, double blockSize)
 {
-    QImage img = input.convertToFormat(QImage::Format_RGB888);
+    QImage img = rgb888Copy(input);
     int bs = qMax(2, static_cast<int>(blockSize));
     int w = img.width(), h = img.height();
 
-    for (int by = 0; by < h; by += bs) {
-        for (int bx = 0; bx < w; bx += bs) {
-            int rSum = 0, gSum = 0, bSum = 0, count = 0;
-            int endX = qMin(bx + bs, w);
-            int endY = qMin(by + bs, h);
+    // ブロック行は互いに独立なので、ブロック行単位で並列化する。
+    const int blockRows = h / bs + (h % bs != 0 ? 1 : 0);
+    uchar *const bits = img.bits();
+    const qsizetype bpl = img.bytesPerLine();
+    videoeffect::parallelRows(blockRows, qMax(1, 16 / bs), [&](int rowStart, int rowEnd) {
+        for (int row = rowStart; row < rowEnd; ++row) {
+            const int by = row * bs;
+            const int endY = by + qMin(bs, h - by);
+            for (int bx = 0; bx < w; bx += bs) {
+                int rSum = 0, gSum = 0, bSum = 0, count = 0;
+                int endX = qMin(bx + bs, w);
 
-            for (int y = by; y < endY; ++y) {
-                const uint8_t *line = img.constScanLine(y);
-                for (int x = bx; x < endX; ++x) {
-                    rSum += line[x * 3];
-                    gSum += line[x * 3 + 1];
-                    bSum += line[x * 3 + 2];
-                    ++count;
+                for (int y = by; y < endY; ++y) {
+                    const uint8_t *line = bits + y * bpl;
+                    for (int x = bx; x < endX; ++x) {
+                        rSum += line[x * 3];
+                        gSum += line[x * 3 + 1];
+                        bSum += line[x * 3 + 2];
+                        ++count;
+                    }
                 }
-            }
 
-            uint8_t avgR = rSum / count, avgG = gSum / count, avgB = bSum / count;
-            for (int y = by; y < endY; ++y) {
-                uint8_t *line = img.scanLine(y);
-                for (int x = bx; x < endX; ++x) {
-                    line[x * 3] = avgR;
-                    line[x * 3 + 1] = avgG;
-                    line[x * 3 + 2] = avgB;
+                uint8_t avgR = rSum / count, avgG = gSum / count, avgB = bSum / count;
+                for (int y = by; y < endY; ++y) {
+                    uint8_t *line = bits + y * bpl;
+                    for (int x = bx; x < endX; ++x) {
+                        line[x * 3] = avgR;
+                        line[x * 3 + 1] = avgG;
+                        line[x * 3 + 2] = avgB;
+                    }
                 }
             }
         }
-    }
+    });
     return img;
 }
 
@@ -2116,10 +2700,11 @@ QImage VideoEffectProcessor::applyLumaKey(const QImage &input, double lower,
     upper = keyerBound(upper, 1.0);
     if (lower > upper) std::swap(lower, upper);
     softness = keyerBound(softness, 0.5);
-    QImage img = input.convertToFormat(QImage::Format_ARGB32);
-    for (int y = 0; y < img.height(); ++y) {
-        auto *line = reinterpret_cast<QRgb *>(img.scanLine(y));
-        for (int x = 0; x < img.width(); ++x) {
+    QImage img = argb32Copy(input);
+    const int w = img.width();
+    parallelImageRows(img, [&](uchar *bytes, int) {
+        auto *line = reinterpret_cast<QRgb *>(bytes);
+        for (int x = 0; x < w; ++x) {
             const QRgb pixel = line[x];
             const double luma = luma709(qRed(pixel), qGreen(pixel), qBlue(pixel)) / 255.0;
             const double distance = luma < lower ? lower - luma : (luma > upper ? luma - upper : 0.0);
@@ -2128,7 +2713,7 @@ QImage VideoEffectProcessor::applyLumaKey(const QImage &input, double lower,
             line[x] = qRgba(qRed(pixel), qGreen(pixel), qBlue(pixel),
                             clamp255d(qAlpha(pixel) * alpha));
         }
-    }
+    });
     return img;
 }
 
@@ -2139,10 +2724,11 @@ QImage VideoEffectProcessor::applyColorKey(const QImage &input, QColor color,
     if (keyersCallsForTesting < 2147483647) ++keyersCallsForTesting;
     tolerance = keyerBound(tolerance, 1.0);
     softness = keyerBound(softness, 0.5);
-    QImage img = input.convertToFormat(QImage::Format_ARGB32);
-    for (int y = 0; y < img.height(); ++y) {
-        auto *line = reinterpret_cast<QRgb *>(img.scanLine(y));
-        for (int x = 0; x < img.width(); ++x) {
+    QImage img = argb32Copy(input);
+    const int w = img.width();
+    parallelImageRows(img, [&](uchar *bytes, int) {
+        auto *line = reinterpret_cast<QRgb *>(bytes);
+        for (int x = 0; x < w; ++x) {
             const QRgb pixel = line[x];
             const double r = (qRed(pixel) - color.red()) / 255.0;
             const double g = (qGreen(pixel) - color.green()) / 255.0;
@@ -2153,19 +2739,20 @@ QImage VideoEffectProcessor::applyColorKey(const QImage &input, QColor color,
             line[x] = qRgba(qRed(pixel), qGreen(pixel), qBlue(pixel),
                             clamp255d(qAlpha(pixel) * alpha));
         }
-    }
+    });
     return img;
 }
 
 QImage VideoEffectProcessor::applyChromaKey(const QImage &input, QColor keyColor,
                                              double tolerance, double softness)
 {
-    QImage img = input.convertToFormat(QImage::Format_ARGB32);
+    QImage img = argb32Copy(input);
     int kr = keyColor.red(), kg = keyColor.green(), kb = keyColor.blue();
+    const int w = img.width();
 
-    for (int y = 0; y < img.height(); ++y) {
-        QRgb *line = reinterpret_cast<QRgb*>(img.scanLine(y));
-        for (int x = 0; x < img.width(); ++x) {
+    parallelImageRows(img, [&](uchar *bytes, int) {
+        QRgb *line = reinterpret_cast<QRgb*>(bytes);
+        for (int x = 0; x < w; ++x) {
             int r = qRed(line[x]), g = qGreen(line[x]), b = qBlue(line[x]);
             double dist = std::sqrt((r - kr) * (r - kr) + (g - kg) * (g - kg) + (b - kb) * (b - kb));
 
@@ -2176,88 +2763,66 @@ QImage VideoEffectProcessor::applyChromaKey(const QImage &input, QColor keyColor
                 line[x] = qRgba(r, g, b, static_cast<int>(alpha * 255));
             }
         }
-    }
+    });
     return img;
 }
 
 QImage VideoEffectProcessor::applyVignette(const QImage &input, double intensity, double radius)
 {
-    QImage img = input.convertToFormat(QImage::Format_RGB888);
-    int w = img.width(), h = img.height();
+    int w = input.width(), h = input.height();
     double cx = w * 0.5, cy = h * 0.5;
     double maxDist = std::sqrt(cx * cx + cy * cy);
 
-    for (int y = 0; y < h; ++y) {
-        uint8_t *line = img.scanLine(y);
-        for (int x = 0; x < w; ++x) {
-            double dist = std::sqrt((x - cx) * (x - cx) + (y - cy) * (y - cy));
-            double normDist = dist / maxDist;
-            double vignette = 1.0;
-            if (normDist > radius) {
-                double t = (normDist - radius) / (1.0 - radius);
-                vignette = 1.0 - intensity * t * t;
-                vignette = qMax(0.0, vignette);
-            }
-            int idx = x * 3;
-            line[idx]     = clamp255d(line[idx]     * vignette);
-            line[idx + 1] = clamp255d(line[idx + 1] * vignette);
-            line[idx + 2] = clamp255d(line[idx + 2] * vignette);
+    return mapRgb888(input, [&](const uchar *s, uchar *d, int x, int y) {
+        double dist = std::sqrt((x - cx) * (x - cx) + (y - cy) * (y - cy));
+        double normDist = dist / maxDist;
+        double vignette = 1.0;
+        if (normDist > radius) {
+            double t = (normDist - radius) / (1.0 - radius);
+            vignette = 1.0 - intensity * t * t;
+            vignette = qMax(0.0, vignette);
         }
-    }
-    return img;
+        d[0] = clamp255d(s[0] * vignette);
+        d[1] = clamp255d(s[1] * vignette);
+        d[2] = clamp255d(s[2] * vignette);
+    });
 }
 
 QImage VideoEffectProcessor::applySepia(const QImage &input, double intensity)
 {
-    QImage img = input.convertToFormat(QImage::Format_RGB888);
-    for (int y = 0; y < img.height(); ++y) {
-        uint8_t *line = img.scanLine(y);
-        for (int x = 0; x < img.width(); ++x) {
-            int idx = x * 3;
-            int r = line[idx], g = line[idx + 1], b = line[idx + 2];
+    return mapRgb888(input, [&](const uchar *s, uchar *d, int, int) {
+        int r = s[0], g = s[1], b = s[2];
 
-            int sr = clamp255(static_cast<int>(r * 0.393 + g * 0.769 + b * 0.189));
-            int sg = clamp255(static_cast<int>(r * 0.349 + g * 0.686 + b * 0.168));
-            int sb = clamp255(static_cast<int>(r * 0.272 + g * 0.534 + b * 0.131));
+        int sr = clamp255(static_cast<int>(r * 0.393 + g * 0.769 + b * 0.189));
+        int sg = clamp255(static_cast<int>(r * 0.349 + g * 0.686 + b * 0.168));
+        int sb = clamp255(static_cast<int>(r * 0.272 + g * 0.534 + b * 0.131));
 
-            line[idx]     = clamp255d(r + intensity * (sr - r));
-            line[idx + 1] = clamp255d(g + intensity * (sg - g));
-            line[idx + 2] = clamp255d(b + intensity * (sb - b));
-        }
-    }
-    return img;
+        d[0] = clamp255d(r + intensity * (sr - r));
+        d[1] = clamp255d(g + intensity * (sg - g));
+        d[2] = clamp255d(b + intensity * (sb - b));
+    });
 }
 
 QImage VideoEffectProcessor::applyGrayscale(const QImage &input)
 {
-    QImage img = input.convertToFormat(QImage::Format_RGB888);
-    for (int y = 0; y < img.height(); ++y) {
-        uint8_t *line = img.scanLine(y);
-        for (int x = 0; x < img.width(); ++x) {
-            int idx = x * 3;
-            uint8_t gray = static_cast<uint8_t>(
-                0.2126 * line[idx] + 0.7152 * line[idx + 1] + 0.0722 * line[idx + 2]);
-            line[idx] = line[idx + 1] = line[idx + 2] = gray;
-        }
-    }
-    return img;
+    return mapRgb888(input, [](const uchar *s, uchar *d, int, int) {
+        uint8_t gray = static_cast<uint8_t>(0.2126 * s[0] + 0.7152 * s[1] + 0.0722 * s[2]);
+        d[0] = d[1] = d[2] = gray;
+    });
 }
 
 QImage VideoEffectProcessor::applyInvert(const QImage &input)
 {
-    QImage img = input.convertToFormat(QImage::Format_RGB888);
-    for (int y = 0; y < img.height(); ++y) {
-        uint8_t *line = img.scanLine(y);
-        int bytes = img.width() * 3;
-        for (int x = 0; x < bytes; ++x)
-            line[x] = 255 - line[x];
-    }
-    return img;
+    return mapRgb888(input, [](const uchar *s, uchar *d, int, int) {
+        d[0] = 255 - s[0];
+        d[1] = 255 - s[1];
+        d[2] = 255 - s[2];
+    });
 }
 
 QImage VideoEffectProcessor::applyNoise(const QImage &input, double amount)
 {
-    QImage img = input.convertToFormat(QImage::Format_RGB888);
+    QImage img = rgb888Copy(input);
     auto *rng = QRandomGenerator::global();
     int a = static_cast<int>(amount);
 
@@ -2273,27 +2838,28 @@ QImage VideoEffectProcessor::applyNoise(const QImage &input, double amount)
 
 QImage VideoEffectProcessor::applyDisplacementMap(const QImage &input, double hAmt, double vAmt, int mode)
 {
-    QImage src = input.convertToFormat(QImage::Format_RGB888);
-    int w = src.width(), h = src.height();
+    // Identity fast-path: the input itself, alpha included.
+    if (hAmt == 0.0 && vAmt == 0.0)
+        return input;
+
+    int w = input.width(), h = input.height();
     // US-1301: displace ARGB32 so the source alpha moves with RGB (the map
-    // still comes from the RGB888 copy, as before).
-    const QImage argb = input.convertToFormat(QImage::Format_ARGB32);
-    QImage result(w, h, QImage::Format_ARGB32);
+    // still comes from the RGB888 values, as before).
+    const ArgbSource argb(input);
 
     // Build or obtain the displacement map
     QImage mapImg;
     if (mode == 1) {
         // Use the image's own luminance as the map
-        mapImg = src.copy();
-        for (int y = 0; y < h; ++y) {
-            uint8_t *line = mapImg.scanLine(y);
+        mapImg = rgb888Copy(input);
+        parallelImageRows(mapImg, [&](uchar *line, int) {
             for (int x = 0; x < w; ++x) {
                 int idx = x * 3;
                 uint8_t lum = static_cast<uint8_t>(
                     0.2126 * line[idx] + 0.7152 * line[idx + 1] + 0.0722 * line[idx + 2]);
                 line[idx] = line[idx + 1] = line[idx + 2] = lum;
             }
-        }
+        });
     } else {
         // Generate procedural fractal noise map (mode == 0)
         FractalNoise::Params p;
@@ -2309,14 +2875,8 @@ QImage VideoEffectProcessor::applyDisplacementMap(const QImage &input, double hA
             mapImg = mapImg.convertToFormat(QImage::Format_RGB888);
     }
 
-    // Identity fast-path: the input itself, alpha included.
-    if (hAmt == 0.0 && vAmt == 0.0)
-        return input;
-
-    for (int y = 0; y < h; ++y) {
+    return generateArgbRows(w, h, [&](QRgb *dstLine, int y) {
         const uint8_t *mapLine = mapImg.constScanLine(y);
-        QRgb *dstLine = reinterpret_cast<QRgb *>(result.scanLine(y));
-
         for (int x = 0; x < w; ++x) {
             // Read map value (use red channel; map is grayscale so all channels equal)
             double m = mapLine[x * 3] / 255.0;   // 0..1
@@ -2327,11 +2887,9 @@ QImage VideoEffectProcessor::applyDisplacementMap(const QImage &input, double hA
             int sy = qBound(0, static_cast<int>(std::round(y + m * vAmt)), h - 1);
 
             // Sample source at displaced position (nearest-neighbor)
-            dstLine[x] = reinterpret_cast<const QRgb *>(argb.constScanLine(sy))[sx];
+            dstLine[x] = argb.pixel(sx, sy);
         }
-    }
-
-    return result;
+    });
 }
 
 QImage VideoEffectProcessor::applyFractalNoise(const QImage &input, double scale, int octaves, double evolution)
@@ -2359,80 +2917,200 @@ QImage VideoEffectProcessor::applyGaussianBlur(const QImage &input, double radiu
     if (sigma <= 0.0)
         return input;
 
-    QImage src = input.convertToFormat(QImage::Format_ARGB32);
+    const ArgbSource src(input);
     const int w = src.width();
     const int h = src.height();
     QImage result(w, h, QImage::Format_ARGB32);
-    QVector<double> tmp(w * h * 4, 0.0);
+    if (w <= 0 || h <= 0)
+        return result;
+    if (result.isNull()) // 出力画像の確保に失敗した (巨大サイズ等)
+        return input;
 
     const int kernelRadius = qMax(1, static_cast<int>(std::ceil(sigma * 3.0)));
-    QVector<double> kernel(kernelRadius * 2 + 1);
-    double kernelSum = 0.0;
-    const double denom = 2.0 * sigma * sigma;
-    for (int i = -kernelRadius; i <= kernelRadius; ++i) {
-        const double weight = std::exp(-(i * i) / denom);
-        kernel[i + kernelRadius] = weight;
-        kernelSum += weight;
-    }
-    for (double &weight : kernel)
-        weight /= kernelSum;
-
-    for (int y = 0; y < h; ++y) {
-        const QRgb *srcLine = reinterpret_cast<const QRgb*>(src.constScanLine(y));
-        for (int x = 0; x < w; ++x) {
-            double rSum = 0.0, gSum = 0.0, bSum = 0.0, aSum = 0.0;
-            for (int k = -kernelRadius; k <= kernelRadius; ++k) {
-                const int sx = qBound(0, x + k, w - 1);
-                const double weight = kernel[k + kernelRadius];
-                const QRgb px = srcLine[sx];
-                const double alpha = static_cast<double>(qAlpha(px));
-                const double alphaWeight = alpha / 255.0;
-                rSum += qRed(px) * alphaWeight * weight;
-                gSum += qGreen(px) * alphaWeight * weight;
-                bSum += qBlue(px) * alphaWeight * weight;
-                aSum += alpha * weight;
-            }
-            const int idx = (y * w + x) * 4;
-            tmp[idx] = rSum;
-            tmp[idx + 1] = gSum;
-            tmp[idx + 2] = bSum;
-            tmp[idx + 3] = aSum;
+    // カーネルは sigma だけで決まるので、スレッドごとに直近の 1 本を保持する。
+    struct KernelCache {
+        bool valid = false;
+        double sigma = 0.0;
+        QVector<double> kernel;
+    };
+    thread_local KernelCache kernelCache;
+    if (!kernelCache.valid || kernelCache.sigma != sigma) {
+        QVector<double> fresh(kernelRadius * 2 + 1);
+        double kernelSum = 0.0;
+        const double denom = 2.0 * sigma * sigma;
+        for (int i = -kernelRadius; i <= kernelRadius; ++i) {
+            const double weight = std::exp(-(i * i) / denom);
+            fresh[i + kernelRadius] = weight;
+            kernelSum += weight;
         }
+        for (double &weight : fresh)
+            weight /= kernelSum;
+        kernelCache.kernel = fresh;
+        kernelCache.sigma = sigma;
+        kernelCache.valid = true;
     }
+    const QVector<double> kernel = kernelCache.kernel;
+
+    // 画像全体の中間バッファ (w*h*4 double) は持たず、kBandRows 行ずつのバンドで処理する。
+    //   1. バンド [y0, y1) の縦畳み込みに要る横パス行 [y0-kr, y1+kr) ∩ [0, h) を並列に求める
+    //      (前のバンドと重なる行は複写して再利用する)。
+    //   2. 縦方向の加重和をバンド内で並列に求める。
+    //   3. 誤差拡散つきの量子化はラスター順に逐次で行う (rErr/gErr/bErr はバンドをまたいで持ち越す)。
+    // 各画素の加算列 (k 昇順・端クランプ・同じ乗算順) は元の全画面実装と同一。
+    const int kr = kernelRadius;
+    const int taps = kr * 2 + 1;
+    const double *const kw = kernel.constData();
+    const int rowLen = w * 4;
+    constexpr int kBandRows = 128;
+    constexpr int kColumnTile = 512; // 縦パスの列タイル (double 数)。参照行をキャッシュに留める
+    const int maxHorizRows = std::min(h, kBandRows + 2 * kr);
+    std::vector<double> horiz(static_cast<std::size_t>(maxHorizRows) * rowLen);
+    std::vector<double> vert(static_cast<std::size_t>(std::min(h, kBandRows)) * rowLen);
+    double *const horizData = horiz.data();
+    double *const vertData = vert.data();
+    int horizLo = 0; // horiz が保持している横パス行 [horizLo, horizHi)
+    int horizHi = 0;
+
+    // 横パス: 行 [first, last) を horiz の (行 - horizLo) 番目に書く。
+    // 前乗算行の左右に kr 画素ぶん端の値を複製しておけば、端の画素も内側と同じく
+    // pad[x + k] (k = 0..taps-1) の k 昇順の和になる。出力 kSumBlock 要素ぶんの和を
+    // 局所配列に持って 1 タップずつ足す (各要素の加算列・乗算は元実装と同一)。
+    constexpr int kSumBlock = 16;
+    auto horizontalRows = [&](int first, int last) {
+        videoeffect::parallelRows(last - first, 8, [&](int iStart, int iEnd) {
+            std::vector<double> prem(static_cast<std::size_t>(w + 2 * kr) * 4);
+            double *const pad = prem.data();
+            double *const p0 = pad + kr * 4;
+            std::vector<QRgb> scratch;
+            for (int i = iStart; i < iEnd; ++i) {
+                const int y = first + i;
+                const QRgb *srcLine = src.row(y, scratch);
+                // qRed(px) * alphaWeight は元実装の (qRed(px) * alphaWeight) * weight の前半と同じ値。
+                for (int x = 0; x < w; ++x) {
+                    const QRgb px = srcLine[x];
+                    const double alpha = static_cast<double>(qAlpha(px));
+                    const double alphaWeight = alpha / 255.0;
+                    p0[x * 4] = qRed(px) * alphaWeight;
+                    p0[x * 4 + 1] = qGreen(px) * alphaWeight;
+                    p0[x * 4 + 2] = qBlue(px) * alphaWeight;
+                    p0[x * 4 + 3] = alpha;
+                }
+                const double *last4 = p0 + (w - 1) * 4;
+                for (int e = 0; e < kr; ++e) {
+                    double *left = pad + e * 4;
+                    double *right = p0 + (w + e) * 4;
+                    for (int c = 0; c < 4; ++c) {
+                        left[c] = p0[c];
+                        right[c] = last4[c];
+                    }
+                }
+                double *out = horizData + static_cast<std::ptrdiff_t>(y - horizLo) * rowLen;
+                int j = 0;
+                for (; j + kSumBlock <= rowLen; j += kSumBlock) {
+                    double acc[kSumBlock] = {};
+                    const double *p = pad + j;
+                    for (int k = 0; k < taps; ++k, p += 4) {
+                        const double weight = kw[k];
+                        for (int t = 0; t < kSumBlock; ++t)
+                            acc[t] += p[t] * weight;
+                    }
+                    for (int t = 0; t < kSumBlock; ++t)
+                        out[j + t] = acc[t];
+                }
+                for (; j < rowLen; ++j) {
+                    double acc = 0.0;
+                    // 添字で読む (p += 4 だと最終反復で配列末尾を越えるポインタを作る)。
+                    const double *base = pad + j;
+                    for (int k = 0; k < taps; ++k)
+                        acc += base[static_cast<std::ptrdiff_t>(k) * 4] * kw[k];
+                    out[j] = acc;
+                }
+            }
+        });
+    };
 
     double rErr = 0.0;
     double gErr = 0.0;
     double bErr = 0.0;
-    for (int y = 0; y < h; ++y) {
-        QRgb *dst = reinterpret_cast<QRgb*>(result.scanLine(y));
-        for (int x = 0; x < w; ++x) {
-            double rSum = 0.0, gSum = 0.0, bSum = 0.0, aSum = 0.0;
-            for (int k = -kernelRadius; k <= kernelRadius; ++k) {
-                const int sy = qBound(0, y + k, h - 1);
-                const int srcIdx = (sy * w + x) * 4;
-                const double weight = kernel[k + kernelRadius];
-                rSum += tmp[srcIdx] * weight;
-                gSum += tmp[srcIdx + 1] * weight;
-                bSum += tmp[srcIdx + 2] * weight;
-                aSum += tmp[srcIdx + 3] * weight;
-            }
-            if (aSum <= 0.0) {
-                dst[x] = qRgba(0, 0, 0, 0);
-                rErr = gErr = bErr = 0.0;
-                continue;
-            }
+    for (int y0 = 0; y0 < h; y0 += kBandRows) {
+        const int y1 = std::min(h, y0 + kBandRows);
+        const int needLo = std::max(0, y0 - kr);
+        const int needHi = std::min(h, y1 + kr);
+        if (needLo >= horizLo && needLo < horizHi) {
+            // 前のバンドと重なる横パス行を先頭へ詰める (値はビット単位でそのまま)。
+            std::memmove(horizData,
+                         horizData + static_cast<std::ptrdiff_t>(needLo - horizLo) * rowLen,
+                         static_cast<std::size_t>(horizHi - needLo) * rowLen * sizeof(double));
+            horizLo = needLo;
+        } else {
+            horizLo = needLo;
+            horizHi = needLo;
+        }
+        horizontalRows(horizHi, needHi);
+        horizHi = needHi;
 
-            const double invAlpha = 255.0 / aSum;
-            const double rQuant = rSum * invAlpha + rErr;
-            const double gQuant = gSum * invAlpha + gErr;
-            const double bQuant = bSum * invAlpha + bErr;
-            dst[x] = qRgba(clamp255d(rQuant),
-                           clamp255d(gQuant),
-                           clamp255d(bQuant),
-                           clamp255d(aSum));
-            rErr = rQuant - qRed(dst[x]);
-            gErr = gQuant - qGreen(dst[x]);
-            bErr = bQuant - qBlue(dst[x]);
+        // 縦パス: 出力要素ごとに 0.0 から k 昇順で tmp * weight を足す (元実装と同じ加算列)。
+        // 出力 kSumBlock 要素ぶんの和を局所配列に持ち、k 昇順に足してから書く。
+        videoeffect::parallelRows(y1 - y0, 8, [&](int iStart, int iEnd) {
+            std::vector<const double *> rows(static_cast<std::size_t>(taps));
+            for (int j0 = 0; j0 < rowLen; j0 += kColumnTile) {
+                const int j1 = std::min(rowLen, j0 + kColumnTile);
+                for (int i = iStart; i < iEnd; ++i) {
+                    const int y = y0 + i;
+                    for (int k = 0; k < taps; ++k) {
+                        const int sy = qBound(0, y - kr + k, h - 1);
+                        rows[k] = horizData + static_cast<std::ptrdiff_t>(sy - horizLo) * rowLen;
+                    }
+                    double *out = vertData + static_cast<std::ptrdiff_t>(i) * rowLen;
+                    int j = j0;
+                    for (; j + kSumBlock <= j1; j += kSumBlock) {
+                        double acc[kSumBlock] = {};
+                        for (int k = 0; k < taps; ++k) {
+                            const double *row = rows[k] + j;
+                            const double weight = kw[k];
+                            for (int t = 0; t < kSumBlock; ++t)
+                                acc[t] += row[t] * weight;
+                        }
+                        for (int t = 0; t < kSumBlock; ++t)
+                            out[j + t] = acc[t];
+                    }
+                    for (; j < j1; ++j) {
+                        double acc = 0.0;
+                        for (int k = 0; k < taps; ++k)
+                            acc += rows[k][j] * kw[k];
+                        out[j] = acc;
+                    }
+                }
+            }
+        });
+
+        // 誤差拡散はラスター順の逐次処理。
+        for (int y = y0; y < y1; ++y) {
+            const double *sums = vertData + static_cast<std::ptrdiff_t>(y - y0) * rowLen;
+            QRgb *dst = reinterpret_cast<QRgb*>(result.scanLine(y));
+            for (int x = 0; x < w; ++x) {
+                const double rSum = sums[x * 4];
+                const double gSum = sums[x * 4 + 1];
+                const double bSum = sums[x * 4 + 2];
+                const double aSum = sums[x * 4 + 3];
+                if (aSum <= 0.0) {
+                    dst[x] = qRgba(0, 0, 0, 0);
+                    rErr = gErr = bErr = 0.0;
+                    continue;
+                }
+
+                const double invAlpha = 255.0 / aSum;
+                const double rQuant = rSum * invAlpha + rErr;
+                const double gQuant = gSum * invAlpha + gErr;
+                const double bQuant = bSum * invAlpha + bErr;
+                dst[x] = qRgba(clamp255d(rQuant),
+                               clamp255d(gQuant),
+                               clamp255d(bQuant),
+                               clamp255d(aSum));
+                rErr = rQuant - qRed(dst[x]);
+                gErr = gQuant - qGreen(dst[x]);
+                bErr = bQuant - qBlue(dst[x]);
+            }
         }
     }
 
@@ -2445,29 +3123,23 @@ QImage VideoEffectProcessor::applyDirectionalBlur(const QImage &input, double an
     if (steps <= 0)
         return input;
 
-    QImage src = input.convertToFormat(QImage::Format_ARGB32);
+    const ArgbSource src(input);
     const int w = src.width();
     const int h = src.height();
-    QImage result(w, h, QImage::Format_ARGB32);
     const double angle = angleDegrees * M_PI / 180.0;
     const double dx = std::cos(angle);
     const double dy = std::sin(angle);
     const double sampleCount = static_cast<double>(steps * 2 + 1);
 
-    for (int y = 0; y < h; ++y) {
-        QRgb *dst = reinterpret_cast<QRgb*>(result.scanLine(y));
-        for (int x = 0; x < w; ++x) {
-            double rSum = 0.0, gSum = 0.0, bSum = 0.0, aSum = 0.0;
-            for (int i = -steps; i <= steps; ++i) {
-                const int sx = static_cast<int>(std::round(x + dx * i));
-                const int sy = static_cast<int>(std::round(y + dy * i));
-                addPremultipliedArgbSample(src, sx, sy, rSum, gSum, bSum, aSum);
-            }
-            dst[x] = rgbaFromPremultipliedSums(rSum, gSum, bSum, aSum, sampleCount);
+    return generateArgb(w, h, [&](int x, int y) {
+        double rSum = 0.0, gSum = 0.0, bSum = 0.0, aSum = 0.0;
+        for (int i = -steps; i <= steps; ++i) {
+            const int sx = static_cast<int>(std::round(x + dx * i));
+            const int sy = static_cast<int>(std::round(y + dy * i));
+            addPremultipliedArgbSample(src, sx, sy, rSum, gSum, bSum, aSum);
         }
-    }
-
-    return result;
+        return rgbaFromPremultipliedSums(rSum, gSum, bSum, aSum, sampleCount);
+    });
 }
 
 QImage VideoEffectProcessor::applyRadialBlur(const QImage &input, double amount, int mode)
@@ -2477,54 +3149,44 @@ QImage VideoEffectProcessor::applyRadialBlur(const QImage &input, double amount,
         return input;
     const int steps = qBound(1, static_cast<int>(std::ceil(blurAmount)), 50);
 
-    QImage src = input.convertToFormat(QImage::Format_ARGB32);
+    const ArgbSource src(input);
     const int w = src.width();
     const int h = src.height();
-    QImage result(w, h, QImage::Format_ARGB32);
     const double cx = w * 0.5;
     const double cy = h * 0.5;
 
     if (mode == 1) {
         const double sampleCount = static_cast<double>(steps + 1);
         const double maxZoom = blurAmount / 50.0;
-        for (int y = 0; y < h; ++y) {
-            QRgb *dst = reinterpret_cast<QRgb*>(result.scanLine(y));
-            for (int x = 0; x < w; ++x) {
-                double rSum = 0.0, gSum = 0.0, bSum = 0.0, aSum = 0.0;
-                for (int i = 0; i <= steps; ++i) {
-                    const double t = static_cast<double>(i) / steps;
-                    const double scale = 1.0 - maxZoom * t;
-                    const int sx = static_cast<int>(std::round(cx + (x - cx) * scale));
-                    const int sy = static_cast<int>(std::round(cy + (y - cy) * scale));
-                    addPremultipliedArgbSample(src, sx, sy, rSum, gSum, bSum, aSum);
-                }
-                dst[x] = rgbaFromPremultipliedSums(rSum, gSum, bSum, aSum, sampleCount);
+        return generateArgb(w, h, [&](int x, int y) {
+            double rSum = 0.0, gSum = 0.0, bSum = 0.0, aSum = 0.0;
+            for (int i = 0; i <= steps; ++i) {
+                const double t = static_cast<double>(i) / steps;
+                const double scale = 1.0 - maxZoom * t;
+                const int sx = static_cast<int>(std::round(cx + (x - cx) * scale));
+                const int sy = static_cast<int>(std::round(cy + (y - cy) * scale));
+                addPremultipliedArgbSample(src, sx, sy, rSum, gSum, bSum, aSum);
             }
-        }
-        return result;
+            return rgbaFromPremultipliedSums(rSum, gSum, bSum, aSum, sampleCount);
+        });
     }
 
     const double arc = blurAmount * M_PI / 180.0;
     const double sampleCount = static_cast<double>(steps * 2 + 1);
-    for (int y = 0; y < h; ++y) {
-        QRgb *dst = reinterpret_cast<QRgb*>(result.scanLine(y));
-        for (int x = 0; x < w; ++x) {
-            const double vx = x - cx;
-            const double vy = y - cy;
-            const double radius = std::sqrt(vx * vx + vy * vy);
-            const double baseAngle = std::atan2(vy, vx);
-            double rSum = 0.0, gSum = 0.0, bSum = 0.0, aSum = 0.0;
-            for (int i = -steps; i <= steps; ++i) {
-                const double a = baseAngle + arc * static_cast<double>(i) / steps;
-                const int sx = static_cast<int>(std::round(cx + std::cos(a) * radius));
-                const int sy = static_cast<int>(std::round(cy + std::sin(a) * radius));
-                addPremultipliedArgbSample(src, sx, sy, rSum, gSum, bSum, aSum);
-            }
-            dst[x] = rgbaFromPremultipliedSums(rSum, gSum, bSum, aSum, sampleCount);
+    return generateArgb(w, h, [&](int x, int y) {
+        const double vx = x - cx;
+        const double vy = y - cy;
+        const double radius = std::sqrt(vx * vx + vy * vy);
+        const double baseAngle = std::atan2(vy, vx);
+        double rSum = 0.0, gSum = 0.0, bSum = 0.0, aSum = 0.0;
+        for (int i = -steps; i <= steps; ++i) {
+            const double a = baseAngle + arc * static_cast<double>(i) / steps;
+            const int sx = static_cast<int>(std::round(cx + std::cos(a) * radius));
+            const int sy = static_cast<int>(std::round(cy + std::sin(a) * radius));
+            addPremultipliedArgbSample(src, sx, sy, rSum, gSum, bSum, aSum);
         }
-    }
-
-    return result;
+        return rgbaFromPremultipliedSums(rSum, gSum, bSum, aSum, sampleCount);
+    });
 }
 
 QImage VideoEffectProcessor::applyGlow(const QImage &input, double threshold, double radius, double intensity)
@@ -2533,46 +3195,78 @@ QImage VideoEffectProcessor::applyGlow(const QImage &input, double threshold, do
     if (glowIntensity <= 0.0)
         return input;
 
-    QImage src = input.convertToFormat(QImage::Format_ARGB32);
+    const ArgbSource src(input);
     const int w = src.width();
     const int h = src.height();
     QImage result(w, h, QImage::Format_ARGB32);
-    QVector<double> bright(w * h * 3, 0.0);
+    if (result.isNull()) // 出力画像の確保に失敗した (巨大サイズ等)
+        return input;
+    // 要素数は qsizetype で数える (int の w * h * 3 は 4K 超で桁あふれしうる)。
+    const qsizetype pixelCount = static_cast<qsizetype>(w) * h;
+    if (pixelCount > std::numeric_limits<qsizetype>::max() / (3 * static_cast<qsizetype>(sizeof(double))))
+        return input;
+    QVector<double> bright;
+    try {
+        bright = QVector<double>(pixelCount * 3, 0.0);
+    } catch (const std::bad_alloc &) {
+        return input;
+    }
     const double t = qBound(0.0, threshold, 255.0);
 
-    for (int y = 0; y < h; ++y) {
-        const QRgb *line = reinterpret_cast<const QRgb*>(src.constScanLine(y));
-        for (int x = 0; x < w; ++x) {
-            const int a = qAlpha(line[x]);
-            if (a <= 0)
-                continue;
-            const int r = qRed(line[x]);
-            const int g = qGreen(line[x]);
-            const int b = qBlue(line[x]);
-            if (luma709(r, g, b) > t) {
-                const int idx = (y * w + x) * 3;
-                const double alphaWeight = static_cast<double>(a) / 255.0;
-                bright[idx] = r * alphaWeight;
-                bright[idx + 1] = g * alphaWeight;
-                bright[idx + 2] = b * alphaWeight;
+    double *const brightData = bright.data();
+    videoeffect::parallelRows(h, 16, [&](int yStart, int yEnd) {
+        std::vector<QRgb> scratch;
+        for (int y = yStart; y < yEnd; ++y) {
+            const QRgb *line = src.row(y, scratch);
+            for (int x = 0; x < w; ++x) {
+                const int a = qAlpha(line[x]);
+                if (a <= 0)
+                    continue;
+                const int r = qRed(line[x]);
+                const int g = qGreen(line[x]);
+                const int b = qBlue(line[x]);
+                if (luma709(r, g, b) > t) {
+                    const qsizetype idx = (static_cast<qsizetype>(y) * w + x) * 3;
+                    const double alphaWeight = static_cast<double>(a) / 255.0;
+                    brightData[idx] = r * alphaWeight;
+                    brightData[idx + 1] = g * alphaWeight;
+                    brightData[idx + 2] = b * alphaWeight;
+                }
             }
         }
+    });
+
+    // double のまま範囲を絞ってから int へ変換する (巨大値・NaN の int 変換は UB)。
+    const int blurRadius = !(radius > 0.0)
+        ? 0
+        : static_cast<int>(std::round(qBound(0.0, radius, 50.0)));
+    if (blurRadius > 0) {
+        // 作業領域は全要素が横パスで上書きされるので初期化しない。
+        const std::unique_ptr<double[]> blurTmp(
+            new (std::nothrow) double[static_cast<std::size_t>(bright.size())]);
+        if (!blurTmp)
+            return input;
+        if (!boxBlurRgbBufferInPlace(brightData, blurTmp.get(), w, h, blurRadius))
+            return input;
     }
 
-    const int blurRadius = qBound(0, static_cast<int>(std::round(radius)), 50);
-    const QVector<double> glow = boxBlurRgbBuffer(bright, w, h, blurRadius);
-
-    for (int y = 0; y < h; ++y) {
-        const QRgb *srcLine = reinterpret_cast<const QRgb*>(src.constScanLine(y));
-        QRgb *dstLine = reinterpret_cast<QRgb*>(result.scanLine(y));
-        for (int x = 0; x < w; ++x) {
-            const int idx = (y * w + x) * 3;
-            const int r = clamp255d(qRed(srcLine[x]) + glow[idx] * glowIntensity);
-            const int g = clamp255d(qGreen(srcLine[x]) + glow[idx + 1] * glowIntensity);
-            const int b = clamp255d(qBlue(srcLine[x]) + glow[idx + 2] * glowIntensity);
-            dstLine[x] = qRgba(r, g, b, qAlpha(srcLine[x]));
+    const double *const glowData = brightData;
+    uchar *const resultBits = result.bits();
+    const qsizetype resultBpl = result.bytesPerLine();
+    videoeffect::parallelRows(h, 16, [&](int yStart, int yEnd) {
+        std::vector<QRgb> scratch;
+        for (int y = yStart; y < yEnd; ++y) {
+            const QRgb *srcLine = src.row(y, scratch);
+            QRgb *dstLine = reinterpret_cast<QRgb*>(resultBits + y * resultBpl);
+            for (int x = 0; x < w; ++x) {
+                const qsizetype idx = (static_cast<qsizetype>(y) * w + x) * 3;
+                const int r = clamp255d(qRed(srcLine[x]) + glowData[idx] * glowIntensity);
+                const int g = clamp255d(qGreen(srcLine[x]) + glowData[idx + 1] * glowIntensity);
+                const int b = clamp255d(qBlue(srcLine[x]) + glowData[idx + 2] * glowIntensity);
+                dstLine[x] = qRgba(r, g, b, qAlpha(srcLine[x]));
+            }
         }
-    }
+    });
 
     return result;
 }
@@ -2583,40 +3277,32 @@ QImage VideoEffectProcessor::applyFindEdges(const QImage &input, double intensit
     if (edgeIntensity <= 0.0)
         return input;
 
-    QImage src = input.convertToFormat(QImage::Format_ARGB32);
+    const ArgbSource src(input);
     const int w = src.width();
     const int h = src.height();
-    QImage result(w, h, QImage::Format_ARGB32);
 
     auto sampleLuma = [&](int x, int y) -> double {
-        const int sx = qBound(0, x, w - 1);
-        const int sy = qBound(0, y, h - 1);
-        const QRgb *line = reinterpret_cast<const QRgb*>(src.constScanLine(sy));
-        return luma709(qRed(line[sx]), qGreen(line[sx]), qBlue(line[sx]));
+        const QRgb px = src.pixel(x, y); // 座標は端クランプ
+        return luma709(qRed(px), qGreen(px), qBlue(px));
     };
 
-    for (int y = 0; y < h; ++y) {
-        const QRgb *srcLine = reinterpret_cast<const QRgb*>(src.constScanLine(y));
-        QRgb *dstLine = reinterpret_cast<QRgb*>(result.scanLine(y));
-        for (int x = 0; x < w; ++x) {
-            const double gx =
-                -sampleLuma(x - 1, y - 1) + sampleLuma(x + 1, y - 1)
-                -2.0 * sampleLuma(x - 1, y) + 2.0 * sampleLuma(x + 1, y)
-                -sampleLuma(x - 1, y + 1) + sampleLuma(x + 1, y + 1);
-            const double gy =
-                -sampleLuma(x - 1, y - 1) - 2.0 * sampleLuma(x, y - 1) - sampleLuma(x + 1, y - 1)
-                + sampleLuma(x - 1, y + 1) + 2.0 * sampleLuma(x, y + 1) + sampleLuma(x + 1, y + 1);
-            const double edge = qBound(0.0, std::sqrt(gx * gx + gy * gy) * edgeIntensity, 255.0);
-            const double blend = qBound(0.0, edgeIntensity, 1.0);
-            const double invBlend = 1.0 - blend;
-            dstLine[x] = qRgba(clamp255d(qRed(srcLine[x]) * invBlend + edge * blend),
-                               clamp255d(qGreen(srcLine[x]) * invBlend + edge * blend),
-                               clamp255d(qBlue(srcLine[x]) * invBlend + edge * blend),
-                               qAlpha(srcLine[x]));
-        }
-    }
-
-    return result;
+    return generateArgb(w, h, [&](int x, int y) {
+        const QRgb center = src.pixel(x, y);
+        const double gx =
+            -sampleLuma(x - 1, y - 1) + sampleLuma(x + 1, y - 1)
+            -2.0 * sampleLuma(x - 1, y) + 2.0 * sampleLuma(x + 1, y)
+            -sampleLuma(x - 1, y + 1) + sampleLuma(x + 1, y + 1);
+        const double gy =
+            -sampleLuma(x - 1, y - 1) - 2.0 * sampleLuma(x, y - 1) - sampleLuma(x + 1, y - 1)
+            + sampleLuma(x - 1, y + 1) + 2.0 * sampleLuma(x, y + 1) + sampleLuma(x + 1, y + 1);
+        const double edge = qBound(0.0, std::sqrt(gx * gx + gy * gy) * edgeIntensity, 255.0);
+        const double blend = qBound(0.0, edgeIntensity, 1.0);
+        const double invBlend = 1.0 - blend;
+        return qRgba(clamp255d(qRed(center) * invBlend + edge * blend),
+                     clamp255d(qGreen(center) * invBlend + edge * blend),
+                     clamp255d(qBlue(center) * invBlend + edge * blend),
+                     qAlpha(center));
+    });
 }
 
 QImage VideoEffectProcessor::applyEmboss(const QImage &input, double angleDegrees, double amount)
@@ -2625,10 +3311,9 @@ QImage VideoEffectProcessor::applyEmboss(const QImage &input, double angleDegree
     if (embossAmount <= 0.0)
         return input;
 
-    QImage src = input.convertToFormat(QImage::Format_ARGB32);
+    const ArgbSource src(input);
     const int w = src.width();
     const int h = src.height();
-    QImage result(w, h, QImage::Format_ARGB32);
     const double angle = angleDegrees * M_PI / 180.0;
     int dx = static_cast<int>(std::round(std::cos(angle)));
     int dy = static_cast<int>(std::round(std::sin(angle)));
@@ -2636,29 +3321,22 @@ QImage VideoEffectProcessor::applyEmboss(const QImage &input, double angleDegree
         dx = 1;
 
     auto sampleLuma = [&](int x, int y) -> double {
-        const int sx = qBound(0, x, w - 1);
-        const int sy = qBound(0, y, h - 1);
-        const QRgb *line = reinterpret_cast<const QRgb*>(src.constScanLine(sy));
-        return luma709(qRed(line[sx]), qGreen(line[sx]), qBlue(line[sx]));
+        const QRgb px = src.pixel(x, y); // 座標は端クランプ
+        return luma709(qRed(px), qGreen(px), qBlue(px));
     };
 
-    for (int y = 0; y < h; ++y) {
-        const QRgb *srcLine = reinterpret_cast<const QRgb*>(src.constScanLine(y));
-        QRgb *dstLine = reinterpret_cast<QRgb*>(result.scanLine(y));
-        for (int x = 0; x < w; ++x) {
-            const double hi = sampleLuma(x + dx, y + dy);
-            const double lo = sampleLuma(x - dx, y - dy);
-            const double relief = qBound(0.0, 128.0 + (hi - lo) * embossAmount, 255.0);
-            const double blend = qBound(0.0, embossAmount, 1.0);
-            const double invBlend = 1.0 - blend;
-            dstLine[x] = qRgba(clamp255d(qRed(srcLine[x]) * invBlend + relief * blend),
-                               clamp255d(qGreen(srcLine[x]) * invBlend + relief * blend),
-                               clamp255d(qBlue(srcLine[x]) * invBlend + relief * blend),
-                               qAlpha(srcLine[x]));
-        }
-    }
-
-    return result;
+    return generateArgb(w, h, [&](int x, int y) {
+        const QRgb center = src.pixel(x, y);
+        const double hi = sampleLuma(x + dx, y + dy);
+        const double lo = sampleLuma(x - dx, y - dy);
+        const double relief = qBound(0.0, 128.0 + (hi - lo) * embossAmount, 255.0);
+        const double blend = qBound(0.0, embossAmount, 1.0);
+        const double invBlend = 1.0 - blend;
+        return qRgba(clamp255d(qRed(center) * invBlend + relief * blend),
+                     clamp255d(qGreen(center) * invBlend + relief * blend),
+                     clamp255d(qBlue(center) * invBlend + relief * blend),
+                     qAlpha(center));
+    });
 }
 
 QImage VideoEffectProcessor::applyPosterize(const QImage &input, double levels)
@@ -2667,10 +3345,7 @@ QImage VideoEffectProcessor::applyPosterize(const QImage &input, double levels)
     if (levelCount >= 256)
         return input;
 
-    QImage src = input.convertToFormat(QImage::Format_ARGB32);
-    const int w = src.width();
-    const int h = src.height();
-    QImage result(w, h, QImage::Format_ARGB32);
+    const ArgbSource src(input);
     const double bucketSize = 256.0 / levelCount;
     const double outScale = 255.0 / (levelCount - 1);
 
@@ -2678,40 +3353,27 @@ QImage VideoEffectProcessor::applyPosterize(const QImage &input, double levels)
         const int bucket = qMin(levelCount - 1, static_cast<int>(std::floor(value / bucketSize)));
         return clamp255d(bucket * outScale);
     };
+    int lut[256];
+    for (int i = 0; i < 256; ++i)
+        lut[i] = quantize(i);
 
-    for (int y = 0; y < h; ++y) {
-        const QRgb *srcLine = reinterpret_cast<const QRgb*>(src.constScanLine(y));
-        QRgb *dstLine = reinterpret_cast<QRgb*>(result.scanLine(y));
-        for (int x = 0; x < w; ++x) {
-            dstLine[x] = qRgba(quantize(qRed(srcLine[x])),
-                               quantize(qGreen(srcLine[x])),
-                               quantize(qBlue(srcLine[x])),
-                               qAlpha(srcLine[x]));
-        }
-    }
-
-    return result;
+    return mapArgb(src, [&](QRgb px, int, int) -> QRgb {
+        return qRgba(lut[qRed(px)],
+                     lut[qGreen(px)],
+                     lut[qBlue(px)],
+                     qAlpha(px));
+    });
 }
 
 QImage VideoEffectProcessor::applyThreshold(const QImage &input, double level)
 {
-    QImage src = input.convertToFormat(QImage::Format_ARGB32);
-    const int w = src.width();
-    const int h = src.height();
-    QImage result(w, h, QImage::Format_ARGB32);
+    const ArgbSource src(input);
     const double threshold = qBound(0.0, level, 255.0);
 
-    for (int y = 0; y < h; ++y) {
-        const QRgb *srcLine = reinterpret_cast<const QRgb*>(src.constScanLine(y));
-        QRgb *dstLine = reinterpret_cast<QRgb*>(result.scanLine(y));
-        for (int x = 0; x < w; ++x) {
-            const QRgb px = srcLine[x];
-            const int value = luma709(qRed(px), qGreen(px), qBlue(px)) >= threshold ? 255 : 0;
-            dstLine[x] = qRgba(value, value, value, qAlpha(px));
-        }
-    }
-
-    return result;
+    return mapArgb(src, [&](QRgb px, int, int) -> QRgb {
+        const int value = luma709(qRed(px), qGreen(px), qBlue(px)) >= threshold ? 255 : 0;
+        return qRgba(value, value, value, qAlpha(px));
+    });
 }
 
 QImage VideoEffectProcessor::applySolarize(const QImage &input, double threshold)
@@ -2720,28 +3382,18 @@ QImage VideoEffectProcessor::applySolarize(const QImage &input, double threshold
     if (t >= 255.0)
         return input;
 
-    QImage src = input.convertToFormat(QImage::Format_ARGB32);
-    const int w = src.width();
-    const int h = src.height();
-    QImage result(w, h, QImage::Format_ARGB32);
+    const ArgbSource src(input);
 
-    for (int y = 0; y < h; ++y) {
-        const QRgb *srcLine = reinterpret_cast<const QRgb*>(src.constScanLine(y));
-        QRgb *dstLine = reinterpret_cast<QRgb*>(result.scanLine(y));
-        for (int x = 0; x < w; ++x) {
-            const QRgb px = srcLine[x];
-            if (luma709(qRed(px), qGreen(px), qBlue(px)) > t) {
-                dstLine[x] = qRgba(255 - qRed(px),
-                                   255 - qGreen(px),
-                                   255 - qBlue(px),
-                                   qAlpha(px));
-            } else {
-                dstLine[x] = px;
-            }
+    return mapArgb(src, [&](QRgb px, int, int) -> QRgb {
+        if (luma709(qRed(px), qGreen(px), qBlue(px)) > t) {
+            return qRgba(255 - qRed(px),
+                         255 - qGreen(px),
+                         255 - qBlue(px),
+                         qAlpha(px));
+        } else {
+            return px;
         }
-    }
-
-    return result;
+    });
 }
 
 QImage VideoEffectProcessor::applyLevels(const QImage &input, double inputBlack, double inputWhite, double gamma)
@@ -2759,10 +3411,7 @@ QImage VideoEffectProcessor::applyLevels(const QImage &input, double inputBlack,
     const double g = qBound(0.1, gamma, 5.0);
     const double scale = 1.0 / (white - black);
 
-    QImage src = input.convertToFormat(QImage::Format_ARGB32);
-    const int w = src.width();
-    const int h = src.height();
-    QImage result(w, h, QImage::Format_ARGB32);
+    const ArgbSource src(input);
 
     auto remap = [&](int value) -> int {
         if (value <= black)
@@ -2772,20 +3421,16 @@ QImage VideoEffectProcessor::applyLevels(const QImage &input, double inputBlack,
         const double normalized = (value - black) * scale;
         return clamp255d(std::pow(normalized, g) * 255.0);
     };
+    int lut[256];
+    for (int i = 0; i < 256; ++i)
+        lut[i] = remap(i);
 
-    for (int y = 0; y < h; ++y) {
-        const QRgb *srcLine = reinterpret_cast<const QRgb*>(src.constScanLine(y));
-        QRgb *dstLine = reinterpret_cast<QRgb*>(result.scanLine(y));
-        for (int x = 0; x < w; ++x) {
-            const QRgb px = srcLine[x];
-            dstLine[x] = qRgba(remap(qRed(px)),
-                               remap(qGreen(px)),
-                               remap(qBlue(px)),
-                               qAlpha(px));
-        }
-    }
-
-    return result;
+    return mapArgb(src, [&](QRgb px, int, int) -> QRgb {
+        return qRgba(lut[qRed(px)],
+                     lut[qGreen(px)],
+                     lut[qBlue(px)],
+                     qAlpha(px));
+    });
 }
 
 QImage VideoEffectProcessor::applyTint(const QImage &input, double amount, QColor highlightTint)
@@ -2794,54 +3439,34 @@ QImage VideoEffectProcessor::applyTint(const QImage &input, double amount, QColo
     if (tintAmount <= 0.0)
         return input;
 
-    QImage src = input.convertToFormat(QImage::Format_ARGB32);
-    const int w = src.width();
-    const int h = src.height();
-    QImage result(w, h, QImage::Format_ARGB32);
+    const ArgbSource src(input);
     const int kr = highlightTint.red();
     const int kg = highlightTint.green();
     const int kb = highlightTint.blue();
 
-    for (int y = 0; y < h; ++y) {
-        const QRgb *srcLine = reinterpret_cast<const QRgb*>(src.constScanLine(y));
-        QRgb *dstLine = reinterpret_cast<QRgb*>(result.scanLine(y));
-        for (int x = 0; x < w; ++x) {
-            const QRgb px = srcLine[x];
-            const double gray = luma709(qRed(px), qGreen(px), qBlue(px)) / 255.0;
-            const double tr = kr * gray;
-            const double tg = kg * gray;
-            const double tb = kb * gray;
-            dstLine[x] = qRgba(clamp255d(qRed(px) + tintAmount * (tr - qRed(px))),
-                               clamp255d(qGreen(px) + tintAmount * (tg - qGreen(px))),
-                               clamp255d(qBlue(px) + tintAmount * (tb - qBlue(px))),
-                               qAlpha(px));
-        }
-    }
-
-    return result;
+    return mapArgb(src, [&](QRgb px, int, int) -> QRgb {
+        const double gray = luma709(qRed(px), qGreen(px), qBlue(px)) / 255.0;
+        const double tr = kr * gray;
+        const double tg = kg * gray;
+        const double tb = kb * gray;
+        return qRgba(clamp255d(qRed(px) + tintAmount * (tr - qRed(px))),
+                     clamp255d(qGreen(px) + tintAmount * (tg - qGreen(px))),
+                     clamp255d(qBlue(px) + tintAmount * (tb - qBlue(px))),
+                     qAlpha(px));
+    });
 }
 
 QImage VideoEffectProcessor::applyBlackWhite(const QImage &input, double redWeight,
                                              double greenWeight, double blueWeight)
 {
-    QImage src = input.convertToFormat(QImage::Format_ARGB32);
-    const int w = src.width();
-    const int h = src.height();
-    QImage result(w, h, QImage::Format_ARGB32);
+    const ArgbSource src(input);
 
-    for (int y = 0; y < h; ++y) {
-        const QRgb *srcLine = reinterpret_cast<const QRgb*>(src.constScanLine(y));
-        QRgb *dstLine = reinterpret_cast<QRgb*>(result.scanLine(y));
-        for (int x = 0; x < w; ++x) {
-            const QRgb px = srcLine[x];
-            const int gray = clamp255d(qRed(px) * redWeight
-                                     + qGreen(px) * greenWeight
-                                     + qBlue(px) * blueWeight);
-            dstLine[x] = qRgba(gray, gray, gray, qAlpha(px));
-        }
-    }
-
-    return result;
+    return mapArgb(src, [&](QRgb px, int, int) -> QRgb {
+        const int gray = clamp255d(qRed(px) * redWeight
+                                 + qGreen(px) * greenWeight
+                                 + qBlue(px) * blueWeight);
+        return qRgba(gray, gray, gray, qAlpha(px));
+    });
 }
 
 QImage VideoEffectProcessor::applyExposureEffect(const QImage &input, double stops)
@@ -2850,24 +3475,17 @@ QImage VideoEffectProcessor::applyExposureEffect(const QImage &input, double sto
         return input;
 
     const double gain = std::pow(2.0, qBound(-5.0, stops, 5.0));
-    QImage src = input.convertToFormat(QImage::Format_ARGB32);
-    const int w = src.width();
-    const int h = src.height();
-    QImage result(w, h, QImage::Format_ARGB32);
+    const ArgbSource src(input);
+    int lut[256];
+    for (int i = 0; i < 256; ++i)
+        lut[i] = clamp255d(i * gain);
 
-    for (int y = 0; y < h; ++y) {
-        const QRgb *srcLine = reinterpret_cast<const QRgb*>(src.constScanLine(y));
-        QRgb *dstLine = reinterpret_cast<QRgb*>(result.scanLine(y));
-        for (int x = 0; x < w; ++x) {
-            const QRgb px = srcLine[x];
-            dstLine[x] = qRgba(clamp255d(qRed(px) * gain),
-                               clamp255d(qGreen(px) * gain),
-                               clamp255d(qBlue(px) * gain),
-                               qAlpha(px));
-        }
-    }
-
-    return result;
+    return mapArgb(src, [&](QRgb px, int, int) -> QRgb {
+        return qRgba(lut[qRed(px)],
+                     lut[qGreen(px)],
+                     lut[qBlue(px)],
+                     qAlpha(px));
+    });
 }
 
 QImage VideoEffectProcessor::applyHueSaturation(const QImage &input, double hueDegrees,
@@ -2879,35 +3497,25 @@ QImage VideoEffectProcessor::applyHueSaturation(const QImage &input, double hueD
     const double hueShift = qBound(-180.0, hueDegrees, 180.0) / 360.0;
     const double satFactor = (qBound(-100.0, saturation, 100.0) + 100.0) / 100.0;
     const double lightShift = qBound(-100.0, lightness, 100.0) / 100.0;
-    QImage src = input.convertToFormat(QImage::Format_ARGB32);
-    const int w = src.width();
-    const int h = src.height();
-    QImage result(w, h, QImage::Format_ARGB32);
+    const ArgbSource src(input);
 
-    for (int y = 0; y < h; ++y) {
-        const QRgb *srcLine = reinterpret_cast<const QRgb*>(src.constScanLine(y));
-        QRgb *dstLine = reinterpret_cast<QRgb*>(result.scanLine(y));
-        for (int x = 0; x < w; ++x) {
-            const QRgb px = srcLine[x];
-            QColor color(qRed(px), qGreen(px), qBlue(px), qAlpha(px));
-            float hslH = 0.0f;
-            float hslS = 0.0f;
-            float hslL = 0.0f;
-            float hslA = 1.0f;
-            color.getHslF(&hslH, &hslS, &hslL, &hslA);
-            if (hslH < 0.0f)
-                hslH = 0.0f;
-            hslH = static_cast<float>(std::fmod(static_cast<double>(hslH) + hueShift, 1.0));
-            if (hslH < 0.0f)
-                hslH += 1.0f;
-            hslS = static_cast<float>(qBound(0.0, static_cast<double>(hslS) * satFactor, 1.0));
-            hslL = static_cast<float>(qBound(0.0, static_cast<double>(hslL) + lightShift, 1.0));
-            const QColor out = QColor::fromHslF(hslH, hslS, hslL, hslA);
-            dstLine[x] = qRgba(out.red(), out.green(), out.blue(), qAlpha(px));
-        }
-    }
-
-    return result;
+    return mapArgb(src, [&](QRgb px, int, int) -> QRgb {
+        QColor color(qRed(px), qGreen(px), qBlue(px), qAlpha(px));
+        float hslH = 0.0f;
+        float hslS = 0.0f;
+        float hslL = 0.0f;
+        float hslA = 1.0f;
+        color.getHslF(&hslH, &hslS, &hslL, &hslA);
+        if (hslH < 0.0f)
+            hslH = 0.0f;
+        hslH = static_cast<float>(std::fmod(static_cast<double>(hslH) + hueShift, 1.0));
+        if (hslH < 0.0f)
+            hslH += 1.0f;
+        hslS = static_cast<float>(qBound(0.0, static_cast<double>(hslS) * satFactor, 1.0));
+        hslL = static_cast<float>(qBound(0.0, static_cast<double>(hslL) + lightShift, 1.0));
+        const QColor out = QColor::fromHslF(hslH, hslS, hslL, hslA);
+        return qRgba(out.red(), out.green(), out.blue(), qAlpha(px));
+    });
 }
 
 QImage VideoEffectProcessor::applyRGBSplit(const QImage &input, double offsetX, double offsetY)
@@ -2917,22 +3525,16 @@ QImage VideoEffectProcessor::applyRGBSplit(const QImage &input, double offsetX, 
     if (dx == 0 && dy == 0)
         return input;
 
-    QImage src = input.convertToFormat(QImage::Format_ARGB32);
+    const ArgbSource src(input);
     const int w = src.width();
     const int h = src.height();
-    QImage result(w, h, QImage::Format_ARGB32);
 
-    for (int y = 0; y < h; ++y) {
-        QRgb *dstLine = reinterpret_cast<QRgb*>(result.scanLine(y));
-        for (int x = 0; x < w; ++x) {
-            const QRgb rPx = sampleArgbPixel(src, x + dx, y + dy);
-            const QRgb gPx = sampleArgbPixel(src, x, y);
-            const QRgb bPx = sampleArgbPixel(src, x - dx, y - dy);
-            dstLine[x] = qRgba(qRed(rPx), qGreen(gPx), qBlue(bPx), qAlpha(gPx));
-        }
-    }
-
-    return result;
+    return generateArgb(w, h, [&](int x, int y) {
+        const QRgb rPx = src.pixel(x + dx, y + dy);
+        const QRgb gPx = src.pixel(x, y);
+        const QRgb bPx = src.pixel(x - dx, y - dy);
+        return qRgba(qRed(rPx), qGreen(gPx), qBlue(bPx), qAlpha(gPx));
+    });
 }
 
 QImage VideoEffectProcessor::applyWaveWarp(const QImage &input, double amplitude,
@@ -2942,26 +3544,27 @@ QImage VideoEffectProcessor::applyWaveWarp(const QImage &input, double amplitude
     if (amp <= 0.0)
         return input;
 
-    QImage src = input.convertToFormat(QImage::Format_ARGB32);
+    const ArgbSource src(input);
     const int w = src.width();
     const int h = src.height();
-    QImage result(w, h, QImage::Format_ARGB32);
     const double wave = qBound(1.0, wavelength, 500.0);
     const double phase = qBound(0.0, phaseDegrees, 360.0) * M_PI / 180.0;
     const double frequency = 2.0 * M_PI / wave;
+    // 画素ループ内と同じ式で y / x ごとのオフセットを前計算する。
+    std::vector<double> hOffsets(static_cast<std::size_t>(qMax(0, h)));
+    std::vector<double> vOffsets(static_cast<std::size_t>(qMax(0, w)));
+    for (int y = 0; y < h; ++y)
+        hOffsets[static_cast<std::size_t>(y)] = std::sin(y * frequency + phase) * amp;
+    for (int x = 0; x < w; ++x)
+        vOffsets[static_cast<std::size_t>(x)] = std::sin(x * frequency + phase) * amp;
 
-    for (int y = 0; y < h; ++y) {
-        QRgb *dstLine = reinterpret_cast<QRgb*>(result.scanLine(y));
-        for (int x = 0; x < w; ++x) {
-            const double hOffset = std::sin(y * frequency + phase) * amp;
-            const double vOffset = std::sin(x * frequency + phase) * amp;
-            const int sx = static_cast<int>(std::round(x + hOffset));
-            const int sy = static_cast<int>(std::round(y + vOffset));
-            dstLine[x] = sampleArgbPixel(src, sx, sy);
-        }
-    }
-
-    return result;
+    return generateArgb(w, h, [&](int x, int y) {
+        const double hOffset = hOffsets[static_cast<std::size_t>(y)];
+        const double vOffset = vOffsets[static_cast<std::size_t>(x)];
+        const int sx = static_cast<int>(std::round(x + hOffset));
+        const int sy = static_cast<int>(std::round(y + vOffset));
+        return src.pixel(sx, sy);
+    });
 }
 
 QImage VideoEffectProcessor::applyRipple(const QImage &input, double amplitude,
@@ -2971,35 +3574,28 @@ QImage VideoEffectProcessor::applyRipple(const QImage &input, double amplitude,
     if (amp <= 0.0)
         return input;
 
-    QImage src = input.convertToFormat(QImage::Format_ARGB32);
+    const ArgbSource src(input);
     const int w = src.width();
     const int h = src.height();
-    QImage result(w, h, QImage::Format_ARGB32);
     const double wave = qBound(1.0, wavelength, 500.0);
     const double phase = qBound(0.0, phaseDegrees, 360.0) * M_PI / 180.0;
     const double frequency = 2.0 * M_PI / wave;
     const double cx = (w - 1) * 0.5;
     const double cy = (h - 1) * 0.5;
 
-    for (int y = 0; y < h; ++y) {
-        QRgb *dstLine = reinterpret_cast<QRgb*>(result.scanLine(y));
-        for (int x = 0; x < w; ++x) {
-            const double vx = x - cx;
-            const double vy = y - cy;
-            const double dist = std::sqrt(vx * vx + vy * vy);
-            if (dist <= 1e-9) {
-                dstLine[x] = sampleArgbPixel(src, x, y);
-                continue;
-            }
-
-            const double shift = std::sin(dist * frequency + phase) * amp;
-            const int sx = static_cast<int>(std::round(x + (vx / dist) * shift));
-            const int sy = static_cast<int>(std::round(y + (vy / dist) * shift));
-            dstLine[x] = sampleArgbPixel(src, sx, sy);
+    return generateArgb(w, h, [&](int x, int y) -> QRgb {
+        const double vx = x - cx;
+        const double vy = y - cy;
+        const double dist = std::sqrt(vx * vx + vy * vy);
+        if (dist <= 1e-9) {
+            return src.pixel(x, y);
         }
-    }
 
-    return result;
+        const double shift = std::sin(dist * frequency + phase) * amp;
+        const int sx = static_cast<int>(std::round(x + (vx / dist) * shift));
+        const int sy = static_cast<int>(std::round(y + (vy / dist) * shift));
+        return src.pixel(sx, sy);
+    });
 }
 
 QImage VideoEffectProcessor::applyGlitchVHS(const QImage &input, double intensity,
@@ -3009,32 +3605,28 @@ QImage VideoEffectProcessor::applyGlitchVHS(const QImage &input, double intensit
     if (amount <= 0.0)
         return input;
 
-    QImage src = input.convertToFormat(QImage::Format_ARGB32);
+    const ArgbSource src(input);
     const int w = src.width();
     const int h = src.height();
-    QImage result(w, h, QImage::Format_ARGB32);
     const int block = qBound(4, static_cast<int>(std::round(blockHeight)), 64);
     const int seedValue = qBound(0, static_cast<int>(std::round(seed)), 1000);
     const int maxShift = qMax(1, static_cast<int>(std::round(w * 0.25 * amount)));
     const int channelShift = qMax(1, static_cast<int>(std::round(3.0 * amount)));
 
-    for (int y = 0; y < h; ++y) {
+    return generateArgbRows(w, h, [&](QRgb *dstLine, int y) {
         const int blockIndex = y / block;
         const std::uint32_t hash = glitchHash(blockIndex, seedValue);
         const int shiftRange = maxShift * 2 + 1;
         const int blockShift = static_cast<int>(hash % static_cast<std::uint32_t>(shiftRange)) - maxShift;
-        QRgb *dstLine = reinterpret_cast<QRgb*>(result.scanLine(y));
 
         for (int x = 0; x < w; ++x) {
             const int sx = x + blockShift;
-            const QRgb center = sampleArgbPixel(src, sx, y);
-            const QRgb rPx = sampleArgbPixel(src, sx + channelShift, y);
-            const QRgb bPx = sampleArgbPixel(src, sx - channelShift, y);
+            const QRgb center = src.pixel(sx, y);
+            const QRgb rPx = src.pixel(sx + channelShift, y);
+            const QRgb bPx = src.pixel(sx - channelShift, y);
             dstLine[x] = qRgba(qRed(rPx), qGreen(center), qBlue(bPx), qAlpha(center));
         }
-    }
-
-    return result;
+    });
 }
 
 QImage VideoEffectProcessor::applyGradientRamp(const QImage &input, int type,
@@ -3045,10 +3637,9 @@ QImage VideoEffectProcessor::applyGradientRamp(const QImage &input, int type,
     if (rampOpacity <= 0.0)
         return input;
 
-    QImage src = input.convertToFormat(QImage::Format_ARGB32);
+    const ArgbSource src(input);
     const int w = src.width();
     const int h = src.height();
-    QImage result(w, h, QImage::Format_ARGB32);
     const int kr = startColor.red();
     const int kg = startColor.green();
     const int kb = startColor.blue();
@@ -3057,20 +3648,14 @@ QImage VideoEffectProcessor::applyGradientRamp(const QImage &input, int type,
         const double cx = (w - 1) * 0.5;
         const double cy = (h - 1) * 0.5;
         const double maxDist = qMax(1e-9, std::sqrt(cx * cx + cy * cy));
-        for (int y = 0; y < h; ++y) {
-            const QRgb *srcLine = reinterpret_cast<const QRgb*>(src.constScanLine(y));
-            QRgb *dstLine = reinterpret_cast<QRgb*>(result.scanLine(y));
-            for (int x = 0; x < w; ++x) {
-                const QRgb px = srcLine[x];
-                const double dist = std::sqrt((x - cx) * (x - cx) + (y - cy) * (y - cy));
-                const double blend = rampOpacity * qBound(0.0, 1.0 - dist / maxDist, 1.0);
-                dstLine[x] = qRgba(clamp255d(qRed(px) + blend * (kr - qRed(px))),
-                                   clamp255d(qGreen(px) + blend * (kg - qGreen(px))),
-                                   clamp255d(qBlue(px) + blend * (kb - qBlue(px))),
-                                   qAlpha(px));
-            }
-        }
-        return result;
+        return mapArgb(src, [&](QRgb px, int x, int y) -> QRgb {
+            const double dist = std::sqrt((x - cx) * (x - cx) + (y - cy) * (y - cy));
+            const double blend = rampOpacity * qBound(0.0, 1.0 - dist / maxDist, 1.0);
+            return qRgba(clamp255d(qRed(px) + blend * (kr - qRed(px))),
+                         clamp255d(qGreen(px) + blend * (kg - qGreen(px))),
+                         clamp255d(qBlue(px) + blend * (kb - qBlue(px))),
+                         qAlpha(px));
+        });
     }
 
     const double angle = angleDegrees * M_PI / 180.0;
@@ -3086,21 +3671,14 @@ QImage VideoEffectProcessor::applyGradientRamp(const QImage &input, int type,
     const double maxProj = *std::max_element(corners, corners + 4);
     const double denom = qMax(1e-9, maxProj - minProj);
 
-    for (int y = 0; y < h; ++y) {
-        const QRgb *srcLine = reinterpret_cast<const QRgb*>(src.constScanLine(y));
-        QRgb *dstLine = reinterpret_cast<QRgb*>(result.scanLine(y));
-        for (int x = 0; x < w; ++x) {
-            const QRgb px = srcLine[x];
-            const double t = qBound(0.0, (x * dx + y * dy - minProj) / denom, 1.0);
-            const double blend = rampOpacity * t;
-            dstLine[x] = qRgba(clamp255d(qRed(px) + blend * (kr - qRed(px))),
-                               clamp255d(qGreen(px) + blend * (kg - qGreen(px))),
-                               clamp255d(qBlue(px) + blend * (kb - qBlue(px))),
-                               qAlpha(px));
-        }
-    }
-
-    return result;
+    return mapArgb(src, [&](QRgb px, int x, int y) -> QRgb {
+        const double t = qBound(0.0, (x * dx + y * dy - minProj) / denom, 1.0);
+        const double blend = rampOpacity * t;
+        return qRgba(clamp255d(qRed(px) + blend * (kr - qRed(px))),
+                     clamp255d(qGreen(px) + blend * (kg - qGreen(px))),
+                     clamp255d(qBlue(px) + blend * (kb - qBlue(px))),
+                     qAlpha(px));
+    });
 }
 
 QImage VideoEffectProcessor::applyFill(const QImage &input, QColor fillColor, double opacity)
@@ -3109,27 +3687,17 @@ QImage VideoEffectProcessor::applyFill(const QImage &input, QColor fillColor, do
     if (fillOpacity <= 0.0)
         return input;
 
-    QImage src = input.convertToFormat(QImage::Format_ARGB32);
-    const int w = src.width();
-    const int h = src.height();
-    QImage result(w, h, QImage::Format_ARGB32);
+    const ArgbSource src(input);
     const int kr = fillColor.red();
     const int kg = fillColor.green();
     const int kb = fillColor.blue();
 
-    for (int y = 0; y < h; ++y) {
-        const QRgb *srcLine = reinterpret_cast<const QRgb*>(src.constScanLine(y));
-        QRgb *dstLine = reinterpret_cast<QRgb*>(result.scanLine(y));
-        for (int x = 0; x < w; ++x) {
-            const QRgb px = srcLine[x];
-            dstLine[x] = qRgba(clamp255d(qRed(px) + fillOpacity * (kr - qRed(px))),
-                               clamp255d(qGreen(px) + fillOpacity * (kg - qGreen(px))),
-                               clamp255d(qBlue(px) + fillOpacity * (kb - qBlue(px))),
-                               qAlpha(px));
-        }
-    }
-
-    return result;
+    return mapArgb(src, [&](QRgb px, int, int) -> QRgb {
+        return qRgba(clamp255d(qRed(px) + fillOpacity * (kr - qRed(px))),
+                     clamp255d(qGreen(px) + fillOpacity * (kg - qGreen(px))),
+                     clamp255d(qBlue(px) + fillOpacity * (kb - qBlue(px))),
+                     qAlpha(px));
+    });
 }
 
 QImage VideoEffectProcessor::applyBloom(const QImage &input, double threshold,
@@ -3139,52 +3707,84 @@ QImage VideoEffectProcessor::applyBloom(const QImage &input, double threshold,
     if (bloomIntensity <= 0.0)
         return input;
 
-    QImage src = input.convertToFormat(QImage::Format_ARGB32);
+    const ArgbSource src(input);
     const int w = src.width();
     const int h = src.height();
     QImage result(w, h, QImage::Format_ARGB32);
-    QVector<double> bright(w * h * 3, 0.0);
+    if (result.isNull()) // 出力画像の確保に失敗した (巨大サイズ等)
+        return input;
+    // 要素数は qsizetype で数える (int の w * h * 3 は 4K 超で桁あふれしうる)。
+    const qsizetype pixelCount = static_cast<qsizetype>(w) * h;
+    if (pixelCount > std::numeric_limits<qsizetype>::max() / (3 * static_cast<qsizetype>(sizeof(double))))
+        return input;
+    QVector<double> bright;
+    try {
+        bright = QVector<double>(pixelCount * 3, 0.0);
+    } catch (const std::bad_alloc &) {
+        return input;
+    }
     const double t = qBound(0.0, threshold, 255.0);
 
-    for (int y = 0; y < h; ++y) {
-        const QRgb *line = reinterpret_cast<const QRgb*>(src.constScanLine(y));
-        for (int x = 0; x < w; ++x) {
-            const int a = qAlpha(line[x]);
-            if (a <= 0)
-                continue;
-            const int r = qRed(line[x]);
-            const int g = qGreen(line[x]);
-            const int b = qBlue(line[x]);
-            if (luma709(r, g, b) > t) {
-                const int idx = (y * w + x) * 3;
-                const double alphaWeight = static_cast<double>(a) / 255.0;
-                bright[idx] = r * alphaWeight;
-                bright[idx + 1] = g * alphaWeight;
-                bright[idx + 2] = b * alphaWeight;
+    double *const brightData = bright.data();
+    videoeffect::parallelRows(h, 16, [&](int yStart, int yEnd) {
+        std::vector<QRgb> scratch;
+        for (int y = yStart; y < yEnd; ++y) {
+            const QRgb *line = src.row(y, scratch);
+            for (int x = 0; x < w; ++x) {
+                const int a = qAlpha(line[x]);
+                if (a <= 0)
+                    continue;
+                const int r = qRed(line[x]);
+                const int g = qGreen(line[x]);
+                const int b = qBlue(line[x]);
+                if (luma709(r, g, b) > t) {
+                    const qsizetype idx = (static_cast<qsizetype>(y) * w + x) * 3;
+                    const double alphaWeight = static_cast<double>(a) / 255.0;
+                    brightData[idx] = r * alphaWeight;
+                    brightData[idx + 1] = g * alphaWeight;
+                    brightData[idx + 2] = b * alphaWeight;
+                }
             }
         }
-    }
+    });
 
-    const int blurRadius = qBound(0, static_cast<int>(std::round(radius)), 80);
-    QVector<double> bloom = bright;
-    for (int pass = 0; pass < 3; ++pass)
-        bloom = boxBlurRgbBuffer(bloom, w, h, blurRadius);
-
-    for (int y = 0; y < h; ++y) {
-        const QRgb *srcLine = reinterpret_cast<const QRgb*>(src.constScanLine(y));
-        QRgb *dstLine = reinterpret_cast<QRgb*>(result.scanLine(y));
-        for (int x = 0; x < w; ++x) {
-            const QRgb px = srcLine[x];
-            const int idx = (y * w + x) * 3;
-            const double br = qBound(0.0, bloom[idx] * bloomIntensity, 255.0);
-            const double bg = qBound(0.0, bloom[idx + 1] * bloomIntensity, 255.0);
-            const double bb = qBound(0.0, bloom[idx + 2] * bloomIntensity, 255.0);
-            dstLine[x] = qRgba(clamp255d(255.0 - (255.0 - qRed(px)) * (255.0 - br) / 255.0),
-                               clamp255d(255.0 - (255.0 - qGreen(px)) * (255.0 - bg) / 255.0),
-                               clamp255d(255.0 - (255.0 - qBlue(px)) * (255.0 - bb) / 255.0),
-                               qAlpha(px));
+    // double のまま範囲を絞ってから int へ変換する (巨大値・NaN の int 変換は UB)。
+    const int blurRadius = !(radius > 0.0)
+        ? 0
+        : static_cast<int>(std::round(qBound(0.0, radius, 80.0)));
+    if (blurRadius > 0) {
+        // 3 回の箱ぼかしは bright と 1 本の作業領域を往復させる (パスごとの確保・複写をしない)。
+        const std::unique_ptr<double[]> blurTmp(
+            new (std::nothrow) double[static_cast<std::size_t>(bright.size())]);
+        if (!blurTmp)
+            return input;
+        for (int pass = 0; pass < 3; ++pass) {
+            if (!boxBlurRgbBufferInPlace(brightData, blurTmp.get(), w, h, blurRadius))
+                return input;
         }
     }
+
+    const double *const bloomData = brightData;
+    uchar *const resultBits = result.bits();
+    const qsizetype resultBpl = result.bytesPerLine();
+    videoeffect::parallelRows(h, 16, [&](int yStart, int yEnd) {
+        std::vector<QRgb> scratch;
+        for (int y = yStart; y < yEnd; ++y) {
+            const QRgb *srcLine = src.row(y, scratch);
+            QRgb *dstLine = reinterpret_cast<QRgb*>(resultBits + y * resultBpl);
+            for (int x = 0; x < w; ++x) {
+                const QRgb px = srcLine[x];
+                const qsizetype idx = (static_cast<qsizetype>(y) * w + x) * 3;
+                const double br = qBound(0.0, bloomData[idx] * bloomIntensity, 255.0);
+                const double bg = qBound(0.0, bloomData[idx + 1] * bloomIntensity, 255.0);
+                const double bb = qBound(0.0, bloomData[idx + 2] * bloomIntensity, 255.0);
+                dstLine[x] = qRgba(clamp255d(255.0 - (255.0 - qRed(px)) * (255.0 - br) / 255.0),
+                                   clamp255d(255.0 - (255.0 - qGreen(px)) * (255.0 - bg) / 255.0),
+                                   clamp255d(255.0 - (255.0 - qBlue(px)) * (255.0 - bb) / 255.0),
+                                   qAlpha(px));
+            }
+        }
+    });
 
     return result;
 }
@@ -3197,57 +3797,46 @@ QImage VideoEffectProcessor::applyScanlines(const QImage &input, double lineSpac
     if (dark <= 0.0 || scanOpacity <= 0.0)
         return input;
 
-    QImage src = input.convertToFormat(QImage::Format_ARGB32);
-    const int w = src.width();
-    const int h = src.height();
-    QImage result(w, h, QImage::Format_ARGB32);
+    const ArgbSource src(input);
     const int spacing = qBound(2, static_cast<int>(std::round(lineSpacing)), 20);
     const double amount = dark * scanOpacity;
     const double maskAmount = amount * 0.08;
 
-    for (int y = 0; y < h; ++y) {
-        const QRgb *srcLine = reinterpret_cast<const QRgb*>(src.constScanLine(y));
-        QRgb *dstLine = reinterpret_cast<QRgb*>(result.scanLine(y));
+    return mapArgb(src, [&](QRgb px, int x, int y) -> QRgb {
         const double scanMul = (y % spacing) == 0 ? (1.0 - amount) : 1.0;
-        for (int x = 0; x < w; ++x) {
-            const QRgb px = srcLine[x];
-            double rm = scanMul;
-            double gm = scanMul;
-            double bm = scanMul;
-            switch (x % 3) {
-            case 0:
-                rm *= 1.0 + maskAmount;
-                gm *= 1.0 - maskAmount;
-                bm *= 1.0 - maskAmount;
-                break;
-            case 1:
-                rm *= 1.0 - maskAmount;
-                gm *= 1.0 + maskAmount;
-                bm *= 1.0 - maskAmount;
-                break;
-            default:
-                rm *= 1.0 - maskAmount;
-                gm *= 1.0 - maskAmount;
-                bm *= 1.0 + maskAmount;
-                break;
-            }
-            dstLine[x] = qRgba(clamp255d(qRed(px) * rm),
-                               clamp255d(qGreen(px) * gm),
-                               clamp255d(qBlue(px) * bm),
-                               qAlpha(px));
+        double rm = scanMul;
+        double gm = scanMul;
+        double bm = scanMul;
+        switch (x % 3) {
+        case 0:
+            rm *= 1.0 + maskAmount;
+            gm *= 1.0 - maskAmount;
+            bm *= 1.0 - maskAmount;
+            break;
+        case 1:
+            rm *= 1.0 - maskAmount;
+            gm *= 1.0 + maskAmount;
+            bm *= 1.0 - maskAmount;
+            break;
+        default:
+            rm *= 1.0 - maskAmount;
+            gm *= 1.0 - maskAmount;
+            bm *= 1.0 + maskAmount;
+            break;
         }
-    }
-
-    return result;
+        return qRgba(clamp255d(qRed(px) * rm),
+                     clamp255d(qGreen(px) * gm),
+                     clamp255d(qBlue(px) * bm),
+                     qAlpha(px));
+    });
 }
 
 QImage VideoEffectProcessor::applyHalftone(const QImage &input, double dotSize,
                                            double angleDegrees)
 {
-    QImage src = input.convertToFormat(QImage::Format_ARGB32);
+    const ArgbSource src(input);
     const int w = src.width();
     const int h = src.height();
-    QImage result(w, h, QImage::Format_ARGB32);
     const double size = static_cast<double>(qBound(2, static_cast<int>(std::round(dotSize)), 30));
     const double angle = angleDegrees * M_PI / 180.0;
     const double ca = std::cos(angle);
@@ -3256,27 +3845,20 @@ QImage VideoEffectProcessor::applyHalftone(const QImage &input, double dotSize,
     const double cy = (h - 1) * 0.5;
     const double maxRadius = size * 0.7071067811865476;
 
-    for (int y = 0; y < h; ++y) {
-        const QRgb *srcLine = reinterpret_cast<const QRgb*>(src.constScanLine(y));
-        QRgb *dstLine = reinterpret_cast<QRgb*>(result.scanLine(y));
-        for (int x = 0; x < w; ++x) {
-            const QRgb px = srcLine[x];
-            const double tx = x - cx;
-            const double ty = y - cy;
-            const double rx = tx * ca + ty * sa;
-            const double ry = -tx * sa + ty * ca;
-            const double cellCx = (std::floor(rx / size) + 0.5) * size;
-            const double cellCy = (std::floor(ry / size) + 0.5) * size;
-            const double dist = std::sqrt((rx - cellCx) * (rx - cellCx)
-                                        + (ry - cellCy) * (ry - cellCy));
-            const double darkness = 1.0 - luma709(qRed(px), qGreen(px), qBlue(px)) / 255.0;
-            const double radius = std::sqrt(qBound(0.0, darkness, 1.0)) * maxRadius;
-            const int value = dist <= radius ? 0 : 255;
-            dstLine[x] = qRgba(value, value, value, qAlpha(px));
-        }
-    }
-
-    return result;
+    return mapArgb(src, [&](QRgb px, int x, int y) -> QRgb {
+        const double tx = x - cx;
+        const double ty = y - cy;
+        const double rx = tx * ca + ty * sa;
+        const double ry = -tx * sa + ty * ca;
+        const double cellCx = (std::floor(rx / size) + 0.5) * size;
+        const double cellCy = (std::floor(ry / size) + 0.5) * size;
+        const double dist = std::sqrt((rx - cellCx) * (rx - cellCx)
+                                    + (ry - cellCy) * (ry - cellCy));
+        const double darkness = 1.0 - luma709(qRed(px), qGreen(px), qBlue(px)) / 255.0;
+        const double radius = std::sqrt(qBound(0.0, darkness, 1.0)) * maxRadius;
+        const int value = dist <= radius ? 0 : 255;
+        return qRgba(value, value, value, qAlpha(px));
+    });
 }
 
 QImage VideoEffectProcessor::applyCurves(const QImage &input, double shadows,
@@ -3288,10 +3870,7 @@ QImage VideoEffectProcessor::applyCurves(const QImage &input, double shadows,
     if (shadowAdjust == 0.0 && highlightAdjust == 0.0 && midAdjust == 0.0)
         return input;
 
-    QImage src = input.convertToFormat(QImage::Format_ARGB32);
-    const int w = src.width();
-    const int h = src.height();
-    QImage result(w, h, QImage::Format_ARGB32);
+    const ArgbSource src(input);
     const double contrastFactor = std::pow(2.0, midAdjust);
 
     auto curve = [&](int value) -> int {
@@ -3304,20 +3883,16 @@ QImage VideoEffectProcessor::applyCurves(const QImage &input, double shadows,
         out = 0.5 + (out - 0.5) * contrastFactor;
         return clamp255d(qBound(0.0, out, 1.0) * 255.0);
     };
+    int lut[256];
+    for (int i = 0; i < 256; ++i)
+        lut[i] = curve(i);
 
-    for (int y = 0; y < h; ++y) {
-        const QRgb *srcLine = reinterpret_cast<const QRgb*>(src.constScanLine(y));
-        QRgb *dstLine = reinterpret_cast<QRgb*>(result.scanLine(y));
-        for (int x = 0; x < w; ++x) {
-            const QRgb px = srcLine[x];
-            dstLine[x] = qRgba(curve(qRed(px)),
-                               curve(qGreen(px)),
-                               curve(qBlue(px)),
-                               qAlpha(px));
-        }
-    }
-
-    return result;
+    return mapArgb(src, [&](QRgb px, int, int) -> QRgb {
+        return qRgba(lut[qRed(px)],
+                     lut[qGreen(px)],
+                     lut[qBlue(px)],
+                     qAlpha(px));
+    });
 }
 
 QImage VideoEffectProcessor::applyChannelMixer(const QImage &input, double redFromRed,
@@ -3329,24 +3904,14 @@ QImage VideoEffectProcessor::applyChannelMixer(const QImage &input, double redFr
     if (redGain == 1.0 && greenGain == 1.0 && blueGain == 1.0)
         return input;
 
-    QImage src = input.convertToFormat(QImage::Format_ARGB32);
-    const int w = src.width();
-    const int h = src.height();
-    QImage result(w, h, QImage::Format_ARGB32);
+    const ArgbSource src(input);
 
-    for (int y = 0; y < h; ++y) {
-        const QRgb *srcLine = reinterpret_cast<const QRgb*>(src.constScanLine(y));
-        QRgb *dstLine = reinterpret_cast<QRgb*>(result.scanLine(y));
-        for (int x = 0; x < w; ++x) {
-            const QRgb px = srcLine[x];
-            dstLine[x] = qRgba(clamp255d(qRed(px) * redGain),
-                               clamp255d(qGreen(px) * greenGain),
-                               clamp255d(qBlue(px) * blueGain),
-                               qAlpha(px));
-        }
-    }
-
-    return result;
+    return mapArgb(src, [&](QRgb px, int, int) -> QRgb {
+        return qRgba(clamp255d(qRed(px) * redGain),
+                     clamp255d(qGreen(px) * greenGain),
+                     clamp255d(qBlue(px) * blueGain),
+                     qAlpha(px));
+    });
 }
 
 QImage VideoEffectProcessor::applyVibrance(const QImage &input, double vibrance)
@@ -3355,10 +3920,7 @@ QImage VideoEffectProcessor::applyVibrance(const QImage &input, double vibrance)
     if (amount == 0.0)
         return input;
 
-    QImage src = input.convertToFormat(QImage::Format_ARGB32);
-    const int w = src.width();
-    const int h = src.height();
-    QImage result(w, h, QImage::Format_ARGB32);
+    const ArgbSource src(input);
 
     auto hueDegrees = [](int r, int g, int b) -> double {
         const double rd = r / 255.0;
@@ -3382,32 +3944,25 @@ QImage VideoEffectProcessor::applyVibrance(const QImage &input, double vibrance)
         return hue;
     };
 
-    for (int y = 0; y < h; ++y) {
-        const QRgb *srcLine = reinterpret_cast<const QRgb*>(src.constScanLine(y));
-        QRgb *dstLine = reinterpret_cast<QRgb*>(result.scanLine(y));
-        for (int x = 0; x < w; ++x) {
-            const QRgb px = srcLine[x];
-            const int r = qRed(px);
-            const int g = qGreen(px);
-            const int b = qBlue(px);
-            const double saturation = rgbSaturation01(r, g, b);
-            const double hue = hueDegrees(r, g, b);
-            const bool skinHue = hue >= 15.0 && hue <= 55.0 && r > g && g >= b
-                && saturation > 0.08 && saturation < 0.75;
-            const double skinProtect = skinHue ? 0.45 : 1.0;
-            const double boost = amount > 0.0
-                ? amount * (1.0 - saturation) * 1.25 * skinProtect
-                : amount * (0.6 + 0.4 * (1.0 - saturation));
-            const double factor = qMax(0.0, 1.0 + boost);
-            const double lum = luma709(r, g, b);
-            dstLine[x] = qRgba(clamp255d(lum + (r - lum) * factor),
-                               clamp255d(lum + (g - lum) * factor),
-                               clamp255d(lum + (b - lum) * factor),
-                               qAlpha(px));
-        }
-    }
-
-    return result;
+    return mapArgb(src, [&](QRgb px, int, int) -> QRgb {
+        const int r = qRed(px);
+        const int g = qGreen(px);
+        const int b = qBlue(px);
+        const double saturation = rgbSaturation01(r, g, b);
+        const double hue = hueDegrees(r, g, b);
+        const bool skinHue = hue >= 15.0 && hue <= 55.0 && r > g && g >= b
+            && saturation > 0.08 && saturation < 0.75;
+        const double skinProtect = skinHue ? 0.45 : 1.0;
+        const double boost = amount > 0.0
+            ? amount * (1.0 - saturation) * 1.25 * skinProtect
+            : amount * (0.6 + 0.4 * (1.0 - saturation));
+        const double factor = qMax(0.0, 1.0 + boost);
+        const double lum = luma709(r, g, b);
+        return qRgba(clamp255d(lum + (r - lum) * factor),
+                     clamp255d(lum + (g - lum) * factor),
+                     clamp255d(lum + (b - lum) * factor),
+                     qAlpha(px));
+    });
 }
 
 QImage VideoEffectProcessor::applyPhotoFilter(const QImage &input, QColor filterColor,
@@ -3417,45 +3972,35 @@ QImage VideoEffectProcessor::applyPhotoFilter(const QImage &input, QColor filter
     if (amount <= 0.0)
         return input;
 
-    QImage src = input.convertToFormat(QImage::Format_ARGB32);
-    const int w = src.width();
-    const int h = src.height();
-    QImage result(w, h, QImage::Format_ARGB32);
+    const ArgbSource src(input);
     const double fr = filterColor.red();
     const double fg = filterColor.green();
     const double fb = filterColor.blue();
     const double filterLum = luma709(filterColor.red(), filterColor.green(), filterColor.blue());
 
-    for (int y = 0; y < h; ++y) {
-        const QRgb *srcLine = reinterpret_cast<const QRgb*>(src.constScanLine(y));
-        QRgb *dstLine = reinterpret_cast<QRgb*>(result.scanLine(y));
-        for (int x = 0; x < w; ++x) {
-            const QRgb px = srcLine[x];
-            const double lum = luma709(qRed(px), qGreen(px), qBlue(px));
-            double tr = lum;
-            double tg = lum;
-            double tb = lum;
-            if (filterLum > 1e-9) {
-                const double scale = lum / filterLum;
-                tr = qBound(0.0, fr * scale, 255.0);
-                tg = qBound(0.0, fg * scale, 255.0);
-                tb = qBound(0.0, fb * scale, 255.0);
-            }
-            double outR = qRed(px) + amount * (tr - qRed(px));
-            double outG = qGreen(px) + amount * (tg - qGreen(px));
-            double outB = qBlue(px) + amount * (tb - qBlue(px));
-            const double lumaDelta = lum - luma709(clamp255d(outR), clamp255d(outG), clamp255d(outB));
-            outR += lumaDelta;
-            outG += lumaDelta;
-            outB += lumaDelta;
-            dstLine[x] = qRgba(clamp255d(outR),
-                               clamp255d(outG),
-                               clamp255d(outB),
-                               qAlpha(px));
+    return mapArgb(src, [&](QRgb px, int, int) -> QRgb {
+        const double lum = luma709(qRed(px), qGreen(px), qBlue(px));
+        double tr = lum;
+        double tg = lum;
+        double tb = lum;
+        if (filterLum > 1e-9) {
+            const double scale = lum / filterLum;
+            tr = qBound(0.0, fr * scale, 255.0);
+            tg = qBound(0.0, fg * scale, 255.0);
+            tb = qBound(0.0, fb * scale, 255.0);
         }
-    }
-
-    return result;
+        double outR = qRed(px) + amount * (tr - qRed(px));
+        double outG = qGreen(px) + amount * (tg - qGreen(px));
+        double outB = qBlue(px) + amount * (tb - qBlue(px));
+        const double lumaDelta = lum - luma709(clamp255d(outR), clamp255d(outG), clamp255d(outB));
+        outR += lumaDelta;
+        outG += lumaDelta;
+        outB += lumaDelta;
+        return qRgba(clamp255d(outR),
+                     clamp255d(outG),
+                     clamp255d(outB),
+                     qAlpha(px));
+    });
 }
 
 QImage VideoEffectProcessor::applyTritone(const QImage &input, QColor shadowColor,
@@ -3465,42 +4010,32 @@ QImage VideoEffectProcessor::applyTritone(const QImage &input, QColor shadowColo
     if (amount <= 0.0)
         return input;
 
-    QImage src = input.convertToFormat(QImage::Format_ARGB32);
-    const int w = src.width();
-    const int h = src.height();
-    QImage result(w, h, QImage::Format_ARGB32);
+    const ArgbSource src(input);
     const double sr = shadowColor.red();
     const double sg = shadowColor.green();
     const double sb = shadowColor.blue();
 
-    for (int y = 0; y < h; ++y) {
-        const QRgb *srcLine = reinterpret_cast<const QRgb*>(src.constScanLine(y));
-        QRgb *dstLine = reinterpret_cast<QRgb*>(result.scanLine(y));
-        for (int x = 0; x < w; ++x) {
-            const QRgb px = srcLine[x];
-            const double lum = luma709(qRed(px), qGreen(px), qBlue(px)) / 255.0;
-            double tr = 128.0;
-            double tg = 128.0;
-            double tb = 128.0;
-            if (lum <= 0.5) {
-                const double t = smoothstep(lum / 0.5);
-                tr = sr + t * (128.0 - sr);
-                tg = sg + t * (128.0 - sg);
-                tb = sb + t * (128.0 - sb);
-            } else {
-                const double t = smoothstep((lum - 0.5) / 0.5);
-                tr = 128.0 + t * 127.0;
-                tg = 128.0 + t * 127.0;
-                tb = 128.0 + t * 127.0;
-            }
-            dstLine[x] = qRgba(clamp255d(qRed(px) + amount * (tr - qRed(px))),
-                               clamp255d(qGreen(px) + amount * (tg - qGreen(px))),
-                               clamp255d(qBlue(px) + amount * (tb - qBlue(px))),
-                               qAlpha(px));
+    return mapArgb(src, [&](QRgb px, int, int) -> QRgb {
+        const double lum = luma709(qRed(px), qGreen(px), qBlue(px)) / 255.0;
+        double tr = 128.0;
+        double tg = 128.0;
+        double tb = 128.0;
+        if (lum <= 0.5) {
+            const double t = smoothstep(lum / 0.5);
+            tr = sr + t * (128.0 - sr);
+            tg = sg + t * (128.0 - sg);
+            tb = sb + t * (128.0 - sb);
+        } else {
+            const double t = smoothstep((lum - 0.5) / 0.5);
+            tr = 128.0 + t * 127.0;
+            tg = 128.0 + t * 127.0;
+            tb = 128.0 + t * 127.0;
         }
-    }
-
-    return result;
+        return qRgba(clamp255d(qRed(px) + amount * (tr - qRed(px))),
+                     clamp255d(qGreen(px) + amount * (tg - qGreen(px))),
+                     clamp255d(qBlue(px) + amount * (tb - qBlue(px))),
+                     qAlpha(px));
+    });
 }
 
 QImage VideoEffectProcessor::applyBrightnessContrastEffect(const QImage &input,
@@ -3523,24 +4058,14 @@ QImage VideoEffectProcessor::applyBrightnessContrastEffect(const QImage &input,
         lut[i] = static_cast<uint8_t>(clamp255d(v));
     }
 
-    QImage src = input.convertToFormat(QImage::Format_ARGB32);
-    const int w = src.width();
-    const int h = src.height();
-    QImage result(w, h, QImage::Format_ARGB32);
+    const ArgbSource src(input);
 
-    for (int y = 0; y < h; ++y) {
-        const QRgb *srcLine = reinterpret_cast<const QRgb*>(src.constScanLine(y));
-        QRgb *dstLine = reinterpret_cast<QRgb*>(result.scanLine(y));
-        for (int x = 0; x < w; ++x) {
-            const QRgb px = srcLine[x];
-            dstLine[x] = qRgba(lut[qRed(px)],
-                               lut[qGreen(px)],
-                               lut[qBlue(px)],
-                               qAlpha(px));
-        }
-    }
-
-    return result;
+    return mapArgb(src, [&](QRgb px, int, int) -> QRgb {
+        return qRgba(lut[qRed(px)],
+                     lut[qGreen(px)],
+                     lut[qBlue(px)],
+                     qAlpha(px));
+    });
 }
 
 QImage VideoEffectProcessor::applyBulge(const QImage &input, double amount, double radius)
@@ -3550,34 +4075,27 @@ QImage VideoEffectProcessor::applyBulge(const QImage &input, double amount, doub
     if (strength == 0.0 || normRadius <= 0.0)
         return input;
 
-    QImage src = input.convertToFormat(QImage::Format_ARGB32);
+    const ArgbSource src(input);
     const int w = src.width();
     const int h = src.height();
-    QImage result(w, h, QImage::Format_ARGB32);
     const double cx = (w - 1) * 0.5;
     const double cy = (h - 1) * 0.5;
     const double effectRadius = qMax(1e-9, qMin(w, h) * 0.5 * normRadius);
 
-    for (int y = 0; y < h; ++y) {
-        QRgb *dstLine = reinterpret_cast<QRgb*>(result.scanLine(y));
-        for (int x = 0; x < w; ++x) {
-            const double vx = x - cx;
-            const double vy = y - cy;
-            const double dist = std::sqrt(vx * vx + vy * vy);
-            if (dist > effectRadius || dist <= 1e-9) {
-                dstLine[x] = sampleArgbPixel(src, x, y);
-                continue;
-            }
-
-            const double falloff = 1.0 - dist / effectRadius;
-            const double scale = qMax(0.05, 1.0 - strength * falloff * falloff * 0.75);
-            const int sx = static_cast<int>(std::round(cx + vx * scale));
-            const int sy = static_cast<int>(std::round(cy + vy * scale));
-            dstLine[x] = sampleArgbPixel(src, sx, sy);
+    return generateArgb(w, h, [&](int x, int y) -> QRgb {
+        const double vx = x - cx;
+        const double vy = y - cy;
+        const double dist = std::sqrt(vx * vx + vy * vy);
+        if (dist > effectRadius || dist <= 1e-9) {
+            return src.pixel(x, y);
         }
-    }
 
-    return result;
+        const double falloff = 1.0 - dist / effectRadius;
+        const double scale = qMax(0.05, 1.0 - strength * falloff * falloff * 0.75);
+        const int sx = static_cast<int>(std::round(cx + vx * scale));
+        const int sy = static_cast<int>(std::round(cy + vy * scale));
+        return src.pixel(sx, sy);
+    });
 }
 
 QImage VideoEffectProcessor::applyTwirl(const QImage &input, double angleDegrees, double radius)
@@ -3587,36 +4105,29 @@ QImage VideoEffectProcessor::applyTwirl(const QImage &input, double angleDegrees
     if (angle == 0.0 || normRadius <= 0.0)
         return input;
 
-    QImage src = input.convertToFormat(QImage::Format_ARGB32);
+    const ArgbSource src(input);
     const int w = src.width();
     const int h = src.height();
-    QImage result(w, h, QImage::Format_ARGB32);
     const double cx = (w - 1) * 0.5;
     const double cy = (h - 1) * 0.5;
     const double effectRadius = qMax(1e-9, qMin(w, h) * 0.5 * normRadius);
 
-    for (int y = 0; y < h; ++y) {
-        QRgb *dstLine = reinterpret_cast<QRgb*>(result.scanLine(y));
-        for (int x = 0; x < w; ++x) {
-            const double vx = x - cx;
-            const double vy = y - cy;
-            const double dist = std::sqrt(vx * vx + vy * vy);
-            if (dist > effectRadius || dist <= 1e-9) {
-                dstLine[x] = sampleArgbPixel(src, x, y);
-                continue;
-            }
-
-            const double falloff = smoothstep(1.0 - dist / effectRadius);
-            const double a = angle * falloff;
-            const double ca = std::cos(a);
-            const double sa = std::sin(a);
-            const int sx = static_cast<int>(std::round(cx + vx * ca - vy * sa));
-            const int sy = static_cast<int>(std::round(cy + vx * sa + vy * ca));
-            dstLine[x] = sampleArgbPixel(src, sx, sy);
+    return generateArgb(w, h, [&](int x, int y) -> QRgb {
+        const double vx = x - cx;
+        const double vy = y - cy;
+        const double dist = std::sqrt(vx * vx + vy * vy);
+        if (dist > effectRadius || dist <= 1e-9) {
+            return src.pixel(x, y);
         }
-    }
 
-    return result;
+        const double falloff = smoothstep(1.0 - dist / effectRadius);
+        const double a = angle * falloff;
+        const double ca = std::cos(a);
+        const double sa = std::sin(a);
+        const int sx = static_cast<int>(std::round(cx + vx * ca - vy * sa));
+        const int sy = static_cast<int>(std::round(cy + vx * sa + vy * ca));
+        return src.pixel(sx, sy);
+    });
 }
 
 namespace {
@@ -3648,44 +4159,36 @@ QImage VideoEffectProcessor::applyMirror(const QImage &input, int mode)
 {
     // Mirror has no neutral mode: adding it intentionally transforms the frame.
     // Negative modes are reserved as an explicit no-op for callers/tests.
-    if (mode < 0)
+    if (mode < 0 || mode > 3)
         return input;
 
-    QImage src = input.convertToFormat(QImage::Format_ARGB32);
+    const ArgbSource src(input);
     const int w = src.width();
     const int h = src.height();
-    QImage result(w, h, QImage::Format_ARGB32);
 
-    for (int y = 0; y < h; ++y) {
-        QRgb *dstLine = reinterpret_cast<QRgb*>(result.scanLine(y));
-        for (int x = 0; x < w; ++x) {
-            int sx = x;
-            int sy = y;
-            switch (mode) {
-            case 0:
-                if (x >= w / 2)
-                    sx = w - 1 - x;
-                break;
-            case 1:
-                if (x < w / 2)
-                    sx = w - 1 - x;
-                break;
-            case 2:
-                if (y >= h / 2)
-                    sy = h - 1 - y;
-                break;
-            case 3:
-                if (y < h / 2)
-                    sy = h - 1 - y;
-                break;
-            default:
-                return input;
-            }
-            dstLine[x] = sampleArgbPixel(src, sx, sy);
+    return generateArgb(w, h, [&](int x, int y) {
+        int sx = x;
+        int sy = y;
+        switch (mode) {
+        case 0:
+            if (x >= w / 2)
+                sx = w - 1 - x;
+            break;
+        case 1:
+            if (x < w / 2)
+                sx = w - 1 - x;
+            break;
+        case 2:
+            if (y >= h / 2)
+                sy = h - 1 - y;
+            break;
+        default:
+            if (y < h / 2)
+                sy = h - 1 - y;
+            break;
         }
-    }
-
-    return result;
+        return src.pixel(sx, sy);
+    });
 }
 
 QImage VideoEffectProcessor::applyPolarCoordinates(const QImage &input, int type, double amount)
@@ -3694,42 +4197,36 @@ QImage VideoEffectProcessor::applyPolarCoordinates(const QImage &input, int type
     if (blend <= 0.0)
         return input;
 
-    QImage src = input.convertToFormat(QImage::Format_ARGB32);
+    const ArgbSource src(input);
     const int w = src.width();
     const int h = src.height();
-    QImage result(w, h, QImage::Format_ARGB32);
     const double cx = (w - 1) * 0.5;
     const double cy = (h - 1) * 0.5;
     const double denomX = qMax(1, w);
     const double denomY = qMax(1, h - 1);
     const double maxRadius = qMax(1e-9, qMin(w, h) * 0.5);
 
-    for (int y = 0; y < h; ++y) {
-        QRgb *dstLine = reinterpret_cast<QRgb*>(result.scanLine(y));
-        for (int x = 0; x < w; ++x) {
-            double mappedX = x;
-            double mappedY = y;
-            if (type == 0) {
-                const double theta = (static_cast<double>(x) / denomX) * 2.0 * M_PI - M_PI;
-                const double r = (static_cast<double>(y) / denomY) * maxRadius;
-                mappedX = cx + std::cos(theta) * r;
-                mappedY = cy + std::sin(theta) * r;
-            } else {
-                const double nx = (static_cast<double>(x) - cx) / maxRadius;
-                const double ny = (static_cast<double>(y) - cy) / maxRadius;
-                const double r = qBound(0.0, std::sqrt(nx * nx + ny * ny), 1.0);
-                const double theta = std::atan2(ny, nx);
-                mappedX = ((theta + M_PI) / (2.0 * M_PI)) * denomX;
-                mappedY = r * denomY;
-            }
-
-            const int sx = static_cast<int>(std::round(x + blend * (mappedX - x)));
-            const int sy = static_cast<int>(std::round(y + blend * (mappedY - y)));
-            dstLine[x] = sampleArgbPixel(src, sx, sy);
+    return generateArgb(w, h, [&](int x, int y) -> QRgb {
+        double mappedX = x;
+        double mappedY = y;
+        if (type == 0) {
+            const double theta = (static_cast<double>(x) / denomX) * 2.0 * M_PI - M_PI;
+            const double r = (static_cast<double>(y) / denomY) * maxRadius;
+            mappedX = cx + std::cos(theta) * r;
+            mappedY = cy + std::sin(theta) * r;
+        } else {
+            const double nx = (static_cast<double>(x) - cx) / maxRadius;
+            const double ny = (static_cast<double>(y) - cy) / maxRadius;
+            const double r = qBound(0.0, std::sqrt(nx * nx + ny * ny), 1.0);
+            const double theta = std::atan2(ny, nx);
+            mappedX = ((theta + M_PI) / (2.0 * M_PI)) * denomX;
+            mappedY = r * denomY;
         }
-    }
 
-    return result;
+        const int sx = static_cast<int>(std::round(x + blend * (mappedX - x)));
+        const int sy = static_cast<int>(std::round(y + blend * (mappedY - y)));
+        return src.pixel(sx, sy);
+    });
 }
 
 QImage VideoEffectProcessor::applyMotionTile(const QImage &input, int tilesX, int tilesY, bool mirrorEdges)
@@ -3741,10 +4238,9 @@ QImage VideoEffectProcessor::applyMotionTile(const QImage &input, int tilesX, in
     if (tx == 1 && ty == 1)
         return input;
 
-    QImage src = input.convertToFormat(QImage::Format_ARGB32);
+    const ArgbSource src(input);
     const int w = src.width();
     const int h = src.height();
-    QImage result(w, h, QImage::Format_ARGB32);
 
     auto tileCoord = [mirrorEdges](int pos, int size, int tiles) -> int {
         if (size <= 1)
@@ -3759,16 +4255,11 @@ QImage VideoEffectProcessor::applyMotionTile(const QImage &input, int tilesX, in
         return qBound(0, local, size - 1);
     };
 
-    for (int y = 0; y < h; ++y) {
-        QRgb *dstLine = reinterpret_cast<QRgb*>(result.scanLine(y));
-        const int sy = tileCoord(y, h, ty);
-        for (int x = 0; x < w; ++x) {
-            const int sx = tileCoord(x, w, tx);
-            dstLine[x] = sampleArgbPixel(src, sx, sy);
-        }
-    }
-
-    return result;
+    return generateArgb(w, h, [&](int x, int y) -> QRgb {
+    const int sy = tileCoord(y, h, ty);
+        const int sx = tileCoord(x, w, tx);
+        return src.pixel(sx, sy);
+    });
 }
 
 QImage VideoEffectProcessor::applyFilmGrain(const QImage &input, double amount,
@@ -3781,8 +4272,7 @@ QImage VideoEffectProcessor::applyFilmGrain(const QImage &input, double amount,
 
     const int grainSize = qBound(1, size, 4);
     const double chroma = qBound(0.0, colorAmount, 1.0);
-    QImage source = input.convertToFormat(QImage::Format_ARGB32);
-    QImage result = source.copy();
+    const ArgbSource source(input);
 
     // applyEffect has no frame timestamp. When per-frame seeding is enabled,
     // derive the seed from the decoded pixels so preview/export calls with the
@@ -3797,31 +4287,24 @@ QImage VideoEffectProcessor::applyFilmGrain(const QImage &input, double amount,
         return static_cast<double>(centered) / 32768.0;
     };
 
-    for (int y = 0; y < result.height(); ++y) {
-        const QRgb *srcLine = reinterpret_cast<const QRgb *>(source.constScanLine(y));
-        QRgb *dstLine = reinterpret_cast<QRgb *>(result.scanLine(y));
+    return mapArgb(source, [&](QRgb pixel, int x, int y) -> QRgb {
         const std::uint32_t cellY = static_cast<std::uint32_t>(y / grainSize);
-        for (int x = 0; x < result.width(); ++x) {
-            const std::uint32_t cellX = static_cast<std::uint32_t>(x / grainSize);
-            const std::uint32_t pixelSeed = grainHash(
-                frameSeed ^ (cellX * 0x9e3779b9u) ^ (cellY * 0x85ebca6bu));
-            const double lumaNoise = signedNoise(pixelSeed);
-            const double redNoise = signedNoise(grainHash(pixelSeed ^ 0xa511e9b3u));
-            const double greenNoise = signedNoise(grainHash(pixelSeed ^ 0x63d83595u));
-            const double blueNoise = signedNoise(grainHash(pixelSeed ^ 0xc2b2ae35u));
-            const double lumaWeight = 1.0 - chroma;
-            const QRgb pixel = srcLine[x];
-            const int r = clamp255d(qRed(pixel) + amplitude
-                                    * (lumaNoise * lumaWeight + redNoise * chroma));
-            const int g = clamp255d(qGreen(pixel) + amplitude
-                                    * (lumaNoise * lumaWeight + greenNoise * chroma));
-            const int b = clamp255d(qBlue(pixel) + amplitude
-                                    * (lumaNoise * lumaWeight + blueNoise * chroma));
-            dstLine[x] = qRgba(r, g, b, qAlpha(pixel));
-        }
-    }
-
-    return result;
+        const std::uint32_t cellX = static_cast<std::uint32_t>(x / grainSize);
+        const std::uint32_t pixelSeed = grainHash(
+            frameSeed ^ (cellX * 0x9e3779b9u) ^ (cellY * 0x85ebca6bu));
+        const double lumaNoise = signedNoise(pixelSeed);
+        const double redNoise = signedNoise(grainHash(pixelSeed ^ 0xa511e9b3u));
+        const double greenNoise = signedNoise(grainHash(pixelSeed ^ 0x63d83595u));
+        const double blueNoise = signedNoise(grainHash(pixelSeed ^ 0xc2b2ae35u));
+        const double lumaWeight = 1.0 - chroma;
+        const int r = clamp255d(qRed(pixel) + amplitude
+                                * (lumaNoise * lumaWeight + redNoise * chroma));
+        const int g = clamp255d(qGreen(pixel) + amplitude
+                                * (lumaNoise * lumaWeight + greenNoise * chroma));
+        const int b = clamp255d(qBlue(pixel) + amplitude
+                                * (lumaNoise * lumaWeight + blueNoise * chroma));
+        return qRgba(r, g, b, qAlpha(pixel));
+    });
 }
 
 QImage VideoEffectProcessor::applyCornerPinSimple(const QImage &input,
@@ -3833,29 +4316,23 @@ QImage VideoEffectProcessor::applyCornerPinSimple(const QImage &input,
     if (hTilt == 0.0 && vTilt == 0.0)
         return input;
 
-    QImage src = input.convertToFormat(QImage::Format_ARGB32);
+    const ArgbSource src(input);
     const int w = src.width();
     const int h = src.height();
-    QImage result(w, h, QImage::Format_ARGB32);
     const double cx = (w - 1) * 0.5;
     const double cy = (h - 1) * 0.5;
     const double halfW = qMax(0.5, (w - 1) * 0.5);
     const double halfH = qMax(0.5, (h - 1) * 0.5);
 
-    for (int y = 0; y < h; ++y) {
-        QRgb *dstLine = reinterpret_cast<QRgb*>(result.scanLine(y));
-        const double ny = (static_cast<double>(y) - cy) / halfH;
-        for (int x = 0; x < w; ++x) {
-            const double nx = (static_cast<double>(x) - cx) / halfW;
-            const double scaleX = qMax(0.25, 1.0 + hTilt * ny);
-            const double scaleY = qMax(0.25, 1.0 + vTilt * nx);
-            const int sx = static_cast<int>(std::round(cx + (x - cx) / scaleX));
-            const int sy = static_cast<int>(std::round(cy + (y - cy) / scaleY));
-            dstLine[x] = sampleArgbPixel(src, sx, sy);
-        }
-    }
-
-    return result;
+    return generateArgb(w, h, [&](int x, int y) -> QRgb {
+    const double ny = (static_cast<double>(y) - cy) / halfH;
+        const double nx = (static_cast<double>(x) - cx) / halfW;
+        const double scaleX = qMax(0.25, 1.0 + hTilt * ny);
+        const double scaleY = qMax(0.25, 1.0 + vTilt * nx);
+        const int sx = static_cast<int>(std::round(cx + (x - cx) / scaleX));
+        const int sy = static_cast<int>(std::round(cy + (y - cy) / scaleY));
+        return src.pixel(sx, sy);
+    });
 }
 
 namespace {
@@ -3910,7 +4387,11 @@ QImage VideoEffectProcessor::applyLensDistortion(const QImage &input,
     ++lensDistortionCalls;
     // US-1301: ARGB32 so the source alpha is resampled with RGB (same bilinear
     // weights). Outside the source: opaque black, or transparent for alpha media.
-    const QImage src = input.convertToFormat(QImage::Format_ARGB32);
+    // RGBA8888 は直接読み、出力の ARGB32 (little-endian で B,G,R,A) に合わせて byte を選ぶ。
+    static_assert(Q_BYTE_ORDER == Q_LITTLE_ENDIAN, "channel map assumes little-endian ARGB32");
+    const bool rgba = input.format() == QImage::Format_RGBA8888;
+    const QImage src = rgba ? input : input.convertToFormat(QImage::Format_ARGB32);
+    const int srcChannel[4] = {rgba ? 2 : 0, 1, rgba ? 0 : 2, 3};
     QImage out(src.size(), QImage::Format_ARGB32);
     out.fill(transparentEdgeFill ? Qt::transparent : Qt::black);
     const double shortSide = std::min(src.width(), src.height());
@@ -3918,8 +4399,7 @@ QImage VideoEffectProcessor::applyLensDistortion(const QImage &input,
     // Integer coordinates denote pixel centers. GLSL uses uv*size - 0.5.
     const double cx = (src.width() - 1) * 0.5 + centerX * shortSide;
     const double cy = (src.height() - 1) * 0.5 + centerY * shortSide;
-    for (int py = 0; py < out.height(); ++py) {
-        uchar *dst = out.scanLine(py);
+    parallelImageRows(out, [&](uchar *dst, int py) {
         for (int px = 0; px < out.width(); ++px) {
             const double x = (px - cx) / radius;
             const double y = (py - cy) / radius;
@@ -3938,12 +4418,13 @@ QImage VideoEffectProcessor::applyLensDistortion(const QImage &input,
             const uchar *a = src.constScanLine(y0);
             const uchar *b = src.constScanLine(y1);
             for (int ch = 0; ch < 4; ++ch) {
-                const double top = a[x0 * 4 + ch] * (1.0 - fx) + a[x1 * 4 + ch] * fx;
-                const double bottom = b[x0 * 4 + ch] * (1.0 - fx) + b[x1 * 4 + ch] * fx;
+                const int from = srcChannel[ch];
+                const double top = a[x0 * 4 + from] * (1.0 - fx) + a[x1 * 4 + from] * fx;
+                const double bottom = b[x0 * 4 + from] * (1.0 - fx) + b[x1 * 4 + from] * fx;
                 dst[px * 4 + ch] = static_cast<uchar>(clamp255d(top * (1.0 - fy) + bottom * fy));
             }
         }
-    }
+    });
     return out;
 }
 
@@ -4026,10 +4507,11 @@ QImage VideoEffectProcessor::applyLogToRec709(const QImage &input, const VideoEf
     };
     // CPU SSOT: VideoPlayer and tlrender both reach this through applyEffectStack.
     // Preserve alpha here without changing any other effect's format contract.
-    QImage result = input.convertToFormat(QImage::Format_ARGB32);
-    for (int y = 0; y < result.height(); ++y) {
-        auto *pixels = reinterpret_cast<QRgb *>(result.scanLine(y));
-        for (int x = 0; x < result.width(); ++x) {
+    QImage result = argb32Copy(input);
+    const int w = result.width();
+    parallelImageRows(result, [&](uchar *line, int) {
+        auto *pixels = reinterpret_cast<QRgb *>(line);
+        for (int x = 0; x < w; ++x) {
             const QRgb p = pixels[x];
             float r = decodeCameraLog(qRed(p) / 255.0f, camera) * exposure;
             float g = decodeCameraLog(qGreen(p) / 255.0f, camera) * exposure;
@@ -4037,7 +4519,7 @@ QImage VideoEffectProcessor::applyLogToRec709(const QImage &input, const VideoEf
             logToRec709Gamut(camera, r, g, b);
             pixels[x] = qRgba(encode(r), encode(g), encode(b), qAlpha(p));
         }
-    }
+    });
     return result;
 }
 
@@ -4110,16 +4592,16 @@ QImage VideoEffectProcessor::applyWarpRipple(const QImage &input, const VideoEff
     QImage result = WarpDistortion::applyRipple(input, config.center,
                                                config.amplitude, config.frequency);
     // Ripple's legacy signature has no radius. Restore the exterior exactly.
-    const QImage source = input.convertToFormat(QImage::Format_ARGB32);
-    for (int y = 0; y < result.height(); ++y) {
-        auto *row = reinterpret_cast<QRgb *>(result.scanLine(y));
-        const auto *original = reinterpret_cast<const QRgb *>(source.constScanLine(y));
-        for (int x = 0; x < result.width(); ++x) {
+    const ArgbSource source(input);
+    const int w = result.width();
+    parallelImageRows(result, [&](uchar *line, int y) {
+        auto *row = reinterpret_cast<QRgb *>(line);
+        for (int x = 0; x < w; ++x) {
             const double dx = x - config.center.x(), dy = y - config.center.y();
             if (dx * dx + dy * dy >= config.radius * config.radius)
-                row[x] = original[x];
+                row[x] = source.pixel(x, y);
         }
-    }
+    });
     return result;
 }
 
@@ -4156,3 +4638,267 @@ QImage VideoEffectProcessor::applyWarpPinch(const QImage &input, const VideoEffe
     ++g_warpInvocations;
     return WarpDistortion::applyPinch(input, config.center, config.radius, config.amount);
 }
+
+// ===== 行単位の並列実行 (videoeffect::parallelRows) =====
+// 引き継ぐ thread_local をすべて参照するため、それらの定義より後 (ファイル末尾) に置く。
+namespace videoeffect {
+namespace {
+
+std::atomic<int> g_workerCountOverride{0};
+thread_local bool t_inParallelRows = false;
+
+// globalInstance() とは独立した専用プール。終了時の join 待ちを避けるため破棄しない。
+QThreadPool &rowWorkerPool()
+{
+    static QThreadPool *const pool = new QThreadPool;
+    return *pool;
+}
+
+int effectiveWorkerCount()
+{
+    const int forced = g_workerCountOverride.load(std::memory_order_relaxed);
+    return forced > 0 ? forced : std::max(1, QThread::idealThreadCount());
+}
+
+// 呼び出し側スレッドの thread_local な挙動フラグ。ワーカーへ引き継ぐ。
+// このファイルに thread_local なフラグを足したら、ここにも加えること。
+struct BehaviorFlags {
+    bool colorwarperDisabled;
+    bool safeLeaveColor;
+    bool effectMaskOff;
+    bool keyers;
+    bool flip;
+    bool lensDistortion;
+    bool transparentEdge;
+    bool logToRec709;
+    bool warp;
+};
+
+BehaviorFlags currentFlags()
+{
+    BehaviorFlags flags;
+    flags.colorwarperDisabled = colorwarper::disabledForTest;
+    flags.safeLeaveColor = ::safeLeaveColorEnabled;
+    flags.effectMaskOff = ::effectMaskDisabled;
+    flags.keyers = ::keyersEnabledForTesting;
+    flags.flip = ::flipEnabledForTesting;
+    flags.lensDistortion = ::lensDistortionEnabled;
+    flags.transparentEdge = ::transparentEdgeFill;
+    flags.logToRec709 = ::logToRec709Enabled;
+    flags.warp = ::g_warpEnabled;
+    return flags;
+}
+
+void installFlags(const BehaviorFlags &flags)
+{
+    colorwarper::disabledForTest = flags.colorwarperDisabled;
+    ::safeLeaveColorEnabled = flags.safeLeaveColor;
+    ::effectMaskDisabled = flags.effectMaskOff;
+    ::keyersEnabledForTesting = flags.keyers;
+    ::flipEnabledForTesting = flags.flip;
+    ::lensDistortionEnabled = flags.lensDistortion;
+    ::transparentEdgeFill = flags.transparentEdge;
+    ::logToRec709Enabled = flags.logToRec709;
+    ::g_warpEnabled = flags.warp;
+}
+
+// thread_local な呼び出し回数カウンタ。ワーカー上の増分は呼び出し側へ合算し、
+// 呼び出し側から見える回数を逐次実行と同じにする。
+constexpr int kCounterCount = 8;
+
+void readCounters(int (&out)[kCounterCount])
+{
+    out[0] = colorwarper::callsForTest;
+    out[1] = ::safeLeaveColorCalls;
+    out[2] = ::effectMaskCalls;
+    out[3] = ::keyersCallsForTesting;
+    out[4] = ::flipCallsForTesting;
+    out[5] = ::lensDistortionCalls;
+    out[6] = ::logToRec709Calls;
+    out[7] = ::g_warpInvocations;
+}
+
+void writeCounters(const int (&in)[kCounterCount])
+{
+    colorwarper::callsForTest = in[0];
+    ::safeLeaveColorCalls = in[1];
+    ::effectMaskCalls = in[2];
+    ::keyersCallsForTesting = in[3];
+    ::flipCallsForTesting = in[4];
+    ::lensDistortionCalls = in[5];
+    ::logToRec709Calls = in[6];
+    ::g_warpInvocations = in[7];
+}
+
+struct RowJob {
+    const std::function<void(int, int)> *fn = nullptr;
+    BehaviorFlags flags{};
+    std::mutex mutex;
+    std::condition_variable done;
+    int pending = 0;
+    long long counterDelta[kCounterCount] = {};
+    std::exception_ptr error;
+};
+
+// 呼び出し側スレッドで自分の担当チャンクを実行する間、入れ子呼び出しを逐次にする。
+class InsideScope {
+public:
+    InsideScope() : m_previous(t_inParallelRows) { t_inParallelRows = true; }
+    ~InsideScope() { t_inParallelRows = m_previous; }
+    InsideScope(const InsideScope &) = delete;
+    InsideScope &operator=(const InsideScope &) = delete;
+
+private:
+    bool m_previous;
+};
+
+// ワーカー上でタスクを実行する間だけ呼び出し側のフラグを入れ、終了時にワーカー自身の値へ戻す。
+class WorkerStateScope {
+public:
+    explicit WorkerStateScope(const BehaviorFlags &flags)
+        : m_flags(currentFlags()), m_inside(t_inParallelRows)
+    {
+        readCounters(m_counters);
+        installFlags(flags);
+        t_inParallelRows = true;
+    }
+    ~WorkerStateScope()
+    {
+        writeCounters(m_counters);
+        installFlags(m_flags);
+        t_inParallelRows = m_inside;
+    }
+    WorkerStateScope(const WorkerStateScope &) = delete;
+    WorkerStateScope &operator=(const WorkerStateScope &) = delete;
+
+    void addCounterDelta(long long (&delta)[kCounterCount]) const
+    {
+        int now[kCounterCount];
+        readCounters(now);
+        for (int i = 0; i < kCounterCount; ++i)
+            delta[i] += static_cast<long long>(now[i]) - m_counters[i];
+    }
+
+private:
+    BehaviorFlags m_flags;
+    bool m_inside;
+    int m_counters[kCounterCount];
+};
+
+void runWorkerChunk(RowJob &job, int yStart, int yEnd)
+{
+    long long delta[kCounterCount] = {};
+    std::exception_ptr error;
+    {
+        WorkerStateScope scope(job.flags);
+        try {
+            (*job.fn)(yStart, yEnd);
+        } catch (...) {
+            error = std::current_exception();
+        }
+        scope.addCounterDelta(delta);
+    }
+    // 待機側は pending == 0 を見てから job を破棄するので、通知はロック内で行う。
+    std::lock_guard<std::mutex> lock(job.mutex);
+    for (int i = 0; i < kCounterCount; ++i)
+        job.counterDelta[i] += delta[i];
+    if (error && !job.error)
+        job.error = error;
+    if (--job.pending == 0)
+        job.done.notify_all();
+}
+
+} // namespace
+
+void setWorkerThreadCountForTest(int count)
+{
+    g_workerCountOverride.store(std::max(0, count), std::memory_order_relaxed);
+}
+
+int workerThreadCountForTest()
+{
+    return effectiveWorkerCount();
+}
+
+void parallelRows(int height, int grain, const std::function<void(int yStart, int yEnd)> &fn)
+{
+    if (height <= 0)
+        return;
+    grain = std::max(1, grain);
+    const int workers = effectiveWorkerCount();
+    // 入れ子 (呼び出し側の担当チャンク内・ワーカー内) は逐次。プールのタスクが別タスクを
+    // 待つことはないので、プールが埋まっていてもデッドロックしない。
+    if (t_inParallelRows || workers <= 1 || height <= grain) {
+        // 逐次経路でも入れ子フラグを立てる。外側が逐次でロックを保持したまま内側を呼んでも、
+        // 内側は逐次になりプールのタスクがそのロックを待ってデッドロックすることはない。
+        InsideScope inside;
+        fn(0, height);
+        return;
+    }
+    // チャンクは grain 行以上・最大 workers 個。チャンク i は参加者 i に固定で割り当てる
+    // (呼び出し側 = 0、プールのタスク = 1..chunks-1)。各参加者が必ず 1 チャンクを受け持つ。
+    const int chunks = std::min(workers, height / grain);
+    if (chunks <= 1) {
+        InsideScope inside;
+        fn(0, height);
+        return;
+    }
+    auto chunkStart = [height, chunks](int index) {
+        return static_cast<int>(static_cast<long long>(height) * index / chunks);
+    };
+
+    QThreadPool &pool = rowWorkerPool();
+    {
+        static std::mutex growMutex;
+        std::lock_guard<std::mutex> lock(growMutex);
+        if (pool.maxThreadCount() < chunks - 1)
+            pool.setMaxThreadCount(chunks - 1);
+    }
+
+    RowJob job;
+    job.fn = &fn;
+    job.flags = currentFlags();
+    job.pending = chunks - 1;
+    int dispatched = 0;
+    try {
+        for (int i = 1; i < chunks; ++i) {
+            RowJob *const jobPtr = &job;
+            const int yStart = chunkStart(i);
+            const int yEnd = chunkStart(i + 1);
+            pool.start([jobPtr, yStart, yEnd] { runWorkerChunk(*jobPtr, yStart, yEnd); });
+            ++dispatched;
+        }
+    } catch (...) {
+        // 投入できなかった分は待たない (例外は呼び出し側へ再送出する)。
+        std::lock_guard<std::mutex> lock(job.mutex);
+        job.pending -= (chunks - 1) - dispatched;
+        if (!job.error)
+            job.error = std::current_exception();
+    }
+
+    std::exception_ptr callerError;
+    {
+        InsideScope inside;
+        try {
+            fn(chunkStart(0), chunkStart(1));
+        } catch (...) {
+            callerError = std::current_exception();
+        }
+    }
+
+    std::unique_lock<std::mutex> lock(job.mutex);
+    job.done.wait(lock, [&job] { return job.pending == 0; });
+    int counters[kCounterCount];
+    readCounters(counters);
+    for (int i = 0; i < kCounterCount; ++i) {
+        const long long sum = static_cast<long long>(counters[i]) + job.counterDelta[i];
+        counters[i] = static_cast<int>(std::clamp<long long>(sum, 0, INT_MAX));
+    }
+    writeCounters(counters);
+    if (callerError)
+        std::rethrow_exception(callerError);
+    if (job.error)
+        std::rethrow_exception(job.error);
+}
+
+} // namespace videoeffect

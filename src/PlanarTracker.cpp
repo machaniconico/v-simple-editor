@@ -1,4 +1,5 @@
 #include "PlanarTracker.h"
+#include "VideoEffect.h"    // videoeffect::parallelRows
 
 #include <QJsonArray>
 #include <QJsonObject>
@@ -7,10 +8,14 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <cfenv>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <limits>
+#include <new>
 #include <numeric>
 #include <utility>
 #include <vector>
@@ -879,6 +884,192 @@ bool runSelfTest()
 
 namespace planar {
 
+namespace {
+
+// Gives the current thread the given rounding mode for one scope and puts its
+// own back afterwards. A negative mode leaves the thread untouched.
+class ScopedRoundingMode
+{
+public:
+    explicit ScopedRoundingMode(int mode)
+    {
+        if (mode < 0)
+            return;
+        const int current = std::fegetround();
+        if (current != mode) {
+            m_previous = current;
+            std::fesetround(mode);
+        }
+    }
+    ~ScopedRoundingMode()
+    {
+        if (m_previous >= 0)
+            std::fesetround(m_previous);
+    }
+    ScopedRoundingMode(const ScopedRoundingMode &) = delete;
+    ScopedRoundingMode &operator=(const ScopedRoundingMode &) = delete;
+
+private:
+    int m_previous = -1;
+};
+
+// Runs fn(start, end) over [0, count). Pool workers do not take over the
+// caller's rounding mode, so for floating-point work each chunk adopts it. If
+// it cannot be read, such work stays on the calling thread.
+template <typename Fn>
+void runRowsSafe(int count, int grain, bool usesFloat, const Fn &fn)
+{
+    if (count <= 0)
+        return;
+    const int callerRound = usesFloat ? std::fegetround() : -1;
+    if (usesFloat && callerRound < 0) {
+        fn(0, count);
+        return;
+    }
+
+    // parallelRows hands out contiguous chunks in order and, if handing one out
+    // fails, waits for those already started before rethrowing. So everything
+    // below doneEnd has run; only the remainder is run again here.
+    std::atomic<int> doneEnd{0};
+    try {
+        videoeffect::parallelRows(count, grain, [&fn, &doneEnd, callerRound](int start, int end) {
+            const ScopedRoundingMode rounding(callerRound);
+            fn(start, end);
+            int seen = doneEnd.load();
+            while (seen < end && !doneEnd.compare_exchange_weak(seen, end)) {
+            }
+        });
+    } catch (const std::bad_alloc &) {
+        const int done = doneEnd.load();
+        if (done < count)
+            fn(done, count);
+    }
+}
+
+// Read view returning the same values as QImage::pixel(). ARGB32 is read
+// straight from the scanlines; other formats go through pixel(), because a
+// format conversion does not round identically for all of them.
+class PixelReader
+{
+public:
+    explicit PixelReader(const QImage &image)
+        : m_image(image)
+        , m_bits(image.format() == QImage::Format_ARGB32 ? image.constBits() : nullptr)
+        , m_stride(image.bytesPerLine())
+        , m_width(image.width())
+        , m_height(image.height())
+    {
+    }
+
+    int width() const { return m_width; }
+    int height() const { return m_height; }
+
+    // y must be inside the image. Returns nullptr for non-ARGB32 images.
+    const QRgb *row(int y) const
+    {
+        return m_bits ? reinterpret_cast<const QRgb *>(m_bits + static_cast<qsizetype>(y) * m_stride)
+                      : nullptr;
+    }
+
+    // (x, y) must be inside the image and line must be row(y).
+    QRgb at(const QRgb *line, int x, int y) const { return line ? line[x] : m_image.pixel(x, y); }
+
+private:
+    const QImage &m_image;
+    const uchar *m_bits;
+    qsizetype m_stride;
+    int m_width;
+    int m_height;
+};
+
+// std::round() to int. Fails for NaN, infinity and values outside int32.
+bool roundToPixel(double v, int &out)
+{
+    if (!std::isfinite(v))
+        return false;
+    const double r = std::round(v);
+    if (r < static_cast<double>(std::numeric_limits<int>::min()) || r >= 2147483648.0)
+        return false;
+    out = static_cast<int>(r);
+    return true;
+}
+
+// Left or top edge of a patch centred on v, in int64 so that adding offsets
+// cannot overflow. A coordinate that roundToPixel() rejects puts the patch
+// outside every image.
+std::int64_t patchOrigin(double v, int half)
+{
+    int centre = std::numeric_limits<int>::min();
+    roundToPixel(v, centre); // left unchanged on failure
+    return static_cast<std::int64_t>(centre) - half;
+}
+
+constexpr double kMaxPatchDim = 4096.0;
+constexpr double kMaxSearchRadius = 4096.0;
+
+// Patch edge length in pixels, or 0 if size describes no patch.
+int safePatchDim(double size)
+{
+    if (!std::isfinite(size) || size < 1.0)
+        return 0;
+    return static_cast<int>(std::min(size, kMaxPatchDim));
+}
+
+// qGray() of every patch pixel, row by row. Empty if it cannot be allocated.
+std::vector<std::uint8_t> patchGray(const QImage &patch)
+{
+    const PixelReader reader(patch);
+    const int w = reader.width();
+    const int h = reader.height();
+    std::vector<std::uint8_t> gray;
+    try {
+        gray.resize(static_cast<std::size_t>(w) * static_cast<std::size_t>(h));
+    } catch (const std::bad_alloc &) {
+        return {};
+    }
+    std::size_t index = 0;
+    for (int y = 0; y < h; ++y) {
+        const QRgb *line = reader.row(y);
+        for (int x = 0; x < w; ++x)
+            gray[index++] = static_cast<std::uint8_t>(qGray(reader.at(line, x, y)));
+    }
+    return gray;
+}
+
+// SAD between the template and the source area starting at (left, top). Pixels
+// outside the source count as 0. gray is patchGray(templatePatch); if it is
+// empty the template is read directly.
+std::int64_t patchSAD(const PixelReader &source, const QImage &templatePatch,
+                      const std::vector<std::uint8_t> &gray,
+                      std::int64_t left, std::int64_t top)
+{
+    const PixelReader patch(templatePatch);
+    const int patchW = patch.width();
+    const int patchH = patch.height();
+    const bool cached = !gray.empty();
+
+    std::int64_t sad = 0;
+    std::size_t index = 0;
+    for (int py = 0; py < patchH; ++py) {
+        const std::int64_t sy = top + py;
+        const bool rowInside = sy >= 0 && sy < source.height();
+        const QRgb *line = rowInside ? source.row(static_cast<int>(sy)) : nullptr;
+        const QRgb *patchLine = cached ? nullptr : patch.row(py);
+        for (int px = 0; px < patchW; ++px, ++index) {
+            const std::int64_t sx = left + px;
+            QRgb srcPx = 0;
+            if (rowInside && sx >= 0 && sx < source.width())
+                srcPx = source.at(line, static_cast<int>(sx), static_cast<int>(sy));
+            const int reference = cached ? static_cast<int>(gray[index])
+                                         : qGray(patch.at(patchLine, px, py));
+            sad += std::abs(qGray(srcPx) - reference);
+        }
+    }
+    return sad;
+}
+
+} // namespace
+
 // ---------------------------------------------------------------------------
 // CornerSet
 // ---------------------------------------------------------------------------
@@ -888,8 +1079,19 @@ static double cross2D(const QPointF& o, const QPointF& a, const QPointF& b)
     return (a.x() - o.x()) * (b.y() - o.y()) - (a.y() - o.y()) * (b.x() - o.x());
 }
 
+static bool hasFiniteCorners(const CornerSet& cs)
+{
+    for (const QPointF& p : {cs.tl, cs.tr, cs.br, cs.bl}) {
+        if (!std::isfinite(p.x()) || !std::isfinite(p.y()))
+            return false;
+    }
+    return true;
+}
+
 bool CornerSet::isValid() const
 {
+    if (!hasFiniteCorners(*this))
+        return false;
     if (tl == tr && tr == br && br == bl)
         return false;
 
@@ -1049,57 +1251,72 @@ QImage warpImage(const QImage& source, const Homography& h, const QSize& outSize
     if (!invert3x3(h.m, inv))
         std::copy(h.m, h.m + 9, inv);
 
-    const QImage src = source.convertToFormat(QImage::Format_ARGB32);
+    const QImage src = source.format() == QImage::Format_ARGB32
+        ? source
+        : source.convertToFormat(QImage::Format_ARGB32);
     QImage out(outSize, QImage::Format_ARGB32);
-    out.fill(Qt::transparent);
 
     const int srcW = src.width();
     const int srcH = src.height();
     const int outW = outSize.width();
     const int outH = outSize.height();
 
-    for (int oy = 0; oy < outH; ++oy) {
-        QRgb* outLine = reinterpret_cast<QRgb*>(out.scanLine(oy));
-        for (int ox = 0; ox < outW; ++ox) {
-            const double fx = static_cast<double>(ox);
-            const double fy = static_cast<double>(oy);
-            const double w  = inv[6] * fx + inv[7] * fy + inv[8];
-            if (std::abs(w) < 1e-10) {
-                outLine[ox] = 0;
-                continue;
+    if (src.isNull() || out.isNull() || srcW <= 0 || srcH <= 0 || outW <= 0 || outH <= 0)
+        return QImage();
+    out.fill(Qt::transparent);
+
+    const uchar* srcBits = src.constBits();
+    const qsizetype srcStride = src.bytesPerLine();
+    uchar* outBits = out.bits();
+    const qsizetype outStride = out.bytesPerLine();
+
+    runRowsSafe(outH, 16, true, [=](int yStart, int yEnd) {
+        for (int oy = yStart; oy < yEnd; ++oy) {
+            QRgb* outLine = reinterpret_cast<QRgb*>(outBits + static_cast<qsizetype>(oy) * outStride);
+            for (int ox = 0; ox < outW; ++ox) {
+                const double fx = static_cast<double>(ox);
+                const double fy = static_cast<double>(oy);
+                const double w  = inv[6] * fx + inv[7] * fy + inv[8];
+                if (std::abs(w) < 1e-10) {
+                    outLine[ox] = 0;
+                    continue;
+                }
+                const double sx = (inv[0] * fx + inv[1] * fy + inv[2]) / w;
+                const double sy = (inv[3] * fx + inv[4] * fy + inv[5]) / w;
+
+                // Written as a negated conjunction so that NaN is rejected too.
+                if (!(sx >= 0.0 && sy >= 0.0 && sx <= static_cast<double>(srcW - 1) && sy <= static_cast<double>(srcH - 1))) {
+                    outLine[ox] = 0;
+                    continue;
+                }
+
+                const int x0 = static_cast<int>(std::floor(sx));
+                const int y0 = static_cast<int>(std::floor(sy));
+                const int x1 = std::min(x0 + 1, srcW - 1);
+                const int y1 = std::min(y0 + 1, srcH - 1);
+                const double fx2 = sx - static_cast<double>(x0);
+                const double fy2 = sy - static_cast<double>(y0);
+
+                const QRgb* row0 = reinterpret_cast<const QRgb*>(srcBits + static_cast<qsizetype>(y0) * srcStride);
+                const QRgb* row1 = reinterpret_cast<const QRgb*>(srcBits + static_cast<qsizetype>(y1) * srcStride);
+                const QRgb p00 = row0[x0];
+                const QRgb p10 = row0[x1];
+                const QRgb p01 = row1[x0];
+                const QRgb p11 = row1[x1];
+
+                const auto lerp = [](double a, double b2, double t) { return a + (b2 - a) * t; };
+                const double r  = lerp(lerp(qRed(p00),   qRed(p10),   fx2), lerp(qRed(p01),   qRed(p11),   fx2), fy2);
+                const double g  = lerp(lerp(qGreen(p00), qGreen(p10), fx2), lerp(qGreen(p01), qGreen(p11), fx2), fy2);
+                const double bl = lerp(lerp(qBlue(p00),  qBlue(p10),  fx2), lerp(qBlue(p01),  qBlue(p11),  fx2), fy2);
+                const double a  = lerp(lerp(qAlpha(p00), qAlpha(p10), fx2), lerp(qAlpha(p01), qAlpha(p11), fx2), fy2);
+
+                outLine[ox] = qRgba(static_cast<int>(r + 0.5),
+                                     static_cast<int>(g + 0.5),
+                                     static_cast<int>(bl + 0.5),
+                                     static_cast<int>(a + 0.5));
             }
-            const double sx = (inv[0] * fx + inv[1] * fy + inv[2]) / w;
-            const double sy = (inv[3] * fx + inv[4] * fy + inv[5]) / w;
-
-            if (sx < 0.0 || sy < 0.0 || sx > static_cast<double>(srcW - 1) || sy > static_cast<double>(srcH - 1)) {
-                outLine[ox] = 0;
-                continue;
-            }
-
-            const int x0 = static_cast<int>(std::floor(sx));
-            const int y0 = static_cast<int>(std::floor(sy));
-            const int x1 = std::min(x0 + 1, srcW - 1);
-            const int y1 = std::min(y0 + 1, srcH - 1);
-            const double fx2 = sx - static_cast<double>(x0);
-            const double fy2 = sy - static_cast<double>(y0);
-
-            const QRgb p00 = src.pixel(x0, y0);
-            const QRgb p10 = src.pixel(x1, y0);
-            const QRgb p01 = src.pixel(x0, y1);
-            const QRgb p11 = src.pixel(x1, y1);
-
-            const auto lerp = [](double a, double b2, double t) { return a + (b2 - a) * t; };
-            const double r  = lerp(lerp(qRed(p00),   qRed(p10),   fx2), lerp(qRed(p01),   qRed(p11),   fx2), fy2);
-            const double g  = lerp(lerp(qGreen(p00), qGreen(p10), fx2), lerp(qGreen(p01), qGreen(p11), fx2), fy2);
-            const double bl = lerp(lerp(qBlue(p00),  qBlue(p10),  fx2), lerp(qBlue(p01),  qBlue(p11),  fx2), fy2);
-            const double a  = lerp(lerp(qAlpha(p00), qAlpha(p10), fx2), lerp(qAlpha(p01), qAlpha(p11), fx2), fy2);
-
-            outLine[ox] = qRgba(static_cast<int>(r + 0.5),
-                                 static_cast<int>(g + 0.5),
-                                 static_cast<int>(bl + 0.5),
-                                 static_cast<int>(a + 0.5));
         }
-    }
+    });
     return out;
 }
 
@@ -1130,21 +1347,35 @@ void Tracker::reset()
 
 QImage Tracker::extractPatch(const QImage& image, const QPointF& center, double size) const
 {
-    const int half = static_cast<int>(size / 2.0);
-    const int patchW = static_cast<int>(size);
-    const int patchH = static_cast<int>(size);
-    const int cx = static_cast<int>(std::round(center.x()));
-    const int cy = static_cast<int>(std::round(center.y()));
+    const int patchW = safePatchDim(size);
+    const int patchH = patchW;
+    const int half = patchW / 2;
+    if (patchW <= 0 || patchH <= 0)
+        return QImage();
 
     QImage patch(patchW, patchH, QImage::Format_ARGB32);
+    if (patch.isNull())
+        return patch;
     patch.fill(Qt::black);
+    if (image.isNull())
+        return patch;   // a null source still yields an all-black patch
+
+    const PixelReader source(image);
+    const std::int64_t left = patchOrigin(center.x(), half);
+    const std::int64_t top = patchOrigin(center.y(), half);
+    uchar* patchBits = patch.bits();
+    const qsizetype patchStride = patch.bytesPerLine();
 
     for (int py = 0; py < patchH; ++py) {
+        const std::int64_t sy = top + py;
+        if (sy < 0 || sy >= source.height())
+            continue;
+        const QRgb* srcLine = source.row(static_cast<int>(sy));
+        QRgb* patchLine = reinterpret_cast<QRgb*>(patchBits + static_cast<qsizetype>(py) * patchStride);
         for (int px = 0; px < patchW; ++px) {
-            const int sx = cx - half + px;
-            const int sy = cy - half + py;
-            if (sx >= 0 && sx < image.width() && sy >= 0 && sy < image.height())
-                patch.setPixel(px, py, image.pixel(sx, sy));
+            const std::int64_t sx = left + px;
+            if (sx >= 0 && sx < source.width())
+                patchLine[px] = source.at(srcLine, static_cast<int>(sx), static_cast<int>(sy));
         }
     }
     return patch;
@@ -1152,12 +1383,29 @@ QImage Tracker::extractPatch(const QImage& image, const QPointF& center, double 
 
 void Tracker::setReferenceFrame(const QImage& frame, const CornerSet& corners)
 {
+    // A null frame or invalid corners give no usable template: stay
+    // uninitialized so trackNextFrame cannot report full confidence on it.
+    if (frame.isNull() || !corners.isValid()) {
+        reset();
+        return;
+    }
     m_refFrame = frame.convertToFormat(QImage::Format_ARGB32);
+    if (m_refFrame.isNull()) {
+        reset();
+        return;
+    }
     m_lastCorners = corners;
 
     const QPointF cornerPts[4] = {corners.tl, corners.tr, corners.br, corners.bl};
-    for (int i = 0; i < 4; ++i)
+    for (int i = 0; i < 4; ++i) {
         m_patches[i] = extractPatch(m_refFrame, cornerPts[i], m_params.patchSizePx);
+        // A non-positive patch size or allocation failure yields a null patch:
+        // stay uninitialized.
+        if (m_patches[i].isNull()) {
+            reset();
+            return;
+        }
+    }
 
     m_initialized = true;
 }
@@ -1165,34 +1413,41 @@ void Tracker::setReferenceFrame(const QImage& frame, const CornerSet& corners)
 QPointF Tracker::refinePoint(const QImage& source, const QPointF& current,
                               const QImage& templatePatch) const
 {
-    const int radius = static_cast<int>(m_params.searchRadiusPx);
     const int patchW = templatePatch.width();
     const int patchH = templatePatch.height();
+    int baseCx = 0;
+    int baseCy = 0;
+    if (templatePatch.isNull() || patchW <= 0 || patchH <= 0 || source.isNull()
+        || !roundToPixel(current.x(), baseCx) || !roundToPixel(current.y(), baseCy))
+        return current;
+
+    const double requested = m_params.searchRadiusPx;
+    const int radius = (std::isfinite(requested) && requested > 0.0)
+        ? static_cast<int>(std::min(requested, kMaxSearchRadius))
+        : 0;
     const int halfW = patchW / 2;
     const int halfH = patchH / 2;
 
-    double bestSAD = std::numeric_limits<double>::max();
+    const std::vector<std::uint8_t> gray = patchGray(templatePatch);
+    const PixelReader reader(source);
+
+    std::int64_t bestSAD = std::numeric_limits<std::int64_t>::max();
     int bestDx = 0;
     int bestDy = 0;
 
     for (int dy = -radius; dy <= radius; ++dy) {
         for (int dx = -radius; dx <= radius; ++dx) {
-            const int cx = static_cast<int>(std::round(current.x())) + dx;
-            const int cy = static_cast<int>(std::round(current.y())) + dy;
-
-            double sad = 0.0;
-            for (int py = 0; py < patchH; ++py) {
-                for (int px = 0; px < patchW; ++px) {
-                    const int sx = cx - halfW + px;
-                    const int sy = cy - halfH + py;
-                    QRgb srcPx = 0;
-                    if (sx >= 0 && sx < source.width() && sy >= 0 && sy < source.height())
-                        srcPx = source.pixel(sx, sy);
-                    const QRgb tmplPx = templatePatch.pixel(px, py);
-                    sad += std::abs(qGray(srcPx) - qGray(tmplPx));
-                }
-            }
-            if (sad < bestSAD) {
+            const std::int64_t sad = patchSAD(reader, templatePatch, gray,
+                                              static_cast<std::int64_t>(baseCx) + dx - halfW,
+                                              static_cast<std::int64_t>(baseCy) + dy - halfH);
+            // Equal SAD (e.g. flat / identical frames): prefer the smallest
+            // displacement so ties resolve to (0, 0) instead of (-r, -r).
+            const bool better = sad < bestSAD
+                || (sad == bestSAD
+                    && static_cast<std::int64_t>(dx) * dx + static_cast<std::int64_t>(dy) * dy
+                       < static_cast<std::int64_t>(bestDx) * bestDx
+                         + static_cast<std::int64_t>(bestDy) * bestDy);
+            if (better) {
                 bestSAD = sad;
                 bestDx = dx;
                 bestDy = dy;
@@ -1210,10 +1465,19 @@ Frame Tracker::trackNextFrame(const QImage& nextFrame, int frameIndex, qint64 ti
     result.corners = m_lastCorners;
     result.confidence = 0.0;
 
-    if (!m_initialized)
+    if (!m_initialized || nextFrame.isNull() || !hasFiniteCorners(m_lastCorners))
         return result;
+    for (const QImage& patch : m_patches) {
+        if (patch.isNull())
+            return result;
+    }
 
-    const QImage frame = nextFrame.convertToFormat(QImage::Format_ARGB32);
+    const QImage frame = nextFrame.format() == QImage::Format_ARGB32
+        ? nextFrame
+        : nextFrame.convertToFormat(QImage::Format_ARGB32);
+    if (frame.isNull())
+        return result;
+    const PixelReader reader(frame);
 
     const QPointF* oldPts[4] = {
         &m_lastCorners.tl, &m_lastCorners.tr, &m_lastCorners.br, &m_lastCorners.bl
@@ -1221,7 +1485,7 @@ Frame Tracker::trackNextFrame(const QImage& nextFrame, int frameIndex, qint64 ti
 
     QPointF newPts[4];
     double totalSAD = 0.0;
-    const int patchPixels = static_cast<int>(m_params.patchSizePx * m_params.patchSizePx);
+    std::int64_t totalPixels = 0;
 
     for (int i = 0; i < 4; ++i) {
         const QPointF candidate = refinePoint(frame, *oldPts[i], m_patches[i]);
@@ -1232,23 +1496,13 @@ Frame Tracker::trackNextFrame(const QImage& nextFrame, int frameIndex, qint64 ti
             oldPts[i]->y() + alpha * (candidate.y() - oldPts[i]->y())
         );
 
-        const int halfW = static_cast<int>(m_params.patchSizePx) / 2;
-        const int halfH = static_cast<int>(m_params.patchSizePx) / 2;
         const int patchW = m_patches[i].width();
         const int patchH = m_patches[i].height();
-        double sad = 0.0;
-        for (int py = 0; py < patchH; ++py) {
-            for (int px = 0; px < patchW; ++px) {
-                const int sx = static_cast<int>(std::round(newPts[i].x())) - halfW + px;
-                const int sy = static_cast<int>(std::round(newPts[i].y())) - halfH + py;
-                QRgb srcPx = 0;
-                if (sx >= 0 && sx < frame.width() && sy >= 0 && sy < frame.height())
-                    srcPx = frame.pixel(sx, sy);
-                const QRgb tmplPx = m_patches[i].pixel(px, py);
-                sad += std::abs(qGray(srcPx) - qGray(tmplPx));
-            }
-        }
-        totalSAD += sad;
+        const std::int64_t sad = patchSAD(reader, m_patches[i], patchGray(m_patches[i]),
+                                          patchOrigin(newPts[i].x(), patchW / 2),
+                                          patchOrigin(newPts[i].y(), patchH / 2));
+        totalSAD += static_cast<double>(sad);
+        totalPixels += static_cast<std::int64_t>(patchW) * patchH;
     }
 
     CornerSet newCorners;
@@ -1258,8 +1512,8 @@ Frame Tracker::trackNextFrame(const QImage& nextFrame, int frameIndex, qint64 ti
     newCorners.bl = newPts[3];
 
     const double validFactor = newCorners.isValid() ? 1.0 : 0.5;
-    const double avgSADPerPixel = (patchPixels > 0)
-        ? (totalSAD / (4.0 * static_cast<double>(patchPixels) * 255.0))
+    const double avgSADPerPixel = (totalPixels > 0)
+        ? (totalSAD / (static_cast<double>(totalPixels) * 255.0))
         : 1.0;
     const double conf = std::max(0.0, std::min(1.0, (1.0 - avgSADPerPixel) * validFactor));
 
@@ -1287,6 +1541,10 @@ QList<Frame> Tracker::trackSequence(const QList<QImage>& frames,
         : static_cast<int>(frames.size());
 
     setReferenceFrame(frames[0], initialCorners);
+    // Reference setup failed (null frame, conversion failure, ...): there is
+    // nothing to track against, so never report a confident first frame.
+    if (!m_initialized)
+        return results;
 
     Frame refFrame;
     refFrame.frameIndex = 0;
