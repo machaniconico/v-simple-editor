@@ -71,7 +71,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 # ── optional build ────────────────────────────────────────────────────────────
 if [[ "${REALFOOTAGE_BUILD:-0}" == "1" ]]; then
     echo "[REALFOOTAGE_PARITY] INFO: REALFOOTAGE_BUILD=1 — building..."
-    cmd.exe /c "cd /d \"$(wslpath -w "$REPO_ROOT")\" && cmake.exe --build build_win --config Release"
+    winbuild -C "$REPO_ROOT" -- cmake --build build_win --config Release
 fi
 
 # ── locate Windows binary (WSL → Windows path) ───────────────────────────────
