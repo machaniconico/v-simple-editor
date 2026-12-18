@@ -5,12 +5,13 @@ UndoManager::UndoManager(QObject *parent)
 {
 }
 
-void UndoManager::saveState(const TimelineState &state, const QString &description)
+void UndoManager::saveState(const TimelineState &state, const QString &description,
+                            const QVector<Marker> &addedMarkers)
 {
     const bool wasClean = isClean();
     m_redoStack.clear();
     const quint64 id = ++m_saveSerial;
-    m_undoStack.push({state, description, id});
+    m_undoStack.push({state, description, id, addedMarkers});
     if (m_undoStack.size() > MAX_UNDO)
         m_undoStack.removeFirst();
     emit stateChanged();
@@ -24,6 +25,8 @@ TimelineState UndoManager::undo()
     if (!canUndo()) return m_undoStack.top().state;
     const bool wasClean = isClean();
     m_redoStack.push(m_undoStack.pop());
+    if (!m_redoStack.top().addedMarkers.isEmpty())
+        emit undoAddedMarkers(m_redoStack.top().addedMarkers);
     emit stateChanged();
     emit historyChanged();
     if (isClean() != wasClean)
@@ -36,6 +39,8 @@ TimelineState UndoManager::redo()
     if (!canRedo()) return m_undoStack.top().state;
     const bool wasClean = isClean();
     m_undoStack.push(m_redoStack.pop());
+    if (!m_undoStack.top().addedMarkers.isEmpty())
+        emit redoAddedMarkers(m_undoStack.top().addedMarkers);
     emit stateChanged();
     emit historyChanged();
     if (isClean() != wasClean)
@@ -104,6 +109,14 @@ void UndoManager::clear()
     emit historyChanged();
     if (isClean() != wasClean)
         emit cleanChanged();
+}
+
+void UndoManager::clearAddedMarkers()
+{
+    for (Entry &entry : m_undoStack)
+        entry.addedMarkers.clear();
+    for (Entry &entry : m_redoStack)
+        entry.addedMarkers.clear();
 }
 
 void UndoManager::markClean()

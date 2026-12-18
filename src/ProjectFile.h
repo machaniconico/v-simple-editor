@@ -263,7 +263,7 @@ struct ProjectData {
     trackfx::Chain masterFx;
     CompressorState masterCompressor;
     AutoDuckState autoDuck;
-    bool audioMetersDockVisible = true;
+    bool audioMetersDockVisible = false;
 
     // US-FEAT-A: overlay persistence
     QList<OverlayItem> overlays;

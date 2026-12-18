@@ -1,8 +1,12 @@
 #include "PremiereXmlExporter.h"
+#include "Timeline.h"
 
-#include <QFile>
 #include <QFileInfo>
+#include <QHash>
+#include <QMap>
 #include <QRegularExpression>
+#include <QSaveFile>
+#include <QSet>
 #include <QUrl>
 #include <QXmlStreamWriter>
 #include <cmath>
@@ -185,9 +189,9 @@ static void writeSequence(QXmlStreamWriter& w,
     w.writeEndElement(); // sequence
 }
 
-// Write DOCTYPE header + xmeml body into an open QFile.
+// Write DOCTYPE header + xmeml body into an open device.
 // Returns false if the writer entered an error state.
-static bool writeXmemlToFile(QFile& file,
+static bool writeXmemlToFile(QIODevice& file,
                               const QList<PremiereHighlight>& highlights,
                               const PremiereVideoInfo& videoInfo,
                               const QString& projectName,
@@ -198,7 +202,7 @@ static bool writeXmemlToFile(QFile& file,
     static const char kDoctype[] =
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
         "<!DOCTYPE xmeml>\n";
-    if (file.write(kDoctype) == -1)
+    if (file.write(kDoctype, sizeof(kDoctype) - 1) != sizeof(kDoctype) - 1)
         return false;
 
     QXmlStreamWriter w(&file);
@@ -266,20 +270,17 @@ bool PremiereXmlExporter::generateCombinedXml(
     if (highlights.isEmpty())
         return false;
 
-    QFile file(outputPath);
-    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
+    QSaveFile file(outputPath);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Text)) {
         return false;
     }
 
-    const bool ok = writeXmemlToFile(file, highlights, videoInfo, projectName,
-                                     /*individualMode=*/false, /*seqIndexOffset=*/1);
-    file.close();
-
-    if (!ok) {
-        QFile::remove(outputPath); // cleanup partial write
+    if (!writeXmemlToFile(file, highlights, videoInfo, projectName,
+                          /*individualMode=*/false, /*seqIndexOffset=*/1)) {
+        file.cancelWriting();
         return false;
     }
-    return true;
+    return file.commit();
 }
 
 QList<QString> PremiereXmlExporter::generateIndividualXmls(
@@ -303,23 +304,341 @@ QList<QString> PremiereXmlExporter::generateIndividualXmls(
         const QString outputPath =
             outputDir + QStringLiteral("/") + prefix + safeName + QStringLiteral(".xml");
 
-        QFile file(outputPath);
-        if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text))
+        QSaveFile file(outputPath);
+        if (!file.open(QIODevice::WriteOnly | QIODevice::Text))
             continue;
 
         QList<PremiereHighlight> single;
         single.append(h);
 
-        const bool ok = writeXmemlToFile(file, single, videoInfo, h.title,
-                                          /*individualMode=*/true, /*seqIndexOffset=*/1);
-        file.close();
-
-        if (!ok) {
-            QFile::remove(outputPath);
+        if (!writeXmemlToFile(file, single, videoInfo, h.title,
+                              /*individualMode=*/true, /*seqIndexOffset=*/1)) {
+            file.cancelWriting();
             continue;
         }
-        result.append(outputPath);
+        if (file.commit())
+            result.append(outputPath);
     }
 
     return result;
+}
+
+QString PremiereXmlExporter::buildTimelineXml(
+    const Timeline& timeline,
+    const PremiereVideoInfo& videoInfo,
+    const QString& projectName)
+{
+    const double fps = videoInfo.fps > 0.0 ? videoInfo.fps : 30.0;
+    const int width = videoInfo.width > 0 ? videoInfo.width : 1920;
+    const int height = videoInfo.height > 0 ? videoInfo.height : 1080;
+
+    // Pre-assign unique file IDs and clipitem IDs (grouped by linkGroup)
+    QHash<QString, QString> pathToFileId;
+    QSet<QString> definedFileIds;
+    int nextFileNum = 1;
+    auto getFileId = [&](const QString& path) -> QString {
+        auto it = pathToFileId.find(path);
+        if (it == pathToFileId.end()) {
+            const QString id = QStringLiteral("file-%1").arg(nextFileNum++);
+            it = pathToFileId.insert(path, id);
+        }
+        return it.value();
+    };
+
+    struct ClipIdRec {
+        QString itemId;
+        bool isAudio = false;
+        int trackIdx = 0;
+        int clipIdx = 0;
+    };
+    QMap<int, QVector<ClipIdRec>> linkGroups;
+
+    const auto& vTracks = timeline.videoTracks();
+    const auto& aTracks = timeline.audioTracks();
+    const int vTrackCount = vTracks.size();
+    const int aTrackCount = aTracks.size();
+
+    QVector<QVector<QString>> vClipIds(vTrackCount);
+    QVector<QVector<QString>> aClipIds(aTrackCount);
+    int totalFrames = 0;
+
+    for (int t = 0; t < vTrackCount; ++t) {
+        if (!vTracks[t]) continue;
+        const auto& clips = vTracks[t]->clips();
+        vClipIds[t].resize(clips.size());
+        double cursor = 0.0;
+        for (int i = 0; i < clips.size(); ++i) {
+            const auto& c = clips[i];
+            const QString id = QStringLiteral("clipitem-v%1-%2").arg(t + 1).arg(i + 1);
+            vClipIds[t][i] = id;
+            if (c.linkGroup > 0)
+                linkGroups[c.linkGroup].append({id, false, t + 1, i + 1});
+            cursor += qMax(0.0, c.leadInSec) + c.effectiveDuration();
+            totalFrames = qMax(totalFrames, frameDuration(cursor, fps));
+        }
+    }
+    for (int t = 0; t < aTrackCount; ++t) {
+        if (!aTracks[t]) continue;
+        const auto& clips = aTracks[t]->clips();
+        aClipIds[t].resize(clips.size());
+        double cursor = 0.0;
+        for (int i = 0; i < clips.size(); ++i) {
+            const auto& c = clips[i];
+            const QString id = QStringLiteral("clipitem-a%1-%2").arg(t + 1).arg(i + 1);
+            aClipIds[t][i] = id;
+            if (c.linkGroup > 0)
+                linkGroups[c.linkGroup].append({id, true, t + 1, i + 1});
+            cursor += qMax(0.0, c.leadInSec) + c.effectiveDuration();
+            totalFrames = qMax(totalFrames, frameDuration(cursor, fps));
+        }
+    }
+
+    QString out;
+    QXmlStreamWriter w(&out);
+    w.setAutoFormatting(true);
+    w.setAutoFormattingIndent(2);
+    w.writeStartDocument(QStringLiteral("1.0"));
+    w.writeDTD(QStringLiteral("<!DOCTYPE xmeml>"));
+
+    w.writeStartElement(QStringLiteral("xmeml"));
+    w.writeAttribute(QStringLiteral("version"), QStringLiteral("4"));
+    w.writeStartElement(QStringLiteral("project"));
+    w.writeTextElement(QStringLiteral("name"), projectName);
+    w.writeStartElement(QStringLiteral("children"));
+
+    w.writeStartElement(QStringLiteral("sequence"));
+    w.writeAttribute(QStringLiteral("id"), QStringLiteral("sequence-1"));
+    w.writeTextElement(QStringLiteral("name"), projectName);
+    w.writeTextElement(QStringLiteral("duration"), QString::number(totalFrames));
+    writeRate(w, fps);
+
+    // Markers
+    for (const Marker& m : timeline.markers()) {
+        w.writeStartElement(QStringLiteral("marker"));
+        w.writeTextElement(QStringLiteral("name"), m.label);
+        if (!m.note.isEmpty())
+            w.writeTextElement(QStringLiteral("comment"), m.note);
+        const int inF = frameDuration(static_cast<double>(m.timelineUs) / 1e6, fps);
+        w.writeTextElement(QStringLiteral("in"), QString::number(inF));
+        const int outF = m.durationUs > 0
+            ? frameDuration(static_cast<double>(m.timelineUs + m.durationUs) / 1e6, fps)
+            : -1;
+        w.writeTextElement(QStringLiteral("out"), QString::number(outF));
+        if (m.color.isValid()) {
+            w.writeStartElement(QStringLiteral("color"));
+            w.writeTextElement(QStringLiteral("red"), QString::number(m.color.red()));
+            w.writeTextElement(QStringLiteral("green"), QString::number(m.color.green()));
+            w.writeTextElement(QStringLiteral("blue"), QString::number(m.color.blue()));
+            w.writeEndElement();
+        }
+        w.writeEndElement(); // marker
+    }
+
+    auto writeClipItem = [&](const ClipInfo& c, const QString& itemId,
+                             bool isAudio, double startSec) {
+        const double durSec = c.effectiveDuration();
+        const int startF = frameDuration(startSec, fps);
+        const int endF = frameDuration(startSec + durSec, fps);
+        const int inF = frameDuration(qMax(0.0, c.inPoint), fps);
+        const double srcOut = (c.outPoint > c.inPoint) ? c.outPoint : (c.inPoint + durSec * qMax(0.05, c.speed));
+        const int outF = frameDuration(srcOut, fps);
+        const int fileDurF = frameDuration(qMax(c.duration, srcOut), fps);
+
+        w.writeStartElement(QStringLiteral("clipitem"));
+        w.writeAttribute(QStringLiteral("id"), itemId);
+        w.writeTextElement(QStringLiteral("name"),
+                           c.displayName.isEmpty() ? QFileInfo(c.filePath).fileName() : c.displayName);
+        w.writeTextElement(QStringLiteral("enabled"), c.visible ? QStringLiteral("TRUE") : QStringLiteral("FALSE"));
+        w.writeTextElement(QStringLiteral("duration"), QString::number(qMax(1, fileDurF)));
+        writeRate(w, fps);
+        w.writeTextElement(QStringLiteral("start"), QString::number(startF));
+        w.writeTextElement(QStringLiteral("end"), QString::number(endF));
+        w.writeTextElement(QStringLiteral("in"), QString::number(inF));
+        w.writeTextElement(QStringLiteral("out"), QString::number(outF));
+
+        if (!c.filePath.isEmpty()) {
+            const QString fileId = getFileId(c.filePath);
+            w.writeStartElement(QStringLiteral("file"));
+            w.writeAttribute(QStringLiteral("id"), fileId);
+            if (!definedFileIds.contains(fileId)) {
+                definedFileIds.insert(fileId);
+                w.writeTextElement(QStringLiteral("name"), QFileInfo(c.filePath).completeBaseName());
+                w.writeTextElement(QStringLiteral("pathurl"), QUrl::fromLocalFile(c.filePath).toString());
+                w.writeTextElement(QStringLiteral("duration"), QString::number(qMax(1, fileDurF)));
+                writeRate(w, fps);
+            }
+            w.writeEndElement(); // file
+        }
+
+        // Speed / Time Remap filter
+        if (std::abs(c.speed - 1.0) > 1e-4 || c.reversed) {
+            w.writeStartElement(QStringLiteral("filter"));
+            w.writeStartElement(QStringLiteral("effect"));
+            w.writeTextElement(QStringLiteral("name"), QStringLiteral("Time Remap"));
+            w.writeTextElement(QStringLiteral("effectid"), QStringLiteral("timeremap"));
+            w.writeStartElement(QStringLiteral("parameter"));
+            w.writeTextElement(QStringLiteral("parameterid"), QStringLiteral("speed"));
+            w.writeTextElement(QStringLiteral("value"), QString::number(c.speed * 100.0, 'f', 2));
+            w.writeEndElement();
+            if (c.reversed) {
+                w.writeStartElement(QStringLiteral("parameter"));
+                w.writeTextElement(QStringLiteral("parameterid"), QStringLiteral("reverse"));
+                w.writeTextElement(QStringLiteral("value"), QStringLiteral("TRUE"));
+                w.writeEndElement();
+            }
+            w.writeEndElement();
+            w.writeEndElement();
+        }
+
+        // Opacity filter (video)
+        if (!isAudio && std::abs(c.opacity - 1.0) > 1e-4) {
+            w.writeStartElement(QStringLiteral("filter"));
+            w.writeStartElement(QStringLiteral("effect"));
+            w.writeTextElement(QStringLiteral("name"), QStringLiteral("Opacity"));
+            w.writeTextElement(QStringLiteral("effectid"), QStringLiteral("opacity"));
+            w.writeStartElement(QStringLiteral("parameter"));
+            w.writeTextElement(QStringLiteral("parameterid"), QStringLiteral("opacity"));
+            w.writeTextElement(QStringLiteral("value"), QString::number(c.opacity * 100.0, 'f', 2));
+            w.writeEndElement();
+            w.writeEndElement();
+            w.writeEndElement();
+        }
+
+        // Audio levels filter (audio)
+        if (isAudio && std::abs(c.volume - 1.0) > 1e-4) {
+            w.writeStartElement(QStringLiteral("filter"));
+            w.writeStartElement(QStringLiteral("effect"));
+            w.writeTextElement(QStringLiteral("name"), QStringLiteral("Audio Levels"));
+            w.writeTextElement(QStringLiteral("effectid"), QStringLiteral("audiolevels"));
+            w.writeStartElement(QStringLiteral("parameter"));
+            w.writeTextElement(QStringLiteral("parameterid"), QStringLiteral("level"));
+            w.writeTextElement(QStringLiteral("value"), QString::number(c.volume, 'f', 4));
+            w.writeEndElement();
+            w.writeEndElement();
+            w.writeEndElement();
+        }
+
+        // Link entries
+        if (c.linkGroup > 0 && linkGroups.contains(c.linkGroup)) {
+            for (const auto& rec : linkGroups.value(c.linkGroup)) {
+                w.writeStartElement(QStringLiteral("link"));
+                w.writeTextElement(QStringLiteral("linkclipref"), rec.itemId);
+                w.writeTextElement(QStringLiteral("mediatype"),
+                                   rec.isAudio ? QStringLiteral("audio") : QStringLiteral("video"));
+                w.writeTextElement(QStringLiteral("trackindex"), QString::number(rec.trackIdx));
+                w.writeTextElement(QStringLiteral("clipindex"), QString::number(rec.clipIdx));
+                w.writeEndElement();
+            }
+        }
+
+        w.writeEndElement(); // clipitem
+
+        // Trail-out transition
+        if (!isAudio && c.trailOut.type != TransitionType::None && c.trailOut.duration > 0.0) {
+            const int halfF = qMax(1, frameDuration(c.trailOut.duration * 0.5, fps));
+            w.writeStartElement(QStringLiteral("transitionitem"));
+            w.writeTextElement(QStringLiteral("start"), QString::number(qMax(0, endF - halfF)));
+            w.writeTextElement(QStringLiteral("end"), QString::number(endF + halfF));
+            w.writeTextElement(QStringLiteral("alignment"), QStringLiteral("center"));
+            w.writeStartElement(QStringLiteral("effect"));
+            w.writeTextElement(QStringLiteral("name"), Transition::typeName(c.trailOut.type));
+            w.writeTextElement(QStringLiteral("effectid"), Transition::typeName(c.trailOut.type).remove(QLatin1Char(' ')));
+            w.writeEndElement();
+            w.writeEndElement();
+        }
+    };
+
+    // Video lead-in (e.g. Fade In, or a dissolve only on the incoming edge).
+    // A lead-in that merely mirrors the abutting previous clip's trail-out is
+    // already carried by that clip's centered transitionitem. Any other lead-in
+    // is written before its clipitem as a "start-black" transition beginning at
+    // the clip's start, so a reader attaches it to this clip's head only.
+    auto writeLeadIn = [&](const QVector<ClipInfo>& clips, int i, double startSec) {
+        const ClipInfo& c = clips[i];
+        if (c.leadIn.type == TransitionType::None || c.leadIn.duration <= 0.0)
+            return;
+        const int durF = qMax(1, frameDuration(c.leadIn.duration, fps));
+        if (i > 0 && c.leadInSec <= 1e-6) {
+            const ClipInfo& prev = clips[i - 1];
+            const bool mirrored = isOverlapTransition(c.leadIn.type)
+                && prev.trailOut.type == c.leadIn.type
+                && qAbs(frameDuration(prev.trailOut.duration, fps) - durF) <= 1;
+            if (mirrored)
+                return;
+        }
+        const int startF = frameDuration(startSec, fps);
+        w.writeStartElement(QStringLiteral("transitionitem"));
+        w.writeTextElement(QStringLiteral("start"), QString::number(startF));
+        w.writeTextElement(QStringLiteral("end"), QString::number(startF + durF));
+        w.writeTextElement(QStringLiteral("alignment"), QStringLiteral("start-black"));
+        w.writeStartElement(QStringLiteral("effect"));
+        w.writeTextElement(QStringLiteral("name"), Transition::typeName(c.leadIn.type));
+        w.writeTextElement(QStringLiteral("effectid"), Transition::typeName(c.leadIn.type).remove(QLatin1Char(' ')));
+        w.writeEndElement();
+        w.writeEndElement();
+    };
+
+    w.writeStartElement(QStringLiteral("media"));
+
+    // Video tracks
+    w.writeStartElement(QStringLiteral("video"));
+    writeVideoFormat(w, width, height, fps);
+    for (int t = 0; t < vTrackCount; ++t) {
+        if (!vTracks[t]) continue;
+        w.writeStartElement(QStringLiteral("track"));
+        const auto& clips = vTracks[t]->clips();
+        double cursor = 0.0;
+        for (int i = 0; i < clips.size(); ++i) {
+            cursor += qMax(0.0, clips[i].leadInSec);
+            writeLeadIn(clips, i, cursor);
+            writeClipItem(clips[i], vClipIds[t][i], false, cursor);
+            cursor += clips[i].effectiveDuration();
+        }
+        w.writeEndElement(); // track
+    }
+    w.writeEndElement(); // video
+
+    // Audio tracks
+    w.writeStartElement(QStringLiteral("audio"));
+    for (int t = 0; t < aTrackCount; ++t) {
+        if (!aTracks[t]) continue;
+        w.writeStartElement(QStringLiteral("track"));
+        const auto& clips = aTracks[t]->clips();
+        double cursor = 0.0;
+        for (int i = 0; i < clips.size(); ++i) {
+            cursor += qMax(0.0, clips[i].leadInSec);
+            writeClipItem(clips[i], aClipIds[t][i], true, cursor);
+            cursor += clips[i].effectiveDuration();
+        }
+        w.writeEndElement(); // track
+    }
+    w.writeEndElement(); // audio
+
+    w.writeEndElement(); // media
+    w.writeEndElement(); // sequence
+    w.writeEndElement(); // children
+    w.writeEndElement(); // project
+    w.writeEndElement(); // xmeml
+    w.writeEndDocument();
+    return w.hasError() ? QString() : out;
+}
+
+bool PremiereXmlExporter::exportTimeline(
+    const Timeline& timeline,
+    const PremiereVideoInfo& videoInfo,
+    const QString& outputPath,
+    const QString& projectName)
+{
+    const QString xml = buildTimelineXml(timeline, videoInfo, projectName);
+    if (xml.isEmpty())
+        return false;
+    QSaveFile file(outputPath);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Text))
+        return false;
+    const QByteArray bytes = xml.toUtf8();
+    if (file.write(bytes) != bytes.size()) {
+        file.cancelWriting();
+        return false;
+    }
+    return file.commit();
 }

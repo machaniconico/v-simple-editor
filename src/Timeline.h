@@ -1096,7 +1096,7 @@ public:
     // US-1201: every undo point goes through here (or absorbIntoCurrentUndoPoint):
     // reconcileConnectedClips() runs first, then the post-edit state is saved and
     // the connection baseline is taken.
-    void saveUndoState(const QString &description);
+    void saveUndoState(const QString &description, const QVector<Marker> &addedMarkers = {});
     // US-2216: an undo burst (video drag / motion) keeps the state its last write left and takes
     // its point later. captureUndoSnapshot() is that state (pending key remap emitted, no
     // reconcile); saveUndoSnapshot() pushes it as a point without reconcile and without
@@ -1222,11 +1222,12 @@ public:
     // Undo restores the previously active sequence and the entire sequence store.
     bool createSequence(const QString &name, const QVector<QVector<ClipInfo>> &videoTracks,
                         const QVector<QVector<ClipInfo>> &audioTracks);
-    // Same single undo step, also storing a per-sequence resolution / fps override
-    // ((0, 0, 0.0) = inherit the project config, identical to the overload above).
+    // Also stores a per-sequence resolution / fps override and can add project markers
+    // in the same undo step. (0, 0, 0.0) inherits the project config.
     bool createSequence(const QString &name, const QVector<QVector<ClipInfo>> &videoTracks,
                         const QVector<QVector<ClipInfo>> &audioTracks,
-                        int width, int height, double fps);
+                        int width, int height, double fps,
+                        const QVector<Marker> &markers = {});
     bool createSequenceFromClip(const ClipInfo &clip);
     bool createSequenceFromMedia(const QString &filePath, const QString &displayName = QString());
     double projectFrameRate() const { return m_projectFrameRate; }
@@ -2190,6 +2191,7 @@ private:
     QVector<Marker> m_markersData;
     int m_nextMarkerId = 1;
     MarkerLane *m_markerLane = nullptr;
+    void replaceMarkers(const QVector<Marker> &markers, bool resetIds);
 
     // --- Adjustment layers (Premiere/Photoshop parity) ---
     // Storage is order-of-insertion; trackIndex + stack position are

@@ -16,6 +16,8 @@ struct PremiereVideoInfo {
     double fps = 30.0;
 };
 
+class Timeline;
+
 class PremiereXmlExporter {
 public:
     // 1 つの xmeml に N 個 sequence を embed (clip-extractor の combined mode)
@@ -31,4 +33,18 @@ public:
         const QList<PremiereHighlight>& highlights,
         const PremiereVideoInfo& videoInfo,
         const QString& outputDir);
+
+    // フルタイムライン (V1..VN, A1..AN, ギャップ, リンク, 速度, 音量, 不透明度,
+    // トランジション, マーカー) を FCP7 XML (xmeml v4) として生成・書き出し。
+    // Adobe Premiere Pro / DaVinci Resolve 両対応。
+    static QString buildTimelineXml(
+        const Timeline& timeline,
+        const PremiereVideoInfo& videoInfo,
+        const QString& projectName = QStringLiteral("v-simple-editor Project"));
+
+    static bool exportTimeline(
+        const Timeline& timeline,
+        const PremiereVideoInfo& videoInfo,
+        const QString& outputPath,
+        const QString& projectName = QStringLiteral("v-simple-editor Project"));
 };

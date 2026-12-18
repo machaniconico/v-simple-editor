@@ -1315,7 +1315,7 @@ bool ProjectFile::readProjectBytes(const QByteArray &json, ProjectData &data, QS
     if (root.contains("ui")) {
         QJsonObject ui = root["ui"].toObject();
         if (ui.contains("audioMetersDockVisible"))
-            data.audioMetersDockVisible = ui["audioMetersDockVisible"].toBool(true);
+            data.audioMetersDockVisible = ui["audioMetersDockVisible"].toBool(false);
     }
 
     // US-FEAT-A: overlay persistence — backward compat: missing key = empty list

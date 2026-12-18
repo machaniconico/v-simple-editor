@@ -73,7 +73,8 @@ class UndoManager : public QObject
 public:
     explicit UndoManager(QObject *parent = nullptr);
 
-    void saveState(const TimelineState &state, const QString &description);
+    void saveState(const TimelineState &state, const QString &description,
+                   const QVector<Marker> &addedMarkers = {});
     bool canUndo() const { return m_undoStack.size() > 1; }
     bool canRedo() const { return !m_redoStack.isEmpty(); }
 
@@ -96,6 +97,7 @@ public:
     bool jumpTo(int index);
 
     void clear();
+    void clearAddedMarkers();
     void updateCurrentExternalTrackState(const QJsonObject &state);
     // Sets the current entry's projectExplicitOutput (an explicit-output-only
     // settings change records no undo point of its own). No-op when empty.
@@ -116,6 +118,9 @@ signals:
     void stateChanged();
     void historyChanged();
     void stateJumpRequested(const TimelineState &state);
+    // Direct connection: on undo the timeline returns the live versions for redo.
+    void undoAddedMarkers(QVector<Marker> &markers);
+    void redoAddedMarkers(const QVector<Marker> &markers);
     // Emitted when isClean() changes (saveState / undo / redo / clear /
     // updateCurrentState / markClean).
     void cleanChanged();
@@ -125,6 +130,7 @@ private:
         TimelineState state;
         QString description;
         quint64 id = 0;
+        QVector<Marker> addedMarkers;
     };
 
     QStack<Entry> m_undoStack;

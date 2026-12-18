@@ -587,6 +587,12 @@ add_executable(${PROJECT_NAME} ${APP_EXECUTABLE_TYPE}
     src/EdlImport.cpp
     src/FcpxmlImport.h
     src/FcpxmlImport.cpp
+    src/ArchiveUtils.h
+    src/ArchiveUtils.cpp
+    src/XmemlImport.h
+    src/XmemlImport.cpp
+    src/NativeNleImport.h
+    src/NativeNleImport.cpp
     src/UncProbe.cpp
     src/selftests/export_pro_selftest.cpp
     src/selftests/img_sequence_selftest.cpp
@@ -600,6 +606,7 @@ add_executable(${PROJECT_NAME} ${APP_EXECUTABLE_TYPE}
     src/selftests/otio_export_selftest.cpp
     src/selftests/edl_import_selftest.cpp
     src/selftests/fcpxml_import_selftest.cpp
+    src/selftests/xmeml_import_selftest.cpp
     src/selftests/playback_speed_ui_selftest.cpp
     # Phase 1 (P1-1〜P1-7) R3 独立受け入れテスト (実装より先にロックする)。
     src/selftests/phase1_effects_parity_selftest.cpp

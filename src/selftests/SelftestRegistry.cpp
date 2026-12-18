@@ -158,6 +158,7 @@ int runExportRangeSelftest();
 int runExrWriterSelftest();
 int runExposureAidsSelftest();
 int runFcpxmlImportSelftest();
+int runXmemlImportSelftest();
 int runFcpxmlSelftest();
 int runFeatureTrackerSelftest();
 int runFileJobParitySelftest();
@@ -1405,6 +1406,8 @@ const ArgvSelftestEntry kArgvSelftests[] = {
       "DaVinci Resolve XML round-trip I/O smoke (timeline + grade export)" },
     { "fcpxml-import", "VEDITOR_FCPXML_IMPORT_SELFTEST", runFcpxmlImportSelftest, true,
       "FCPXML roundtrip, rational times, connected-clip lanes (gap children, J-cuts, invalid parents, empty spine), warnings and sequence undo (43 gates)" },
+    { "xmeml-import", "VEDITOR_XMEML_IMPORT_SELFTEST", runXmemlImportSelftest, true,
+      "FCP7 XML, .prproj, .drp, .fcpxmld bundle, clip-extractor SE/BGM, timeline roundtrip, audio-meter calibration, ZIP limits, XML depth and integrity, Premiere object references, stereo sources, marker undo and atomic export (22 gates)" },
     { "playback-speed-ui", "VEDITOR_PLAYBACK_SPEED_UI_SELFTEST", runPlaybackSpeedUiSelftest, true,
       "Status bar playback speed button: default, presets, player-side sync, custom entry and clamping, visibility during status messages (5 gates)" },
     { "effects-ref-parity", "VEDITOR_EFFECTS_REF_PARITY_SELFTEST", runEffectsRefParitySelftest, false,
