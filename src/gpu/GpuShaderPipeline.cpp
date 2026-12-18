@@ -608,10 +608,24 @@ bool compileComputeShader(ID3D11Device *dev, const char *hlsl, ComPtr<ID3D11Comp
 #endif
 
 namespace {
-bool supportedImage(const QImage &src)
+bool supportedImageSize(const QImage &src)
 {
     return !src.isNull() && src.width() > 0 && src.height() > 0
-        && src.width() <= 8192 && src.height() <= 8192 && src.depth() <= 32;
+        && src.width() <= 8192 && src.height() <= 8192;
+}
+
+bool supportedImage(const QImage &src)
+{
+    return supportedImageSize(src) && src.depth() <= 32;
+}
+
+// The explicit grade APIs produce RGBA8888, including for 16-bit PNG/DNG inputs.
+bool supportedGradeImage(const QImage &src)
+{
+    return supportedImageSize(src) && (src.depth() <= 32
+        || src.format() == QImage::Format_RGBX64
+        || src.format() == QImage::Format_RGBA64
+        || src.format() == QImage::Format_RGBA64_Premultiplied);
 }
 
 // GaussianBlur / Bloom は 8bit 4ch (非前乗算) だけを受ける。前乗算・16bit・パレット等は CPU に任せる。
@@ -1155,7 +1169,7 @@ void GpuShaderPipeline::clearLut3D()
 QImage GpuShaderPipeline::processGrade(const QImage &src, const GpuGradeParams &params,
                                        double *gpuMsOut, QString *errorOut)
 {
-    if (!supportedImage(src))
+    if (!supportedGradeImage(src))
         return {};
     if (!isInitialized()) {
         if (errorOut) *errorOut = QStringLiteral("GpuShaderPipeline not initialized");
@@ -1216,7 +1230,8 @@ QImage GpuShaderPipeline::runZeroCopyChain(const QImage &base, const QImage &top
                                            GpuBlendMode mode, float opacity,
                                            double *gpuMsOut, QString *errorOut)
 {
-    if (!supportedImage(base) || !supportedImage(top) || base.size() != top.size() || !m_impl->initialized) {
+    if (!supportedGradeImage(base) || !supportedGradeImage(top)
+        || base.size() != top.size() || !m_impl->initialized) {
         if (errorOut) *errorOut = QStringLiteral("Invalid zero-copy chain arguments");
         return {};
     }

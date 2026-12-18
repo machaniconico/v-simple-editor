@@ -363,11 +363,16 @@ private slots:
     void cleanupGL();
 
 private:
+    bool hasCurrentContext() const;
+    bool makePreviewContextCurrent();
     void createShaderProgram();
+    void syncLutTextures();
+    void releaseLutTextures();
     void updateUniforms();
     void detectInteropExtension();
     bool ensureInteropDeviceForPaint();
-    void releaseRegisteredTexturesLocked();
+    void releaseRegisteredTexturesLocked(bool contextCurrent);
+    void closeInteropDevice(bool contextCurrent);
     void renderPendingD3D11Frame();
     void paintTimecodeBurnInOverlay();
     // US-1704: the VideoPlayer that owns this view. The view sits in the player's
@@ -537,6 +542,8 @@ private:
     int m_locLut1D = -1;
     int m_locLutIs1D = -1;
     int m_locLut1DSize = -1;
+    LutData m_lut;
+    bool m_lutNeedsUpload = false;
     QOpenGLTexture *m_lutTexture = nullptr;
     QOpenGLTexture *m_lut1DTexture = nullptr;     // N x 1 RGB32F table of a 1D LUT (unit 4)
     int m_lut1DN = 0;                             // texels of m_lut1DTexture
@@ -729,6 +736,7 @@ private:
     // m_pendingD3D11Device is the ID3D11Device* the decoder gave us; the
     // paint callback opens / re-opens / closes m_interopDevice based on it.
     bool m_interopAvailable = false;
+    bool m_interopCacheNeedsFlush = false;
     void *m_interopDevice = nullptr;
     void *m_pendingD3D11Device = nullptr;
     void *m_currentInteropD3D11Device = nullptr;

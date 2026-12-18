@@ -955,7 +955,11 @@ void RenderQueue::addJob(const RenderJob &job)
     cfg["height"] = copy.height;
     const QString explicitCodec =
         cfg.value(QStringLiteral("videoCodec")).toString().trimmed();
-    if (explicitCodec.isEmpty()) {
+    // Alpha video jobs validate and encode against the codec supplied by
+    // RenderJob. A JSON codec alone cannot opt the default H.264 job into alpha.
+    const bool alphaVideo = cfg.value(QStringLiteral("keepAlpha")).toBool()
+        && !cfg.value(QStringLiteral("imageSequence")).toBool();
+    if (alphaVideo || explicitCodec.isEmpty()) {
         cfg["videoCodec"] = mapCodecToEncoderName(copy.codec);
     } else {
         copy.codec = explicitCodec;
