@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QVector>
+#include <QString>
 
 // ---------------------------------------------------------------------------
 // audiorestore — Sprint 22 / US-AREST-1
@@ -57,5 +58,20 @@ void spectralSubtraction(QVector<float> &samples, int sampleRate, double strengt
 // Copy `in`, conditionally run deClick / deHum / spectralSubtraction according
 // to the boolean flags in `cfg`, and return the processed buffer.
 QVector<float> processAll(const QVector<float> &in, int sampleRate, const RestoreConfig &cfg);
+
+struct FileRestoreReport {
+    int sampleRate = 0;
+    int channels = 0;
+    int frames = 0;
+    double beforeRms = 0.0;
+    double afterRms = 0.0;
+};
+
+// Restore the first audio stream to a PCM16 WAV. Report RMS over all
+// channels, with afterRms measured from the samples written to the WAV.
+// The output may replace the input once decoding has completed.
+bool processFile(const QString &inputPath, const QString &outputPath,
+                 const RestoreConfig &cfg, FileRestoreReport *report = nullptr,
+                 QString *error = nullptr);
 
 } // namespace audiorestore

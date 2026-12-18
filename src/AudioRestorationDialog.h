@@ -7,6 +7,7 @@ class QLineEdit;
 class QCheckBox;
 class QComboBox;
 class QDoubleSpinBox;
+class QLabel;
 class QPushButton;
 class QSlider;
 
@@ -26,10 +27,18 @@ public:
 
 private slots:
     void onBrowseClicked();
+    void onBrowseOutputClicked();
     void onApplyClicked();
 
 private:
+    void suggestOutputPath();
+
     QLineEdit   *m_fileEdit    = nullptr;
+    QLineEdit   *m_outputEdit  = nullptr;
+    QLabel      *m_status      = nullptr;
+    QWidget     *m_settings    = nullptr;
+    QString      m_suggestedInput;
+    QString      m_suggestedOutput;
     QCheckBox   *m_declickCheck = nullptr;
     QCheckBox   *m_dehumCheck   = nullptr;
     QCheckBox   *m_gateCheck    = nullptr;

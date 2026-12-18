@@ -1,10 +1,24 @@
 #include "AudioRestoration.h"
 #include "SpectralEngine.h"
+#include "libavcore/Decode.h"
+
+#include <QDataStream>
+#include <QFileInfo>
+#include <QSaveFile>
+#include <QtEndian>
 
 #include <algorithm>
+#include <array>
 #include <complex>
 #include <cmath>
+#include <limits>
+#include <new>
+#include <utility>
 #include <vector>
+
+extern "C" {
+#include <libswresample/swresample.h>
+}
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -291,6 +305,278 @@ QVector<float> processAll(const QVector<float> &in, int sampleRate, const Restor
         spectralSubtraction(out, sampleRate, cfg.noiseReductionStrength);
 
     return out;
+}
+
+namespace {
+
+constexpr int kMaxChannels = 32;
+constexpr int kMaxSamples = 32 * 1024 * 1024;
+// Spectral subtraction holds the full, overlapping complex STFT of one channel.
+constexpr int kMaxSpectralFrames = 4 * 1024 * 1024;
+
+struct DecodedAudio {
+    QVector<QVector<float>> planes;
+    int sampleRate = 0;
+    quint32 channelMask = 0;
+};
+
+struct SwrGuard {
+    SwrContext *ctx = nullptr;
+    ~SwrGuard() { swr_free(&ctx); }
+};
+
+struct ChannelLayoutGuard {
+    AVChannelLayout layout{};
+    ~ChannelLayoutGuard() { av_channel_layout_uninit(&layout); }
+};
+
+bool fail(QString *error, const QString &message)
+{
+    if (error)
+        *error = message;
+    return false;
+}
+
+QString avErrorString(int code)
+{
+    char message[AV_ERROR_MAX_STRING_SIZE]{};
+    return av_strerror(code, message, sizeof(message)) == 0
+        ? QString::fromUtf8(message) : QString::number(code);
+}
+
+bool appendFloatPlanes(SwrContext *swr, const AVFrame *frame, int frameLimit,
+                       QVector<QVector<float>> &planes, QString *error)
+{
+    const int oldFrames = static_cast<int>(planes.front().size());
+    const int inputFrames = frame ? frame->nb_samples : 0;
+    const auto exceedsLimit = [=] {
+        return fail(error, QStringLiteral("Audio exceeds the limit of %1 frames per channel. Choose a shorter clip.")
+                               .arg(frameLimit));
+    };
+    if (inputFrames < 0 || inputFrames > frameLimit - oldFrames)
+        return exceedsLimit();
+    const int capacity = swr_get_out_samples(swr, inputFrames);
+    if (capacity < 0)
+        return fail(error, QStringLiteral("Cannot size decoded audio: %1")
+                               .arg(avErrorString(capacity)));
+    if (capacity > frameLimit - oldFrames)
+        return exceedsLimit();
+
+    std::array<uint8_t *, kMaxChannels> output{};
+    std::array<const uint8_t *, kMaxChannels> input{};
+    for (int ch = 0; ch < planes.size(); ++ch) {
+        planes[ch].resize(oldFrames + capacity);
+        output[ch] = reinterpret_cast<uint8_t *>(planes[ch].data() + oldFrames);
+    }
+    if (frame) {
+        const int inputPlanes = av_sample_fmt_is_planar(static_cast<AVSampleFormat>(frame->format))
+            ? static_cast<int>(planes.size()) : 1;
+        for (int ch = 0; ch < inputPlanes; ++ch)
+            input[ch] = frame->extended_data[ch];
+    }
+
+    const int converted = swr_convert(swr, output.data(), capacity,
+                                      frame ? input.data() : nullptr, inputFrames);
+    if (converted < 0)
+        return fail(error, QStringLiteral("Cannot convert decoded audio: %1")
+                               .arg(avErrorString(converted)));
+    for (auto &plane : planes)
+        plane.resize(oldFrames + converted);
+    return true;
+}
+
+bool decodeAudio(const QString &path, bool useSpectralReduction,
+                 DecodedAudio &audio, QString *error)
+{
+    libavcore::MediaDecoder decoder;
+    libavcore::DecodeOptions options;
+    options.audioOnly = true;
+    if (auto openError = decoder.open(path.toUtf8().constData(), options))
+        return fail(error, QString::fromStdString(*openError));
+
+    const AVFrame *frame = nullptr;
+    do {
+        frame = decoder.nextAudioFrame();
+    } while (frame && frame->nb_samples == 0);
+    if (!frame) {
+        return fail(error, decoder.readFailed() || decoder.audioFailed()
+            ? QStringLiteral("Could not decode the input audio stream.")
+            : QStringLiteral("The input audio stream contains no samples."));
+    }
+
+    const int channels = frame->ch_layout.nb_channels;
+    const int sampleRate = frame->sample_rate;
+    if (channels <= 0 || channels > kMaxChannels)
+        return fail(error, QStringLiteral("Audio must have between 1 and %1 channels.")
+                               .arg(kMaxChannels));
+    if (sampleRate <= 0 || quint64(sampleRate) * channels * 2 > std::numeric_limits<quint32>::max())
+        return fail(error, QStringLiteral("The input sample rate is invalid for PCM WAV."));
+
+    const auto format = static_cast<AVSampleFormat>(frame->format);
+    ChannelLayoutGuard sourceLayout;
+    ChannelLayoutGuard swrLayout;
+    if (av_channel_layout_copy(&sourceLayout.layout, &frame->ch_layout) < 0)
+        return fail(error, QStringLiteral("Could not copy the input channel layout."));
+    // Keep native speaker order for WAV. Using identical layouts in swr
+    // converts the sample format without remapping channels.
+    const quint64 wavSpeakerBits = 0x3ffff;
+    if (sourceLayout.layout.order == AV_CHANNEL_ORDER_NATIVE
+        && !(sourceLayout.layout.u.mask & ~wavSpeakerBits)) {
+        audio.channelMask = static_cast<quint32>(sourceLayout.layout.u.mask);
+    }
+    av_channel_layout_default(&swrLayout.layout, channels);
+
+    SwrGuard swr;
+    int rc = swr_alloc_set_opts2(&swr.ctx, &swrLayout.layout, AV_SAMPLE_FMT_FLTP,
+                                 sampleRate, &swrLayout.layout, format, sampleRate, 0, nullptr);
+    if (rc >= 0)
+        rc = swr_init(swr.ctx);
+    if (rc < 0)
+        return fail(error, QStringLiteral("Cannot initialize audio conversion: %1")
+                               .arg(avErrorString(rc)));
+
+    audio.sampleRate = sampleRate;
+    audio.planes.resize(channels);
+    int frameLimit = kMaxSamples / channels;
+    if (useSpectralReduction)
+        frameLimit = std::min(frameLimit, kMaxSpectralFrames);
+
+    do {
+        if (frame->nb_samples == 0)
+            continue;
+        if (frame->sample_rate != sampleRate || frame->format != format
+            || av_channel_layout_compare(&sourceLayout.layout, &frame->ch_layout) != 0) {
+            return fail(error, QStringLiteral("The input audio format changes within the stream."));
+        }
+        if (!appendFloatPlanes(swr.ctx, frame, frameLimit, audio.planes, error))
+            return false;
+    } while ((frame = decoder.nextAudioFrame()));
+
+    if (decoder.readFailed() || decoder.audioFailed())
+        return fail(error, QStringLiteral("Could not finish decoding the input audio stream."));
+    while (swr_get_delay(swr.ctx, sampleRate) > 0) {
+        const auto before = audio.planes.front().size();
+        if (!appendFloatPlanes(swr.ctx, nullptr, frameLimit, audio.planes, error))
+            return false;
+        if (audio.planes.front().size() == before)
+            break;
+    }
+    if (audio.planes.front().isEmpty())
+        return fail(error, QStringLiteral("The input audio stream contains no samples."));
+    return true;
+}
+
+bool writeRestoredWav(const QString &path, const DecodedAudio &audio,
+                      double &sumSquares, QString *error)
+{
+    QSaveFile file(path);
+    file.setDirectWriteFallback(false);
+    if (!file.open(QIODevice::WriteOnly))
+        return fail(error, QStringLiteral("Cannot open WAV output: %1").arg(file.errorString()));
+
+    const int channels = static_cast<int>(audio.planes.size());
+    const int frames = static_cast<int>(audio.planes.front().size());
+    const bool extensible = channels > 2
+        || (audio.channelMask != 0 && audio.channelMask != (channels == 1 ? 4u : 3u));
+    const quint32 fmtBytes = extensible ? 40 : 16;
+    const quint32 dataBytes = frames * channels * 2; // Bounded by kMaxSamples.
+    const quint16 blockAlign = channels * 2;
+
+    QDataStream header(&file);
+    header.setByteOrder(QDataStream::LittleEndian);
+    header.writeRawData("RIFF", 4);
+    header << quint32(20 + fmtBytes + dataBytes);
+    header.writeRawData("WAVEfmt ", 8);
+    header << fmtBytes << quint16(extensible ? 0xfffe : 1) << quint16(channels)
+           << quint32(audio.sampleRate) << quint32(quint64(audio.sampleRate) * blockAlign)
+           << blockAlign << quint16(16);
+    if (extensible) {
+        const QByteArray pcmGuid = QByteArray::fromHex("0100000000001000800000aa00389b71");
+        header << quint16(22) << quint16(16) << audio.channelMask;
+        header.writeRawData(pcmGuid.constData(), pcmGuid.size());
+    }
+    header.writeRawData("data", 4);
+    header << dataBytes;
+    if (header.status() != QDataStream::Ok)
+        return fail(error, QStringLiteral("Cannot write WAV header: %1").arg(file.errorString()));
+
+    constexpr int blockFrames = 1024;
+    QByteArray block(blockFrames * blockAlign, '\0');
+    for (int start = 0; start < frames; start += blockFrames) {
+        const int count = std::min(blockFrames, frames - start);
+        char *dest = block.data();
+        for (int i = start; i < start + count; ++i) {
+            for (const auto &plane : audio.planes) {
+                const double sample = plane[i];
+                if (!std::isfinite(sample))
+                    return fail(error, QStringLiteral("Restoration produced a non-finite sample."));
+                const qint16 pcm = static_cast<qint16>(std::lround(
+                    std::clamp(sample, -1.0, 32767.0 / 32768.0) * 32768.0));
+                qToLittleEndian(pcm, dest);
+                dest += sizeof(pcm);
+                const double normalized = pcm / 32768.0;
+                sumSquares += normalized * normalized;
+            }
+        }
+        const qint64 bytes = count * blockAlign;
+        if (file.write(block.constData(), bytes) != bytes)
+            return fail(error, QStringLiteral("Cannot write WAV samples: %1").arg(file.errorString()));
+    }
+    if (!file.commit())
+        return fail(error, QStringLiteral("Cannot save WAV output: %1").arg(file.errorString()));
+    return true;
+}
+
+} // namespace
+
+bool processFile(const QString &inputPath, const QString &outputPath,
+                 const RestoreConfig &cfg, FileRestoreReport *report, QString *error)
+try {
+    if (report)
+        *report = {};
+    if (error)
+        error->clear();
+    if (inputPath.isEmpty())
+        return fail(error, QStringLiteral("Select an input audio or video file."));
+    if (outputPath.isEmpty())
+        return fail(error, QStringLiteral("Choose a WAV output path."));
+
+    const QFileInfo input(inputPath);
+    if (!input.isFile())
+        return fail(error, QStringLiteral("Input file does not exist or is not a regular file."));
+    if (input.size() == 0)
+        return fail(error, QStringLiteral("The input file is empty."));
+
+    DecodedAudio audio;
+    if (!decodeAudio(input.absoluteFilePath(), cfg.doNoiseGate && cfg.noiseReductionStrength > 0,
+                     audio, error))
+        return false;
+    // The decoder is closed before QSaveFile opens, including for in-place replacement.
+    double beforeSquares = 0.0;
+    for (auto &plane : audio.planes) {
+        for (double sample : std::as_const(plane)) {
+            if (!std::isfinite(sample))
+                return fail(error, QStringLiteral("The input contains a non-finite sample."));
+            beforeSquares += sample * sample;
+        }
+        plane = processAll(plane, audio.sampleRate, cfg);
+    }
+
+    double afterSquares = 0.0;
+    if (!writeRestoredWav(QFileInfo(outputPath).absoluteFilePath(), audio, afterSquares, error))
+        return false;
+
+    if (report) {
+        report->sampleRate = audio.sampleRate;
+        report->channels = static_cast<int>(audio.planes.size());
+        report->frames = static_cast<int>(audio.planes.front().size());
+        const double count = double(report->channels) * report->frames;
+        report->beforeRms = std::sqrt(beforeSquares / count);
+        report->afterRms = std::sqrt(afterSquares / count);
+    }
+    return true;
+} catch (const std::bad_alloc &) {
+    return fail(error, QStringLiteral("Insufficient memory to restore this audio file."));
 }
 
 } // namespace audiorestore

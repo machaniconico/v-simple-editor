@@ -189,6 +189,7 @@ void MediaDecoder::releaseAll()
     m_usedHwDecode = false;
     m_hwDecodeFallbackTriggered = false;
     m_videoFailed = false;
+    m_audioFailed = false;
     m_corruptPacketCount = 0;
     m_readFailed = false;
     resetProps();
@@ -314,30 +315,38 @@ std::optional<std::string> MediaDecoder::open(const std::string& path,
         AVStream* stream = m_format->streams[i];
         if (!stream || !stream->codecpar) continue;
 
-        if (m_videoStreamIndex < 0
+        if (!opts.audioOnly && m_videoStreamIndex < 0
             && stream->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
             m_videoStreamIndex = static_cast<int>(i);
-        } else if ((opts.decodeAudio || opts.audioPacketCallback) && m_audioStreamIndex < 0
+        } else if ((opts.audioOnly || opts.decodeAudio || opts.audioPacketCallback)
+                   && m_audioStreamIndex < 0
                    && stream->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) {
             m_audioStreamIndex = static_cast<int>(i);
-        } else if (!opts.decodeAudio) {
+        } else if (opts.audioOnly || !opts.decodeAudio) {
             stream->discard = AVDISCARD_ALL;
         }
     }
 
-    if (m_videoStreamIndex < 0) {
+    if (opts.audioOnly && m_audioStreamIndex < 0) {
+        releaseAll();
+        return std::string("MediaDecoder: no audio stream in input '")
+               + path + "'";
+    }
+    if (!opts.audioOnly && m_videoStreamIndex < 0) {
         releaseAll();
         return std::string("MediaDecoder: no video stream in input '")
                + path + "'";
     }
 
-    if (auto err = openDecoderForStream(m_videoStreamIndex, &m_videoCtx,
-                                        "video")) {
-        releaseAll();
-        return err;
+    if (!opts.audioOnly) {
+        if (auto err = openDecoderForStream(m_videoStreamIndex, &m_videoCtx,
+                                            "video")) {
+            releaseAll();
+            return err;
+        }
     }
 
-    if (opts.decodeAudio && m_audioStreamIndex >= 0) {
+    if ((opts.audioOnly || opts.decodeAudio) && m_audioStreamIndex >= 0) {
         if (auto err = openAudioDecoder()) {
             releaseAll();
             return err;
@@ -345,36 +354,38 @@ std::optional<std::string> MediaDecoder::open(const std::string& path,
     }
 
     m_readPacket = av_packet_alloc();
-    m_videoFrame = av_frame_alloc();
-    if (!m_readPacket || !m_videoFrame) {
+    if (m_videoCtx) m_videoFrame = av_frame_alloc();
+    if (!m_readPacket || (m_videoCtx && !m_videoFrame)) {
         releaseAll();
         return std::string("MediaDecoder: failed to allocate decode buffers");
     }
 
-    AVStream* videoStream = m_format->streams[m_videoStreamIndex];
-    m_videoProps.width = m_videoCtx->width;
-    m_videoProps.height = m_videoCtx->height;
-    m_videoProps.frameRate = bestFrameRate(m_format, videoStream);
-    m_videoProps.pixelFormat = m_videoCtx->pix_fmt;
-    m_videoProps.timeBase = videoStream->time_base;
-    m_videoProps.startTime = videoStream->start_time;
-    m_videoProps.durationUs = streamDurationUs(m_format, videoStream);
-    m_videoProps.codecName = codecNameFor(videoStream->codecpar);
+    if (m_videoCtx) {
+        AVStream* videoStream = m_format->streams[m_videoStreamIndex];
+        m_videoProps.width = m_videoCtx->width;
+        m_videoProps.height = m_videoCtx->height;
+        m_videoProps.frameRate = bestFrameRate(m_format, videoStream);
+        m_videoProps.pixelFormat = m_videoCtx->pix_fmt;
+        m_videoProps.timeBase = videoStream->time_base;
+        m_videoProps.startTime = videoStream->start_time;
+        m_videoProps.durationUs = streamDurationUs(m_format, videoStream);
+        m_videoProps.codecName = codecNameFor(videoStream->codecpar);
 
-    // Container duration can include trailing audio, and guessed fps can
-    // describe the peak rate of a variable-frame-rate stream.
-    if (videoStream->nb_frames > 0) {
-        m_videoProps.expectedFrames = static_cast<double>(videoStream->nb_frames);
-    } else if (videoStream->duration > 0 && validRational(videoStream->time_base)
-               && validRational(videoStream->avg_frame_rate)) {
-        m_videoProps.expectedFrames = videoStream->duration * av_q2d(videoStream->time_base)
-                                      * av_q2d(videoStream->avg_frame_rate);
+        // Container duration can include trailing audio, and guessed fps can
+        // describe the peak rate of a variable-frame-rate stream.
+        if (videoStream->nb_frames > 0) {
+            m_videoProps.expectedFrames = static_cast<double>(videoStream->nb_frames);
+        } else if (videoStream->duration > 0 && validRational(videoStream->time_base)
+                   && validRational(videoStream->avg_frame_rate)) {
+            m_videoProps.expectedFrames = videoStream->duration * av_q2d(videoStream->time_base)
+                                          * av_q2d(videoStream->avg_frame_rate);
+        }
     }
 
     m_inputEnded = false;
-    m_videoFlushSent = false;
+    m_videoFlushSent = (m_videoCtx == nullptr);
     m_audioFlushSent = (m_audioCtx == nullptr);
-    m_videoEnded = false;
+    m_videoEnded = (m_videoCtx == nullptr);
     m_audioEnded = (m_audioCtx == nullptr);
 
     return std::nullopt;
@@ -484,6 +495,7 @@ AVFrame* MediaDecoder::nextFrame(bool video)
     AVCodecContext* ctx = video ? m_videoCtx : m_audioCtx;
     AVFrame* frame = video ? m_videoFrame : m_audioFrame;
     bool& ended = video ? m_videoEnded : m_audioEnded;
+    bool& failed = video ? m_videoFailed : m_audioFailed;
     bool& flushSent = video ? m_videoFlushSent : m_audioFlushSent;
     std::deque<AVPacket*>& ownQueue =
         video ? m_videoPackets : m_audioPackets;
@@ -513,7 +525,7 @@ AVFrame* MediaDecoder::nextFrame(bool video)
             return true;
         }
         ended = true;
-        if (video && error != AVERROR_EOF) m_videoFailed = true;
+        if (error != AVERROR_EOF) failed = true;
         return false;
     };
 
@@ -641,6 +653,7 @@ AVFrame* MediaDecoder::nextAudioFrame()
 void MediaDecoder::resetDecodeStateAfterSeek()
 {
     m_videoFailed = false;
+    m_audioFailed = false;
     m_corruptPacketCount = 0;
     m_readFailed = false;
     if (m_videoCtx) avcodec_flush_buffers(m_videoCtx);

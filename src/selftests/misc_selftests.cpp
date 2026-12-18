@@ -8,6 +8,7 @@
 #endif
 #if __has_include("AudioRestoration.h")
 #include "AudioRestoration.h"
+#include "libavcore/AudioExtract.h"
 #define HAVE_AUDIO_RESTORATION 1
 #endif
 #if __has_include("AnimatedExport.h")
@@ -53,6 +54,7 @@
 
 #include "FrameDiff.h"
 #include "SelftestRegistry.h"
+#include "SelftestGate.h"
 #include "Timeline.h"
 #include "RenderQueue.h"
 #include "TextOverlayBake.h"
@@ -78,6 +80,7 @@
 #include <QRectF>
 #include <QSize>
 #include <QVector>
+#include <QtEndian>
 #include <cmath>
 
 #ifndef M_PI
@@ -115,7 +118,13 @@ int runChromaSelftest()
 // US-INT-1: Sprint 22 audio restoration self-test (VEDITOR_AUDIORESTORE_SELFTEST=1).
 int runAudioRestoreSelftest()
 {
-    QString error;
+    selftest::GateTally tally;
+    constexpr int totalGates = 17;
+    const auto skipRemaining = [&](int first, const char *reason) {
+        for (int gate = first; gate <= totalGates; ++gate)
+            tally.skip(gate, reason);
+        return tally.finish("audiorestore");
+    };
 #if defined(HAVE_AUDIO_RESTORATION)
     {
         const int sampleRate = 48000;
@@ -139,14 +148,10 @@ int runAudioRestoreSelftest()
         audiorestore::deHum(processed, sampleRate, humHz, 4);
         const double postRms = rms(processed);
 
-        if (!requireSelftest(preRms > 1e-6,
-                             QStringLiteral("AUDIORESTORE: synthesized hum should have non-zero RMS"),
-                             &error))
-            return 1;
-        if (!requireSelftest(postRms < preRms * 0.5,
-                             QStringLiteral("AUDIORESTORE: deHum should attenuate 50Hz RMS by >50%"),
-                             &error))
-            return 1;
+        tally.gate(1, preRms > 1e-6,
+                   "synthesized hum should have non-zero RMS");
+        tally.gate(2, postRms < preRms * 0.5,
+                   "deHum should attenuate 50Hz RMS by >50%");
     }
     {
         const int sampleRate = 48000;
@@ -210,22 +215,137 @@ int runAudioRestoreSelftest()
         const double toneEnergyBefore = toneProjectionEnergy(noisy, toneStart + 2048, toneEnd - 2048);
         const double toneEnergyAfter = toneProjectionEnergy(restored, toneStart + 2048, toneEnd - 2048);
 
-        if (!requireSelftest(noiseBefore > 1e-6,
-                             QStringLiteral("AUDIORESTORE: synthesized noise should have non-zero RMS"),
-                             &error))
-            return 1;
-        if (!requireSelftest(noiseAfter < noiseBefore * 0.70,
-                             QStringLiteral("AUDIORESTORE: spectralSubtraction should reduce noise RMS by >30%"),
-                             &error))
-            return 1;
-        if (!requireSelftest(toneEnergyAfter > toneEnergyBefore * 0.60,
-                             QStringLiteral("AUDIORESTORE: spectralSubtraction should preserve >60% tone energy"),
-                             &error))
-            return 1;
+        tally.gate(3, noiseBefore > 1e-6,
+                   "synthesized noise should have non-zero RMS");
+        tally.gate(4, noiseAfter < noiseBefore * 0.70,
+                   "spectralSubtraction should reduce noise RMS by >30%");
+        tally.gate(5, toneEnergyAfter > toneEnergyBefore * 0.60,
+                   "spectralSubtraction should preserve >60% tone energy");
     }
+    {
+        constexpr int sampleRate = 48000;
+        constexpr int frames = sampleRate * 2;
+        constexpr int channels = 2;
+        constexpr int clickFrame = sampleRate;
+        constexpr double clickLevel = 0.95;
+        auto sine = [](int frame, double hz) {
+            return std::sin(2.0 * M_PI * hz * frame / sampleRate);
+        };
+        std::vector<float> input(frames * channels);
+        for (int i = 0; i < frames; ++i) {
+            input[i * channels] = static_cast<float>(0.40 * sine(i, 50) + 0.08 * sine(i, 440));
+            input[i * channels + 1] = static_cast<float>(0.18 * sine(i, 100) + 0.12 * sine(i, 730));
+        }
+        input[clickFrame * channels] = clickLevel;
+        input[(clickFrame + 1) * channels + 1] = -clickLevel;
+
+        QTemporaryDir temp;
+        const QString inputPath = temp.filePath(QStringLiteral("noisy.wav"));
+        const QString outputPath = temp.filePath(QStringLiteral("restored.wav"));
+        QString fileError;
+        const bool fixture = temp.isValid()
+            && libavcore::writeWavFloatInterleaved(inputPath, input, sampleRate, channels, &fileError);
+        if (!tally.gate(6, fixture,
+                        QStringLiteral("write stereo fixture. %1").arg(fileError).toStdString()))
+            return skipRemaining(7, "WAV fixture or output unavailable");
+
+        audiorestore::RestoreConfig cfg;
+        cfg.doNoiseGate = false;
+        audiorestore::FileRestoreReport report;
+        const bool restored = audiorestore::processFile(inputPath, outputPath, cfg,
+                                                       &report, &fileError);
+        if (!tally.gate(7, restored,
+                        QStringLiteral("restore WAV. %1").arg(fileError).toStdString()))
+            return skipRemaining(8, "WAV fixture or output unavailable");
+        tally.gate(8, report.sampleRate == sampleRate && report.channels == channels
+                   && report.frames == frames && report.beforeRms > report.afterRms
+                   && report.afterRms > 0.0,
+                   "preserve format and lower RMS");
+
+        const auto readBytes = [](const QString &path) {
+            QFile file(path);
+            return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray{};
+        };
+        const QByteArray wav = readBytes(outputPath);
+        constexpr int dataBytes = frames * channels * 2;
+        if (!tally.gate(9, wav.size() == 44 + dataBytes && wav.startsWith("RIFF")
+                        && wav.mid(8, 8) == "WAVEfmt " && wav.mid(36, 4) == "data"
+                        && qFromLittleEndian<quint32>(wav.constData() + 4) == wav.size() - 8
+                        && qFromLittleEndian<quint16>(wav.constData() + 20) == 1
+                        && qFromLittleEndian<quint16>(wav.constData() + 22) == channels
+                        && qFromLittleEndian<quint32>(wav.constData() + 24) == sampleRate
+                        && qFromLittleEndian<quint16>(wav.constData() + 34) == 16
+                        && qFromLittleEndian<quint32>(wav.constData() + 40) == dataBytes,
+                        "reread valid stereo PCM16 WAV"))
+            return skipRemaining(10, "WAV fixture or output unavailable");
+
+        auto output = [&](int frame, int channel) {
+            const int offset = 44 + (frame * channels + channel) * 2;
+            return qFromLittleEndian<qint16>(wav.constData() + offset) / 32768.0;
+        };
+        auto clickDeviation = [&](int frame, int channel) {
+            return std::abs(output(frame, channel)
+                            - 0.5 * (output(frame - 1, channel) + output(frame + 1, channel)));
+        };
+        tally.gate(10, clickDeviation(clickFrame, 0) < 0.1
+                   && clickDeviation(clickFrame + 1, 1) < 0.1,
+                   "remove clicks from both channels");
+
+        auto toneAmplitude = [&](int channel, double hz, bool after) {
+            double dot = 0.0;
+            for (int i = sampleRate; i < frames; ++i) {
+                const double sample = after ? output(i, channel) : input[i * channels + channel];
+                dot += sample * sine(i, hz);
+            }
+            return std::abs(dot) * 2 / sampleRate;
+        };
+        tally.gate(11, toneAmplitude(0, 50, true) < toneAmplitude(0, 50, false) * 0.2
+                   && toneAmplitude(1, 100, true) < toneAmplitude(1, 100, false) * 0.2,
+                   "remove hum and harmonics from WAV");
+        tally.gate(12, toneAmplitude(0, 440, true) > 0.07
+                   && toneAmplitude(1, 730, true) > 0.10
+                   && toneAmplitude(0, 730, true) < 0.002
+                   && toneAmplitude(1, 440, true) < 0.002,
+                   "preserve distinct channel signals");
+
+        auto rejectsInput = [&](const QString &path) {
+            fileError.clear();
+            return !audiorestore::processFile(path, outputPath, cfg, &report, &fileError)
+                && !fileError.isEmpty() && report.frames == 0 && readBytes(outputPath) == wav;
+        };
+        tally.gate(13, rejectsInput(temp.filePath(QStringLiteral("missing.wav"))),
+                   "reject missing input and preserve output");
+
+        QFile empty(temp.filePath(QStringLiteral("empty.wav")));
+        const bool createdEmpty = empty.open(QIODevice::WriteOnly);
+        empty.close();
+        tally.gate(14, createdEmpty && rejectsInput(empty.fileName()),
+                   "reject empty input and preserve output");
+
+        QFile image(temp.filePath(QStringLiteral("silent.ppm")));
+        const QByteArray ppm("P3\n1 1\n255\n0 0 0\n");
+        const bool createdImage = image.open(QIODevice::WriteOnly) && image.write(ppm) == ppm.size();
+        image.close();
+        tally.gate(15, createdImage && rejectsInput(image.fileName())
+                   && fileError.contains(QStringLiteral("no audio stream")),
+                   "reject media with no audio stream");
+
+        const QByteArray original = readBytes(inputPath);
+        const bool invalidOutput = audiorestore::processFile(inputPath, temp.path(), cfg,
+                                                            &report, &fileError);
+        tally.gate(16, !invalidOutput && !fileError.isEmpty() && report.frames == 0
+                   && readBytes(inputPath) == original && readBytes(outputPath) == wav,
+                   "reject a directory as WAV output");
+
+        const bool replaced = audiorestore::processFile(
+            inputPath, temp.filePath(QStringLiteral("./noisy.wav")), cfg, &report, &fileError);
+        tally.gate(17, replaced && readBytes(inputPath) == wav,
+                   QStringLiteral("replace input through an equivalent path. %1").arg(fileError).toStdString());
+    }
+    return tally.finish("audiorestore");
+#else
+    return skipRemaining(1, "Audio restoration is unavailable");
 #endif
-    qInfo() << "AUDIORESTORE selftest OK";
-    return 0;
 }
 
 // US-INT-1: Sprint 22 animated export self-test (VEDITOR_ANIMEXPORT_SELFTEST=1).

@@ -7,8 +7,8 @@
 // header mirrors Probe.h/Concat.h style: pure C++/libav, ZERO Qt dependencies,
 // std::optional<std::string> errors, and internal RAII cleanup.
 //
-// MediaDecoder demuxes one input, opens the first video stream (required) and
-// optionally the first audio stream. nextVideoFrame()/nextAudioFrame() return
+// MediaDecoder demuxes one input and opens the first video and/or audio stream
+// according to DecodeOptions. nextVideoFrame()/nextAudioFrame() return
 // borrowed AVFrame pointers valid until the next call for the same stream,
 // seek(), open(), or destruction.
 //
@@ -47,6 +47,7 @@ struct DecodeOptions {
     std::function<bool(const AVPacket*)> audioPacketCallback;
     bool allowHwDecode = false;
     bool injectHwDecodeInitFailureForTest = false;
+    bool audioOnly = false; // Require audio and discard other streams.
 };
 
 struct VideoStreamProps {
@@ -128,6 +129,7 @@ public:
     int64_t corruptPacketCount() const { return m_corruptPacketCount; }
     bool readFailed() const { return m_readFailed; }
     bool audioEnded() const { return m_audioEnded; }
+    bool audioFailed() const { return m_audioFailed; }
 
 private:
     std::optional<std::string> openDecoderForStream(int streamIndex,
@@ -149,6 +151,7 @@ private:
     bool m_hwDecodeFallbackTriggered = false;
     std::deque<AVPacket*> m_hwStartupPackets;
     bool m_videoFailed = false;
+    bool m_audioFailed = false;
     int64_t m_corruptPacketCount = 0;
     bool m_readFailed = false;
     AVFormatContext* m_format = nullptr;

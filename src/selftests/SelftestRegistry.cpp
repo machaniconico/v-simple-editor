@@ -1483,7 +1483,7 @@ const ArgvSelftestEntry kArgvSelftests[] = {
     { "chroma",            "VEDITOR_CHROMA_SELFTEST",             runChromaSelftest,             true,
       "Chroma key (greenscreen) module smoke (spill-suppress + matte refine)" },
     { "audiorestore",      "VEDITOR_AUDIORESTORE_SELFTEST",       runAudioRestoreSelftest,       true,
-      "Audio restoration smoke: deHum filter + deNoise spectral subtraction" },
+      "Audio restoration DSP, stereo WAV repair, atomic replacement, and file errors (17 gates)" },
     { "animexport",        "VEDITOR_ANIMEXPORT_SELFTEST",         runAnimExportSelftest,         true,
       "Animated GIF / WebP export smoke (palette quantize + LZW encode)" },
     { "easing",            "VEDITOR_EASING_SELFTEST",             runEasingSelftest,             true,
