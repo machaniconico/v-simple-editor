@@ -1,15 +1,22 @@
 #include "Encode.h"
 #include <atomic>
 #include <algorithm>
+#include <array>
 
 #include "color/SwsColorParams.h"
 #include "playback/swsmatrix_flag.h"
 
 #include <cerrno>
 #include <cmath>
+#include <condition_variable>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <exception>
+#include <mutex>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 
 #ifdef VEDITOR_LIBAVCORE_WITH_QIMAGE
@@ -446,6 +453,147 @@ static AVPixelFormat tenBitPixelFormatForEncoder(const AVCodec* encoder,
 
 } // namespace
 
+struct FrameEncoder::PackedBands {
+    ~PackedBands()
+    {
+        {
+            const std::lock_guard<std::mutex> lock(m_mutex);
+            m_stopping = true;
+        }
+        m_workReady.notify_all();
+        for (Band& band : m_bands) {
+            if (band.worker.joinable()) band.worker.join();
+            sws_freeContext(band.context);
+            av_frame_free(&band.frame);
+        }
+    }
+
+    bool start(int width, int height, AVPixelFormat format)
+    {
+        const auto target = std::clamp(std::thread::hardware_concurrency() / 2, 2u, 4u);
+        m_bandCount = std::min(height / 4, static_cast<int>(target));
+        if (av_image_fill_linesizes(m_planeWidths, format, width) < 0)
+            return false;
+
+        // Bilinear RGB->4:2:0 chroma uses neighboring rows. Keep two
+        // pairs of source context across each seam and copy only the band's
+        // own rows so the filter sees the same samples as a full-frame scale.
+        constexpr int borderRows = 4;
+        for (int i = 0; i < m_bandCount; ++i) {
+            Band& band = m_bands[i];
+            band.firstRow = (height / 2 * i / m_bandCount) * 2;
+            const int endRow = (height / 2 * (i + 1) / m_bandCount) * 2;
+            band.rows = endRow - band.firstRow;
+            band.inputRow = std::max(0, band.firstRow - borderRows);
+            band.frame = av_frame_alloc();
+            if (!band.frame) return false;
+            band.frame->format = format;
+            band.frame->width = width;
+            band.frame->height = std::min(height, endRow + borderRows) - band.inputRow;
+            if (av_frame_get_buffer(band.frame, 0) < 0)
+                return false;
+        }
+        for (int i = 1; i < m_bandCount; ++i)
+            m_bands[i].worker = std::thread([this, i] { workerLoop(m_bands[i]); });
+        return true;
+    }
+
+    bool configure(const FrameEncoder& encoder, AVPixelFormat sourceFormat)
+    {
+        if (m_sourceFormat == sourceFormat) return true;
+        for (int i = 0; i < m_bandCount; ++i) {
+            Band& band = m_bands[i];
+            sws_freeContext(band.context);
+            band.context = encoder.createPackedScaleContext(sourceFormat, band.frame->height);
+            if (!band.context) return false;
+        }
+        m_sourceFormat = sourceFormat;
+        return true;
+    }
+
+    bool scale(const uint8_t* source, int stride, AVFrame* destination)
+    {
+        {
+            const std::lock_guard<std::mutex> lock(m_mutex);
+            m_source = source;
+            m_stride = stride;
+            m_destination = destination;
+            m_remaining = m_bandCount - 1;
+            ++m_generation;
+        }
+        m_workReady.notify_all();
+        scaleBand(m_bands[0]);
+
+        std::unique_lock<std::mutex> lock(m_mutex);
+        m_workDone.wait(lock, [this] { return m_remaining == 0; });
+        m_source = nullptr;
+        m_destination = nullptr;
+        return std::all_of(m_bands.begin(), m_bands.begin() + m_bandCount,
+                           [](const Band& band) { return band.scaled; });
+    }
+
+private:
+    struct Band {
+        int firstRow = 0;
+        int rows = 0;
+        int inputRow = 0;
+        SwsContext* context = nullptr;
+        AVFrame* frame = nullptr;
+        std::thread worker;
+        bool scaled = false;
+    };
+
+    void scaleBand(Band& band)
+    {
+        const uint8_t* slices[4] = {m_source + static_cast<std::ptrdiff_t>(band.inputRow) * m_stride};
+        const int strides[4] = {m_stride};
+        band.scaled = sws_scale(band.context, slices, strides, 0, band.frame->height,
+                                band.frame->data, band.frame->linesize) == band.frame->height;
+        if (!band.scaled) return;
+
+        const int top = band.firstRow - band.inputRow;
+        for (int plane = 0; plane < 3 && m_planeWidths[plane] > 0; ++plane) {
+            const int shift = plane != 0; // One chroma row per two luma rows.
+            const int dstStride = m_destination->linesize[plane];
+            const int srcStride = band.frame->linesize[plane];
+            av_image_copy_plane(
+                m_destination->data[plane] + static_cast<std::ptrdiff_t>(band.firstRow >> shift) * dstStride,
+                dstStride,
+                band.frame->data[plane] + static_cast<std::ptrdiff_t>(top >> shift) * srcStride,
+                srcStride, m_planeWidths[plane], band.rows >> shift);
+        }
+    }
+
+    void workerLoop(Band& band)
+    {
+        uint64_t seen = 0;
+        std::unique_lock<std::mutex> lock(m_mutex);
+        for (;;) {
+            m_workReady.wait(lock, [&] { return m_stopping || m_generation != seen; });
+            if (m_stopping) return;
+            seen = m_generation;
+            lock.unlock();
+            scaleBand(band);
+            lock.lock();
+            if (--m_remaining == 0) m_workDone.notify_one();
+        }
+    }
+
+    std::array<Band, 4> m_bands;
+    int m_bandCount = 0;
+    int m_planeWidths[4] = {};
+    AVPixelFormat m_sourceFormat = AV_PIX_FMT_NONE;
+    std::mutex m_mutex;
+    std::condition_variable m_workReady;
+    std::condition_variable m_workDone;
+    const uint8_t* m_source = nullptr;
+    int m_stride = 0;
+    AVFrame* m_destination = nullptr;
+    uint64_t m_generation = 0;
+    int m_remaining = 0;
+    bool m_stopping = false;
+};
+
 FrameEncoder::FrameEncoder() = default;
 
 FrameEncoder::~FrameEncoder()
@@ -472,6 +620,8 @@ AVRational FrameEncoder::encoderTimeBase() const
 
 void FrameEncoder::releaseAll()
 {
+    m_packedBands.reset();
+    m_packedBandsUnavailable = false;
     if (m_rgbaToYuvCtx) { sws_freeContext(m_rgbaToYuvCtx); m_rgbaToYuvCtx = nullptr; }
     if (m_rgbToYuvCtx) { sws_freeContext(m_rgbToYuvCtx); m_rgbToYuvCtx = nullptr; }
     m_rgbToYuvSrcFmt = AV_PIX_FMT_NONE;
@@ -769,11 +919,15 @@ bool FrameEncoder::openEncoderWithFallback(const EncodeRequest& req)
                 break;
             }
             if (hardwareMft) {
-                // Hardware MFTs typically accept NV12 for 8-bit video.
+                // Prefer the semi-planar layout for hardware MFT input.
                 if (m_pixFmt == AV_PIX_FMT_YUV420P
                     && encoderSupportsPixelFormat(encoder, AV_PIX_FMT_NV12)) {
                     m_encCtx->pix_fmt = AV_PIX_FMT_NV12;
                     m_pixFmt = AV_PIX_FMT_NV12;
+                } else if (m_pixFmt == AV_PIX_FMT_YUV420P10LE
+                           && encoderSupportsPixelFormat(encoder, AV_PIX_FMT_P010LE)) {
+                    m_encCtx->pix_fmt = AV_PIX_FMT_P010LE;
+                    m_pixFmt = AV_PIX_FMT_P010LE;
                 }
                 av_dict_set(&opts, "hw_encoding", "1", 0);
             }
@@ -1896,86 +2050,110 @@ bool FrameEncoder::pushFrameRgb24(const uint8_t* src, int stride, int64_t pts)
     return pushFramePacked(src, stride, AV_PIX_FMT_RGB24, pts);
 }
 
-bool FrameEncoder::pushFramePacked(const uint8_t* src, int stride,
-                                   int srcPixFmt, int64_t pts)
+bool FrameEncoder::pushFrameRgb48(const uint8_t* src, int stride, int64_t pts)
 {
-    if (!m_opened || m_finalized || !m_encCtx || !src) return false;
+    return pushFramePacked(src, stride, AV_PIX_FMT_RGB48, pts);
+}
+
+bool FrameEncoder::pushFrameRgba64(const uint8_t* src, int stride, int64_t pts)
+{
+    return pushFramePacked(src, stride, AV_PIX_FMT_RGBA64, pts);
+}
+
+SwsContext* FrameEncoder::createPackedScaleContext(AVPixelFormat srcPixFmt, int height) const
+{
+    const int width = m_encCtx->width;
+    SwsContext* context = sws_getContext(width, height, srcPixFmt, width, height,
+                                         m_pixFmt, SWS_BILINEAR, nullptr, nullptr, nullptr);
+    if (!context || !swscolor::matrixEnabledFromEnv()) return context;
+
+    // Resolve the matrix from the full frame geometry for every band.
+    const AVColorSpace dstCs = swscolor::resolveColorspace(
+        m_encCtx->colorspace, width, m_encCtx->height);
+    const AVColorRange dstRange = swscolor::resolveRange(m_encCtx->color_range);
+    int* currentInvTable = nullptr;
+    int* currentTable = nullptr;
+    int currentSrcRange = 0;
+    int currentDstRange = 0;
+    int brightness = 0;
+    int contrast = 0;
+    int saturation = 0;
+    if (sws_getColorspaceDetails(context, &currentInvTable, &currentSrcRange,
+                                 &currentTable, &currentDstRange,
+                                 &brightness, &contrast, &saturation) >= 0) {
+        const int* srcCoeffs = sws_getCoefficients(SWS_CS_DEFAULT);
+        const int* dstCoeffs = sws_getCoefficients(swscolor::swsCoeffsId(dstCs));
+        if (srcCoeffs && dstCoeffs) {
+            (void)sws_setColorspaceDetails(context, srcCoeffs, 1, dstCoeffs,
+                                           dstRange == AVCOL_RANGE_JPEG ? 1 : 0,
+                                           brightness, contrast, saturation);
+        }
+    }
+    return context;
+}
+
+bool FrameEncoder::pushFramePacked(const uint8_t* src, int stride,
+                                   AVPixelFormat srcPixFmt, int64_t pts)
+{
+    if (!isOpen() || !m_encCtx || !src) return false;
     int bpp = 0;
     switch (srcPixFmt) {
     case AV_PIX_FMT_RGB24: bpp = 3; break;
     case AV_PIX_FMT_RGBA:
     case AV_PIX_FMT_BGRA:  bpp = 4; break;
+    case AV_PIX_FMT_RGB48: bpp = 6; break;
+    case AV_PIX_FMT_RGBA64: bpp = 8; break;
     default: return false;
     }
-    if (stride < m_encCtx->width * bpp) return false;
+    const int width = m_encCtx->width;
+    const int height = m_encCtx->height;
+    if (stride < static_cast<int64_t>(width) * bpp || !ensureScratchFrame())
+        return false;
 
-    // Lazy-allocate scratch YUV frame + RGB->YUV swscale context.
-    if (!ensureScratchFrame()) return false;
-    // 入力形式が変わったら swscale コンテキストを作り直す(キー = m_rgbToYuvSrcFmt)。
-    if (m_rgbToYuvCtx && m_rgbToYuvSrcFmt != srcPixFmt) {
-        sws_freeContext(m_rgbToYuvCtx);
-        m_rgbToYuvCtx = nullptr;
-        m_rgbToYuvSrcFmt = AV_PIX_FMT_NONE;
+    // An encoder may still hold the previous scratch buffer.
+    const int rc = av_frame_make_writable(m_scratchFrame);
+    if (rc < 0) {
+        std::fprintf(stderr, "FrameEncoder: av_frame_make_writable failed: %d\n", rc);
+        return false;
     }
-    if (!m_rgbToYuvCtx) {
-        m_rgbToYuvCtx = sws_getContext(
-            m_encCtx->width, m_encCtx->height,
-            static_cast<AVPixelFormat>(srcPixFmt),
-            m_encCtx->width, m_encCtx->height, m_pixFmt,
-            SWS_BILINEAR, nullptr, nullptr, nullptr);
-        if (!m_rgbToYuvCtx) return false;
-        m_rgbToYuvSrcFmt = srcPixFmt;
-        if (swscolor::matrixEnabledFromEnv()) {
-            const AVColorSpace dstCs = swscolor::resolveColorspace(
-                m_encCtx->colorspace, m_encCtx->width, m_encCtx->height);
-            const AVColorRange dstRange =
-                swscolor::resolveRange(m_encCtx->color_range);
-            int *currentInvTable = nullptr;
-            int *currentTable = nullptr;
-            int currentSrcRange = 0;
-            int currentDstRange = 0;
-            int brightness = 0;
-            int contrast = 0;
-            int saturation = 0;
-            if (sws_getColorspaceDetails(m_rgbToYuvCtx, &currentInvTable,
-                                          &currentSrcRange, &currentTable,
-                                          &currentDstRange, &brightness,
-                                          &contrast, &saturation) >= 0) {
-                const int *srcCoeffs = sws_getCoefficients(SWS_CS_DEFAULT);
-                const int *dstCoeffs =
-                    sws_getCoefficients(swscolor::swsCoeffsId(dstCs));
-                if (srcCoeffs && dstCoeffs) {
-                    (void)sws_setColorspaceDetails(
-                        m_rgbToYuvCtx, srcCoeffs, 1, dstCoeffs,
-                        dstRange == AVCOL_RANGE_JPEG ? 1 : 0,
-                        brightness, contrast, saturation);
-                }
+
+    if (!m_packedBandsUnavailable && bpp <= 4
+        && (m_pixFmt == AV_PIX_FMT_NV12 || m_pixFmt == AV_PIX_FMT_YUV420P)
+        && height >= 8 && height % 2 == 0
+        && static_cast<int64_t>(width) * height >= 1920 * 1080) {
+        if (!m_packedBands) {
+            try {
+                auto bands = std::make_unique<PackedBands>();
+                if (bands->start(width, height, m_pixFmt))
+                    m_packedBands = std::move(bands);
+            } catch (const std::exception&) {
+                // A partial pool joins any workers that started before failing.
             }
         }
+        if (m_packedBands && m_packedBands->configure(*this, srcPixFmt)
+            && m_packedBands->scale(src, stride, m_scratchFrame))
+            return pushFrameNative(m_scratchFrame, pts);
+
+        // A band failure can leave partial output. The serial scaler rewrites
+        // the entire scratch frame before any of it is sent to the encoder.
+        m_packedBands.reset();
+        m_packedBandsUnavailable = true;
     }
 
-    // [P1-M2] av_frame_make_writable allocates a fresh buffer if the previous
-    // one is still referenced by a queued packet; ignoring its rc could leave
-    // a shared buffer being concurrently overwritten by sws_scale. Surface
-    // the failure so the caller can abort the encode pipeline.
-    {
-        const int rc = av_frame_make_writable(m_scratchFrame);
-        if (rc < 0) {
-            std::fprintf(stderr,
-                         "FrameEncoder: av_frame_make_writable failed: %d\n",
-                         rc);
-            return false;
-        }
+    if (m_rgbToYuvSrcFmt != srcPixFmt) {
+        sws_freeContext(m_rgbToYuvCtx);
+        m_rgbToYuvCtx = createPackedScaleContext(srcPixFmt, height);
+        m_rgbToYuvSrcFmt = m_rgbToYuvCtx ? srcPixFmt : AV_PIX_FMT_NONE;
     }
-    const uint8_t* srcSlices[1] = { src };
-    int srcStrides[1] = { stride };
-    // 出力スライス高が足りなければ未変換の行が残るので送らない。
-    const int scaledRows = sws_scale(m_rgbToYuvCtx, srcSlices, srcStrides, 0,
-                                     m_encCtx->height, m_scratchFrame->data,
-                                     m_scratchFrame->linesize);
-    if (scaledRows != m_encCtx->height) {
+    if (!m_rgbToYuvCtx) return false;
+
+    const uint8_t* srcSlices[4] = {src};
+    const int srcStrides[4] = {stride};
+    const int scaledRows = sws_scale(m_rgbToYuvCtx, srcSlices, srcStrides, 0, height,
+                                     m_scratchFrame->data, m_scratchFrame->linesize);
+    if (scaledRows != height) {
         std::fprintf(stderr, "FrameEncoder: sws_scale returned %d (expected %d)\n",
-                     scaledRows, m_encCtx->height);
+                     scaledRows, height);
         return false;
     }
 
@@ -1990,12 +2168,17 @@ bool FrameEncoder::pushFrame(const QImage& image, int64_t pts)
     if (!m_opened || m_finalized || !m_encCtx || image.isNull()
         || image.width() != m_encCtx->width
         || image.height() != m_encCtx->height) return false;
-    // サイズが一致する 32bit 形式は RGB888 への変換コピーを省き、そのまま
-    // swscale に渡す(constBits なので detach しない)。Premultiplied は除外。
-    // keepAlpha 時は従来どおり RGB888 経由(アルファ不透明)を保つため対象外。
+    // Straight RGBA/BGRA can go directly to swscale. Preserve all 16
+    // source bits for P010 input when Qt supplies a straight RGBA64 image.
+    // keepAlpha retains the opaque RGB888 fallback of this convenience API.
     if (!m_keepAlpha) {
-        int packedFmt = AV_PIX_FMT_NONE;
+        AVPixelFormat packedFmt = AV_PIX_FMT_NONE;
         switch (image.format()) {
+        case QImage::Format_RGBA64:
+        case QImage::Format_RGBX64:
+            if (m_pixFmt == AV_PIX_FMT_P010LE)
+                packedFmt = AV_PIX_FMT_RGBA64;
+            break;
         case QImage::Format_RGBA8888:
         case QImage::Format_RGBX8888:
             packedFmt = AV_PIX_FMT_RGBA;
@@ -2037,6 +2220,7 @@ std::optional<std::string> FrameEncoder::finalize()
         return std::string("Failed to drain audio resampler");
     }
     m_finalized = true;
+    m_packedBands.reset();
     m_singlePassAudioPaddedSamples = 0;
 
     if (m_encCtx) {
