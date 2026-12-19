@@ -1,5 +1,5 @@
 // Phase 3 Track B: VRAM 常駐 GPU チェーンと本番耐性の R3 受け入れセルフテスト。
-//   runGpuChainParitySelftest        (--selftest=gpu-chain-parity, 9 gates)
+//   runGpuChainParitySelftest        (--selftest=gpu-chain-parity, 12 gates)
 //     G1: identity チェーンの bit-exact (maxChannelDiff == 0)
 //     G2: 非 identity の Grade / FX で alpha を保持 (alphaDiff == 0)
 //     G3: runFullClipChain vs processGrade -> processFx (maxDiff <= 2, MSE <= 1.0)
@@ -16,6 +16,7 @@
 //         Bloom -> Bloom / LGG -> Bloom / LGG -> Exposure(+4) / 別々の調整クリップの Bloom -> Bloom
 //         (Adj->Adj、renderFrameAt) の ±1 LSB 増幅の回帰 (純 CPU と maxRgb == 0)。
 //     G7-G9: RadialBlur (Spin / Zoom), Sharpen, Vignette の CPU parity と境界条件。
+//     G10-G12: Glow, 3-pass BoxBlur, Mosaic の CPU parity と境界条件。
 //   runGpuFallbackRobustnessSelftest (--selftest=gpu-fallback-robustness, 7 gates)
 //     G1: RGBA64 は GPU を辞退し、circuit breaker に数えない
 //     G2: 過大サイズ / 空画像は null を返し、クラッシュしない
@@ -1180,6 +1181,68 @@ int runGpuChainParitySelftest()
         }
         ok &= checkFallback(VideoEffect::createVignette(0.65, 0.45));
         gate("G9_VignetteCpuParity", ok);
+    }
+    {
+        auto glow = [&](const char *name, const QImage &input, double t, double r, double intensity) {
+            return checkEffect(name, input, VideoEffect::createGlow(t, r, intensity),
+                [&](double *ms, QString *err) { return gpu.applyGlow(input, t, r, intensity, ms, err); },
+                [&](double *ms) { return gpupipe::tryGpuApplyGlow(input, t, r, intensity, ms); });
+        };
+        bool ok = glow("Glow opaque", makeOpaqueCopy(pattern), 170, 14, 1.8);
+        ok &= glow("Glow translucent", pattern, 170, 14, 1.8);
+        ok &= glow("Glow unblurred", src, 170, 0, 1.8);
+        ok &= glow("Glow clamped", src, -1, 100, 4);
+        for (double intensity : {0.0, -1.0}) {
+            ok &= gpu.applyGlow(src, 170, 14, intensity).cacheKey() == src.cacheKey();
+            ok &= gpupipe::tryGpuApplyGlow(src, 170, 14, intensity).cacheKey() == src.cacheKey();
+        }
+        for (double bad : {nanParam, infParam}) {
+            ok &= gpu.applyGlow(src, bad, 14, 1.8).isNull();
+            ok &= gpu.applyGlow(src, 170, bad, 1.8).isNull();
+            ok &= gpu.applyGlow(src, 170, 14, bad).isNull();
+            ok &= declined(gpupipe::tryGpuApplyGlow(src, bad, 14, 1.8));
+            ok &= declined(gpupipe::tryGpuApplyGlow(src, 170, bad, 1.8));
+            ok &= declined(gpupipe::tryGpuApplyGlow(src, 170, 14, bad));
+        }
+        ok &= declined(gpupipe::tryGpuApplyGlow(unsupported, 170, 14, 1.8));
+        ok &= checkFallback(VideoEffect::createGlow(170, 14, 1.8));
+        gate("G10_GlowCpuParity", ok);
+    }
+    {
+        auto blur = [&](const QImage &input, double radius) {
+            return checkEffect("BoxBlur", input, VideoEffect::createBlur(radius),
+                [&](double *ms, QString *err) { return gpu.applyBoxBlur(input, radius, ms, err); },
+                [&](double *ms) { return gpupipe::tryGpuApplyBoxBlur(input, radius, ms); });
+        };
+        bool ok = blur(pattern, 6);
+        ok &= blur(makeTestImage(7, 1), 64.9);
+        ok &= blur(src, -1);
+        for (double bad : {100.0, 65.0, std::numeric_limits<double>::max(), nanParam, infParam}) {
+            ok &= gpu.applyBoxBlur(src, bad).isNull();
+            ok &= declined(gpupipe::tryGpuApplyBoxBlur(src, bad));
+        }
+        ok &= declined(gpupipe::tryGpuApplyBoxBlur(unsupported, 6));
+        ok &= checkFallback(VideoEffect::createBlur(6));
+        gate("G11_BoxBlurCpuParity", ok);
+    }
+    {
+        auto mosaic = [&](const QImage &input, double size) {
+            return checkEffect("Mosaic", input, VideoEffect::createMosaic(size),
+                [&](double *ms, QString *err) { return gpu.applyMosaic(input, size, ms, err); },
+                [&](double *ms) { return gpupipe::tryGpuApplyMosaic(input, size, ms); }, 0);
+        };
+        bool ok = mosaic(pattern, 12);
+        // 1920 and 1080 are both multiples of 12. Exercise both partial edges separately.
+        ok &= mosaic(makeTestImage(1919, 1079), 12);
+        ok &= mosaic(makeTestImage(65, 67), 64.9);
+        ok &= mosaic(src, -1);
+        for (double bad : {128.0, 65.0, std::numeric_limits<double>::max(), nanParam, infParam}) {
+            ok &= gpu.applyMosaic(src, bad).isNull();
+            ok &= declined(gpupipe::tryGpuApplyMosaic(src, bad));
+        }
+        ok &= declined(gpupipe::tryGpuApplyMosaic(unsupported, 12));
+        ok &= checkFallback(VideoEffect::createMosaic(12));
+        gate("G12_MosaicCpuParity", ok);
     }
 
     return gate.finish("gpu-chain-parity");
