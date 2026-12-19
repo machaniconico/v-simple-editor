@@ -74,7 +74,8 @@ public:
     explicit UndoManager(QObject *parent = nullptr);
 
     void saveState(const TimelineState &state, const QString &description,
-                   const QVector<Marker> &addedMarkers = {});
+                   const QVector<Marker> &addedMarkers = {},
+                   const QVector<Marker> &removedMarkers = {});
     bool canUndo() const { return m_undoStack.size() > 1; }
     bool canRedo() const { return !m_redoStack.isEmpty(); }
 
@@ -84,6 +85,8 @@ public:
     QString undoDescription() const;
     QString redoDescription() const;
 
+    int indexOfId(quint64 id) const;
+    quint64 currentId() const { return m_undoStack.isEmpty() ? 0 : m_undoStack.top().id; }
     int currentIndex() const { return m_undoStack.size() - 1; }
 
     // saveState の累積回数。MAX_UNDO で先頭が落ちて size が変わらなくても増えるので、
@@ -131,6 +134,7 @@ private:
         QString description;
         quint64 id = 0;
         QVector<Marker> addedMarkers;
+        QVector<Marker> removedMarkers;
     };
 
     QStack<Entry> m_undoStack;

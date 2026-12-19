@@ -56,6 +56,7 @@
 #include <QFileInfo>
 #include <QSignalBlocker>
 #include <QScopedValueRollback>
+#include <QScopeGuard>
 #include <QRubberBand>
 #include <QSet>
 #include <QThread>
@@ -4433,6 +4434,7 @@ Timeline::Timeline(QWidget *parent) : QWidget(parent)
     setObjectName(QStringLiteral("mainTimeline"));
     m_undoManager = new UndoManager(this);
     connect(m_undoManager, &UndoManager::undoAddedMarkers, this, [this](QVector<Marker> &markers) {
+        QScopedValueRollback<bool> restoring(m_restoringState, true);
         QSet<int> ids;
         for (const Marker &marker : std::as_const(markers))
             ids.insert(marker.id);
@@ -4448,6 +4450,7 @@ Timeline::Timeline(QWidget *parent) : QWidget(parent)
             replaceMarkers(kept, false);
     }, Qt::DirectConnection);
     connect(m_undoManager, &UndoManager::redoAddedMarkers, this, [this](const QVector<Marker> &markers) {
+        QScopedValueRollback<bool> restoring(m_restoringState, true);
         QVector<Marker> restored = m_markersData;
         restored += markers;
         replaceMarkers(restored, false);
@@ -12653,10 +12656,8 @@ void Timeline::setClipKeyframes(const KeyframeManager &km)
 bool Timeline::setClipKeyframes(TrackKind kind, int trackIndex, int clipIndex,
                                 const KeyframeManager &km)
 {
-    if (kind != TrackKind::Video)
-        return false;
-    TimelineTrack *track = trackAt(false, trackIndex);
-    if (!track)
+    TimelineTrack *track = trackAt(kind == TrackKind::Audio, trackIndex);
+    if (!track || track->isLocked())
         return false;
     QVector<ClipInfo> clips = track->clips();
     if (clipIndex < 0 || clipIndex >= clips.size())
@@ -15365,6 +15366,7 @@ void Timeline::captureExternalTrackStateForCompoundEdit()
 
 void Timeline::captureExternalTrackState()
 {
+    if (m_inAtomicEdit) return;
     if (m_collectExternalTrackState)
         m_undoManager->updateCurrentExternalTrackState(m_collectExternalTrackState());
 }
@@ -15385,6 +15387,7 @@ void Timeline::setSidecarStateHooks(std::function<QJsonObject()> collect,
 
 void Timeline::absorbIntoCurrentUndoPoint()
 {
+    if (m_inAtomicEdit) return;
     // US-2308: a live drag / motion burst takes its point first, so the replace below lands
     // on the burst's point (drag + this edit) and not on the point before the burst.
     emit aboutToSaveUndoState();
@@ -15405,8 +15408,52 @@ void Timeline::saveUndoSnapshot(const TimelineState &snapshot, const QString &la
     updateConnectionOverlay();
 }
 
-void Timeline::saveUndoState(const QString &description, const QVector<Marker> &addedMarkers)
+bool Timeline::runAtomicEdit(const QString &label, const std::function<bool()> &edit)
 {
+    if (m_inAtomicEdit) return false;
+    // Do not flush a pending UI undo burst unless this edit commits.
+    const TimelineState before = captureUndoSnapshot();
+    const auto markersBefore = m_markersData;
+    const int nextId = m_nextMarkerId;
+    // Marker signals belong to this undo point, not an independent dirty edit.
+    QScopedValueRollback<bool> covered(m_switchingInsideUndoPoint, true);
+    {
+        QScopedValueRollback<bool> batching(m_inAtomicEdit, true);
+        auto rollback = qScopeGuard([&] {
+            m_nextMarkerId = nextId;
+            m_markersData = markersBefore;
+            restoreState(before);
+        });
+        if (!edit()) return false;
+        rollback.dismiss();
+    }
+    // Keep marker deltas so unrelated manual markers survive undo/redo.
+    const auto difference = [](const QVector<Marker> &a, const QVector<Marker> &b) {
+        QSet<int> ids;
+        for (const auto &m : b) ids.insert(m.id);
+        QVector<Marker> result;
+        for (const auto &m : a)
+            if (!ids.contains(m.id)) result.append(m);
+        return result;
+    };
+    const auto added = difference(m_markersData, markersBefore);
+    const auto removed = difference(markersBefore, m_markersData);
+    if (m_trackStructureRevision != before.trackStructureRevision)
+        m_undoManager->updateCurrentExternalTrackState(before.externalTrackState);
+    saveUndoState(label, added, removed);
+    if (!added.isEmpty() || !removed.isEmpty()) emit markersChanged();
+    return true;
+}
+
+void Timeline::saveUndoState(const QString &description, const QVector<Marker> &addedMarkers,
+                             const QVector<Marker> &removedMarkers)
+{
+    if (m_inAtomicEdit) {
+        reconcileConnectedClips();
+        flushPendingKeyRemap();
+        captureReconcileBaseline();
+        return;
+    }
     emit aboutToSaveUndoState();
     // An emptied history (load / new project: UndoManager::clear) starts from
     // an empty baseline, so its first reconcile only re-derives offsets.
@@ -15414,7 +15461,7 @@ void Timeline::saveUndoState(const QString &description, const QVector<Marker> &
         clearReconcileBaseline();
     reconcileConnectedClips();
     flushPendingKeyRemap();
-    m_undoManager->saveState(currentState(), description, addedMarkers);
+    m_undoManager->saveState(currentState(), description, addedMarkers, removedMarkers);
     puppet::recordTimelineUndoSnapshot(this, m_undoManager->currentIndex());
     captureReconcileBaseline();
     updateConnectionOverlay();
@@ -18096,7 +18143,7 @@ int Timeline::addMarker(qint64 timelineUs, const QString &label, QColor color)
     m.color = color.isValid() ? color : QColor(QStringLiteral("#ff5050"));
     insertMarkerSorted(m_markersData, m);
     if (m_markerLane) m_markerLane->update();
-    emit markersChanged();
+    if (!m_inAtomicEdit) emit markersChanged();
     return m.id;
 }
 
@@ -18106,7 +18153,7 @@ bool Timeline::removeMarker(int id)
         if (m_markersData[i].id == id) {
             m_markersData.removeAt(i);
             if (m_markerLane) m_markerLane->update();
-            emit markersChanged();
+            if (!m_inAtomicEdit) emit markersChanged();
             return true;
         }
     }
@@ -18133,7 +18180,7 @@ bool Timeline::updateMarker(int id, const Marker &updated)
                 insertMarkerSorted(m_markersData, copy);
             }
             if (m_markerLane) m_markerLane->update();
-            emit markersChanged();
+            if (!m_inAtomicEdit) emit markersChanged();
             return true;
         }
     }

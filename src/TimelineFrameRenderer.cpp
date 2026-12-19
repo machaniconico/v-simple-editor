@@ -1,4 +1,5 @@
 #include "TimelineFrameRenderer.h"
+#include "LensEdgeFill.h"
 #include "ExternalPluginChain.h"
 #include "EffectParamSchema.h"
 #include "gpu/GpuShaderPipeline.h"
@@ -700,7 +701,8 @@ gpupipe::GpuEffectOp gpuEffectOp(const VideoEffect &effect)
     if (effect.type == VideoEffectType::LensDistortion) {
         op.centerX = effectctrl::paramValue(effect, QStringLiteral("centerX"));
         op.centerY = effectctrl::paramValue(effect, QStringLiteral("centerY"));
-        op.transparentEdge = VideoEffectProcessor::isTransparentEdgeFillActive();
+        op.transparentEdge = videoeffect::transparentLensEdge(
+            effect, VideoEffectProcessor::isTransparentEdgeFillActive());
     }
     return op;
 }
@@ -711,6 +713,8 @@ QImage applyClipEffect(const QImage &input, const VideoEffect &effect, bool late
         && gpupipe::gpuShaderPipeEnabled() && !gpupipe::isGpuCircuitBroken()) {
         const auto op = gpuEffectOp(effect);
         if (gpupipe::canGpuApplyEffect(input.size(), op)) {
+            // Each GPU op already has its resolved edge fill.
+            const VideoEffectProcessor::TransparentEdgeFillScope perOpFill(false);
             const QImage gpu = gpupipe::tryGpuApplyEffectChain(input, {op});
             if (!gpu.isNull())
                 return gpu;
@@ -718,6 +722,14 @@ QImage applyClipEffect(const QImage &input, const VideoEffect &effect, bool late
         }
     }
     return VideoEffectProcessor::applyEffect(input, effect);
+}
+
+bool needsLensAlphaCarry(const QVector<VideoEffect> &effects, bool mediaHasAlpha)
+{
+    return std::any_of(effects.begin(), effects.end(), [mediaHasAlpha](const VideoEffect &e) {
+        return e.enabled && e.type == VideoEffectType::LensDistortion
+            && videoeffect::transparentLensEdge(e, mediaHasAlpha);
+    });
 }
 
 bool usesTransparentLensEdge(const ClipInfo &clip, const QVector<VideoEffect> &effects)
@@ -772,6 +784,7 @@ QImage tryFusedClipFx(const QImage &native, const ClipInfo &clip, double seconds
     const auto effects = clipanim::effectiveEffectsAt(clip, seconds);
     const bool transparentEdge = usesTransparentLensEdge(clip, effects);
     const VideoEffectProcessor::TransparentEdgeFillScope edgeFill(transparentEdge);
+    const bool carryLensAlpha = needsLensAlphaCarry(effects, transparentEdge);
     std::vector<gpupipe::GpuEffectOp> ops;
     for (const auto &effect : effects) {
         if (!effect.enabled) continue;
@@ -786,10 +799,12 @@ QImage tryFusedClipFx(const QImage &native, const ClipInfo &clip, double seconds
             return {};
         // Grade preserves input alpha. The fused pipeline also detects
         // translucent native frames before dispatch, as applyClipFxPack does.
-        op.carryAlpha = transparentEdge;
+        op.carryAlpha = carryLensAlpha;
         ops.push_back(op);
     }
     if (ops.empty()) return {};
+    // Each GPU op already has its resolved edge fill.
+    const VideoEffectProcessor::TransparentEdgeFillScope perOpFill(false);
     const QImage out = gpupipe::tryGpuApplyGradeAndEffectChain(native, grade, ops);
     if (out.isNull())
         recordTransientGpuFallback();
@@ -860,7 +875,8 @@ QImage applyClipFxPack(const QImage &graded, const ClipInfo &clip,
     const bool hasKeyer = std::any_of(effects.begin(), effects.end(), [](const VideoEffect &e) {
         return e.enabled && videoeffect::isKeyer(e.type);
     });
-    const bool carry = hasKeyer || roto::hasTranslucentPixel(graded) || transparentEdge;
+    const bool carry = hasKeyer || roto::hasTranslucentPixel(graded)
+        || needsLensAlphaCarry(effects, transparentEdge);
     if (carry)
         alphaCarryLoopEntries.fetch_add(1, std::memory_order_relaxed);
 
@@ -917,6 +933,8 @@ QImage applyClipFxPack(const QImage &graded, const ClipInfo &clip,
             // the carrier. Only a later lens needs both planes.
             const bool needsCarrier = firstMove != tail.end() && firstMove->type == VideoEffectType::LensDistortion;
             if (!separate || restoreCarried || !needsCarrier) {
+                // Each GPU op already has its resolved edge fill.
+                const VideoEffectProcessor::TransparentEdgeFillScope perOpFill(false);
                 QImage gpu = gpupipe::tryGpuApplyEffectChain(in, tail);
                 if (!gpu.isNull()) {
                     if (separate && firstMove == tail.end())

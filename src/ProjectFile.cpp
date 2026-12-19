@@ -2137,7 +2137,7 @@ QJsonObject ProjectFile::effectToJson(const VideoEffect &e)
     obj["param2"] = e.param2;
     obj["param3"] = e.param3;
     if (!e.mask.isDefault()) obj["mask"] = e.mask.toJson();
-    obj["keyColor"] = e.keyColor.name();
+    obj["keyColor"] = e.keyColor.name(e.keyColor.alpha() == 255 ? QColor::HexRgb : QColor::HexArgb);
     if (e.startSec != -1.0)
         obj["startSec"] = e.startSec;
     if (e.endSec != -1.0)

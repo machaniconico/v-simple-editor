@@ -1,4 +1,11 @@
 #include "McpEditorTools.h"
+#include "../AIHighlight.h"
+#include "../EffectParamSchema.h"
+#include "../EffectKeyframeEdits.h"
+#include "../LensEdgeFill.h"
+#include "../RotoApply.h"
+#include "../SmartEditAssistant.h"
+#include <QPainter>
 #include "../ExternalPluginChain.h"
 #include "../ShortcutManager.h"
 #include "../SurroundMeterLimiter.h"
@@ -790,6 +797,445 @@ bool readVideoClipTarget(const QJsonObject& args, MainWindow* window,
     return true;
 }
 
+QJsonObject allRequired(const QJsonObject &properties)
+{
+    return outputSchemaOf(properties, properties.keys());
+}
+
+const QJsonObject numberField{{"type", "number"}};
+const QJsonObject integerField{{"type", "integer"}};
+const QJsonObject stringField{{"type", "string"}};
+const QJsonObject boolField{{"type", "boolean"}};
+
+QJsonObject arrayField(const QJsonObject &items)
+{
+    return {{"type", "array"}, {"items", items}};
+}
+
+struct EffectSpec {
+    const char *name;
+    VideoEffect defaults;
+    const char *description;
+
+    // Query type support with ordinary factory parameters. An individual
+    // render can still fall back to CPU for extreme parameters or small images.
+    bool gpu() const
+    {
+        return gpupipe::canGpuApplyEffect(QSize(1920, 1080),
+            {defaults.type, defaults.param1, defaults.param2, defaults.param3});
+    }
+};
+
+VideoEffect schemaEffect(VideoEffectType type)
+{
+    VideoEffect effect;
+    effect.type = type;
+    for (const auto &field : effectctrl::paramSchemaFor(type))
+        effectctrl::setParamValue(effect, field.name, field.defaultVal);
+    return effect;
+}
+
+const QVector<EffectSpec> &effectCatalog()
+{
+    static const QVector<EffectSpec> catalog{
+        {"BoxBlur", VideoEffect::createBlur(), "p1=radius"},
+        {"Sharpen", VideoEffect::createSharpen(), "p1=amount(0-10)"},
+        {"Mosaic", VideoEffect::createMosaic(), "p1=blockSize(2-100)"},
+        {"ChromaKey", VideoEffect::createChromaKey(), "p1=tolerance, p2=softness"},
+        {"Vignette", VideoEffect::createVignette(), "p1=intensity(0-1), p2=radius(0-1)"},
+        {"Sepia", VideoEffect::createSepia(), "p1=intensity(0-1)"},
+        {"Grayscale", VideoEffect::createGrayscale(), "No parameters"},
+        {"Invert", VideoEffect::createInvert(), "No parameters"},
+        {"Noise", VideoEffect::createNoise(), "p1=amount(0-100)"},
+        {"DisplacementMap", VideoEffect::createDisplacementMap(), "p1=hAmount(-200..200), p2=vAmount(-200..200), p3=mapMode(0=fractal,1=luminance)"},
+        {"FractalNoiseGen", VideoEffect::createFractalNoise(), "p1=scale/frequency, p2=octaves(1..8), p3=evolution(time offset)"},
+        {"GaussianBlur", VideoEffect::createGaussianBlur(), "p1=radius/sigma"},
+        {"DirectionalBlur", VideoEffect::createDirectionalBlur(), "p1=angleDegrees, p2=lengthPx"},
+        {"RadialBlur", VideoEffect::createRadialBlur(), "p1=amount, p2=mode(0=spin,1=zoom)"},
+        {"Glow", VideoEffect::createGlow(), "p1=threshold, p2=radius, p3=intensity"},
+        {"FindEdges", VideoEffect::createFindEdges(), "p1=intensity"},
+        {"Emboss", VideoEffect::createEmboss(), "p1=angleDegrees, p2=amount"},
+        {"Posterize", VideoEffect::createPosterize(), "p1=levels"},
+        {"Threshold", VideoEffect::createThreshold(), "p1=level"},
+        {"Solarize", VideoEffect::createSolarize(), "p1=threshold"},
+        {"Levels", VideoEffect::createLevels(), "p1=inputBlack(0..255), p2=inputWhite(0..255), p3=gamma(0.1..5.0)"},
+        {"Tint", VideoEffect::createTint(), "p1=amount(0..1), keyColor=highlight tint"},
+        {"BlackWhite", VideoEffect::createBlackWhite(), "p1=redWeight, p2=greenWeight, p3=blueWeight"},
+        {"Exposure", VideoEffect::createExposure(), "p1=stops(-5..5)"},
+        {"HueSaturation", VideoEffect::createHueSaturation(), "p1=hueDegrees(-180..180), p2=saturation(-100..100), p3=lightness(-100..100)"},
+        {"RGBSplit", VideoEffect::createRGBSplit(), "p1=offsetX(-50..50), p2=offsetY(-50..50)"},
+        {"WaveWarp", VideoEffect::createWaveWarp(), "p1=amplitude(0..100), p2=wavelength(1..500), p3=phase(0..360)"},
+        {"Ripple", VideoEffect::createRipple(), "p1=amplitude(0..100), p2=wavelength(1..500), p3=phase(0..360)"},
+        {"GlitchVHS", VideoEffect::createGlitchVHS(), "p1=intensity(0..1), p2=blockHeight(4..64), p3=seed(0..1000)"},
+        {"GradientRamp", VideoEffect::createGradientRamp(), "p1=type(0=linear,1=radial), p2=angleDegrees, p3=opacity(0..1), keyColor=start color"},
+        {"Fill", VideoEffect::createFill(), "p1=opacity(0..1), keyColor=fill color"},
+        {"Bloom", VideoEffect::createBloom(), "p1=threshold, p2=radius, p3=intensity"},
+        {"Scanlines", VideoEffect::createScanlines(), "p1=lineSpacing(2..20), p2=darkness(0..1), p3=opacity(0..1)"},
+        {"Halftone", VideoEffect::createHalftone(), "p1=dotSize(2..30), p2=angleDegrees"},
+        {"Curves", VideoEffect::createCurves(), "p1=shadows(-100..100), p2=highlights(-100..100), p3=midContrast(-100..100)"},
+        {"ChannelMixer", VideoEffect::createChannelMixer(), "p1=redFromRed%(0..200), p2=greenFromGreen%(0..200), p3=blueFromBlue%(0..200)"},
+        {"Vibrance", VideoEffect::createVibrance(), "p1=vibrance(-100..100)"},
+        {"PhotoFilter", VideoEffect::createPhotoFilter(), "p1=density(0..100), keyColor=filter color"},
+        {"Tritone", VideoEffect::createTritone(), "p1=blend(0..1), keyColor=shadow color"},
+        {"BrightnessContrast", VideoEffect::createBrightnessContrast(), "p1=brightness(-100..100), p2=contrast(-100..100)"},
+        {"Bulge", VideoEffect::createBulge(), "p1=amount(-100..100), p2=radius(0..1)"},
+        {"Twirl", VideoEffect::createTwirl(), "p1=angleDegrees, p2=radius(0..1)"},
+        {"Mirror", VideoEffect::createMirror(), "p1=mode(0=left->right,1=right->left,2=top->bottom,3=bottom->top). No neutral mode; mode<0 is no-op."},
+        {"PolarCoordinates", VideoEffect::createPolarCoordinates(), "p1=type(0=rect->polar,1=polar->rect), p2=amount(0..1)"},
+        {"MotionTile", VideoEffect::createMotionTile(), "p1=tilesX(1..10), p2=tilesY(1..10), p3=mirrorEdges(0/1). 1x1 is no-op."},
+        {"CornerPinSimple", VideoEffect::createCornerPinSimple(), "p1=horizontalTilt(-100..100), p2=verticalTilt(-100..100)"},
+        {"FilmGrain", VideoEffect::createFilmGrain(), "p1=amount(0..1), p2=size(1..4), p3=colorAmount(0..1), keyColor.red=seedPerFrame(0/1)"},
+        {"Echo", VideoEffect::createEcho(), "p1=delaySec(0.02..2), p2=count(1..8), p3=decay(0..1), keyColor.red=blend(0=Add,1=Screen,2=Lighten,3=Normal)"},
+        {"LensDistortion", VideoEffect::createLensDistortion(), "p1=k1, p2=k2, p3=scale, centerX/Y=-0.5..0.5, transparentEdge overrides media alpha"},
+        {"RollingShutterRepair", VideoEffect::createRollingShutterRepair(), "p1=rate, p2=direction, p3=strength"},
+        {"Flip", schemaEffect(VideoEffectType::Flip), "p1=mode(0=horizontal,1=vertical,2=both), p2/p3 unused."},
+        {"LumaKey", VideoEffect::createLumaKey(), "p1=lower, p2=upper, p3=softness"},
+        {"ColorKey", VideoEffect::createColorKey(), "p1=tolerance, p2=softness, keyColor=color"},
+        {"LogToRec709", VideoEffect::createLogToRec709(), "p1=input log, p2=exposure stops, p3=output"},
+        {"WarpWave", schemaEffect(VideoEffectType::WarpWave), "p1=amplitude px(0..100), p2=cycles over height(0.1..20), p3=phase cycles(0..1)"},
+        {"WarpRipple", schemaEffect(VideoEffectType::WarpRipple), "p1=amplitude px(0..100), p2=cycles over short side(0.1..20), p3=radius/short side(0..1)"},
+        {"WarpSpherize", schemaEffect(VideoEffectType::WarpSpherize), "p1=amount(-1..1), p2=radius/short side(0..1)"},
+        {"WarpFisheye", schemaEffect(VideoEffectType::WarpFisheye), "p1=amount(0..1), fixed radius=short side/2"},
+        {"WarpPinch", schemaEffect(VideoEffectType::WarpPinch), "p1=amount(0..1), p2=radius/short side(0..1)"},
+        {"BroadcastSafe", VideoEffect::createBroadcastSafe(), "p1=standard, p2=max chroma"},
+        {"LeaveColor", VideoEffect::createLeaveColor(), "p1=tolerance, p2=desaturation, keyColor=color"},
+    };
+    return catalog;
+}
+
+const EffectSpec *findEffect(QString name)
+{
+    name = name.toLower().remove('_').remove('-').remove(' ');
+    if (name == "blur") name = "boxblur";
+    if (name == "fractalnoise") name = "fractalnoisegen";
+    for (const auto &spec : effectCatalog())
+        if (name.compare(QLatin1String(spec.name), Qt::CaseInsensitive) == 0)
+            return &spec;
+    return nullptr;
+}
+
+QJsonObject effectFields()
+{
+    return {{"enabled", boolField}, {"param1", numberField}, {"param2", numberField},
+            {"param3", numberField}, {"keyColor", QJsonObject{{"type", "string"},
+                {"pattern", "^#([a-fA-F0-9]{6}|[a-fA-F0-9]{8})$"}}},
+            {"centerX", numberField}, {"centerY", numberField}, {"transparentEdge", boolField}};
+}
+
+QJsonObject effectSchema()
+{
+    return allRequired(mergedProperties(effectFields(),
+        {{"index", integerField}, {"type", stringField}, {"gpuAccelerated", boolField}}));
+}
+
+QJsonObject effectJson(const VideoEffect &e, int index, const QString &path)
+{
+    QString name = "None";
+    bool gpu = false;
+    for (const auto &spec : effectCatalog()) {
+        if (spec.defaults.type == e.type) {
+            name = QString::fromLatin1(spec.name);
+            gpu = spec.gpu();
+            break;
+        }
+    }
+    const bool lens = e.type == VideoEffectType::LensDistortion;
+    return {{"index", index}, {"type", name}, {"enabled", e.enabled},
+            {"param1", e.param1}, {"param2", e.param2}, {"param3", e.param3},
+            {"keyColor", e.keyColor.name(lens || e.keyColor.alpha() == 255 ? QColor::HexRgb : QColor::HexArgb)},
+            {"centerX", lens ? effectctrl::paramValue(e, "centerX") : 0.0},
+            {"centerY", lens ? effectctrl::paramValue(e, "centerY") : 0.0},
+            {"transparentEdge", lens && videoeffect::transparentLensEdge(e, roto::probeMediaHasAlpha(path))},
+            {"gpuAccelerated", gpu}};
+}
+
+QJsonArray effectsJson(const ClipInfo &clip)
+{
+    QJsonArray items;
+    for (int i = 0; i < clip.effects.size(); ++i)
+        items.append(effectJson(clip.effects.at(i), i, clip.filePath));
+    return items;
+}
+
+bool patchEffect(VideoEffect &e, const QJsonObject &args, QString *err)
+{
+    for (const QString &key : {QStringLiteral("enabled"), QStringLiteral("transparentEdge")})
+        if (args.contains(key) && !args.value(key).isBool())
+            return setError(err, key + " must be boolean");
+    e.enabled = args.value("enabled").toBool(e.enabled);
+    if ((args.contains("param1") && !finiteNumberForMcp(args, "param1", &e.param1, err))
+        || (args.contains("param2") && !finiteNumberForMcp(args, "param2", &e.param2, err))
+        || (args.contains("param3") && !finiteNumberForMcp(args, "param3", &e.param3, err)))
+        return false;
+    const bool lens = e.type == VideoEffectType::LensDistortion;
+    if (args.contains("keyColor")) {
+        const QString hex = args.value("keyColor").toString();
+        const QColor color(hex);
+        if (!hex.startsWith('#') || (hex.size() != 7 && hex.size() != 9) || !color.isValid())
+            return setError(err, "keyColor must be #RRGGBB or #AARRGGBB");
+        const int alpha = e.keyColor.alpha();
+        e.keyColor = color;
+        if (lens) e.keyColor.setAlpha(alpha);
+    }
+    if (!lens && (args.contains("centerX") || args.contains("centerY") || args.contains("transparentEdge")))
+        return setError(err, "centerX, centerY and transparentEdge apply only to LensDistortion");
+    for (const QString &key : {QStringLiteral("centerX"), QStringLiteral("centerY")}) {
+        if (!args.contains(key)) continue;
+        double value;
+        if (!finiteNumberForMcp(args, key, &value, err)) return false;
+        if (value < -0.5 || value > 0.5)
+            return setError(err, key + " must be in [-0.5, 0.5]");
+        effectctrl::setParamValue(e, key, value);
+    }
+    if (args.contains("transparentEdge"))
+        videoeffect::setTransparentLensEdge(e, args.value("transparentEdge").toBool());
+    return true;
+}
+
+enum class EffectEdit { Add, Update, Remove };
+
+QJsonObject editEffects(EffectEdit edit, const QJsonObject &args, ClipInfo &clip, QString *err)
+{
+    auto &effects = clip.effects;
+    int index = -1;
+    if (edit == EffectEdit::Add) {
+        const auto *spec = findEffect(args.value("type").toString());
+        if (!spec)
+            return setError(err, "Unknown effect type. See list_effects."), QJsonObject{};
+        if (!nonNegativeInteger(args, "insertIndex", int(effects.size()), &index, err)) return {};
+        if (index > effects.size())
+            return setError(err, "insertIndex out of range"), QJsonObject{};
+        effectctrl::shiftEffectKeyframeTracks(clip.keyframes, index, 1);
+        effects.insert(index, spec->defaults);
+    } else {
+        if (args.contains("all") && !args.value("all").isBool())
+            return setError(err, "all must be boolean"), QJsonObject{};
+        const bool all = args.value("all").toBool();
+        if (all == args.contains("effectIndex"))
+            return setError(err, "Specify effectIndex or all=true exclusively"), QJsonObject{};
+        if (!nonNegativeInteger(args, "effectIndex", -1, &index, err)) return {};
+        if (index >= effects.size())
+            return setError(err, "effectIndex out of range"), QJsonObject{};
+        if (edit == EffectEdit::Remove) {
+            const int removed = all ? int(effects.size()) : 1;
+            if (all) {
+                for (int i = removed - 1; i >= 0; --i)
+                    effectctrl::removeEffectKeyframeTracks(clip.keyframes, i);
+                effects.clear();
+            } else {
+                effectctrl::removeEffectKeyframeTracks(clip.keyframes, index);
+                effects.removeAt(index);
+            }
+            return {{"ok", true}, {"removedCount", removed}, {"remainingCount", int(effects.size())}};
+        }
+    }
+    if (!patchEffect(effects[index], args, err)) return {};
+    QJsonObject result{{"ok", true}, {"effectIndex", index},
+                       {"effect", effectJson(effects.at(index), index, clip.filePath)}};
+    if (edit == EffectEdit::Add) result.insert("effects", effectsJson(clip));
+    return result;
+}
+
+QJsonObject pngResponse(QImage image, QJsonArray *content, QString *err, QJsonObject metadata)
+{
+    if (image.format() != QImage::Format_RGBA8888)
+        image = image.convertToFormat(QImage::Format_RGBA8888);
+
+    // 指定幅が大きくても、base64 と JSON envelope を含む応答全体が
+    // 1MB を超えないよう PNG の再圧縮ではなく画像自体を段階的に縮小する。
+    QByteArray png;
+    QByteArray base64;
+    bool fitsResponseLimit = false;
+    for (int attempt = 0; attempt < 16; ++attempt) {
+        if (!encodePng(image, &png))
+            return setError(err, QStringLiteral("フレームを PNG にエンコードできませんでした")),
+                   QJsonObject();
+        base64 = png.toBase64();
+        if (base64.size() + kFrameResponseOverhead
+                <= kMaxFrameResponseBytes
+            || image.width() <= 1) {
+            fitsResponseLimit = base64.size() + kFrameResponseOverhead
+                <= kMaxFrameResponseBytes;
+            break;
+        }
+
+        const int nextWidth = qMax(1, qMin(image.width() - 1,
+                                           qRound(image.width() * 0.8)));
+        const int nextHeight = qMax(1, qRound(
+            static_cast<double>(image.height()) * nextWidth
+            / static_cast<double>(image.width())));
+        image = image.scaled(QSize(nextWidth, nextHeight),
+                             Qt::KeepAspectRatio,
+                             Qt::SmoothTransformation);
+    }
+    // ループ上限で縮小した場合にも、content と payload が同じ PNG を
+    // 参照するよう最後の画像を必ず再エンコードして判定する。
+    if (!fitsResponseLimit) {
+        if (!encodePng(image, &png))
+            return setError(err, QStringLiteral("フレームを PNG にエンコードできませんでした")),
+                   QJsonObject();
+        base64 = png.toBase64();
+        fitsResponseLimit = base64.size() + kFrameResponseOverhead
+            <= kMaxFrameResponseBytes;
+    }
+    if (!fitsResponseLimit)
+        return setError(err, QStringLiteral("PNG 応答を 1MB 以内に縮小できませんでした")),
+               QJsonObject();
+
+    content->append(QJsonObject{
+        {QStringLiteral("type"), QStringLiteral("image")},
+        {QStringLiteral("data"), QString::fromLatin1(base64)},
+        {QStringLiteral("mimeType"), QStringLiteral("image/png")}
+    });
+    metadata.insert("ok", true);
+    metadata.insert("width", image.width());
+    metadata.insert("height", image.height());
+    metadata.insert("byteSize", qint64(png.size()));
+    metadata.insert("base64Bytes", qint64(base64.size()));
+    return metadata;
+}
+
+struct AnalysisSource {
+    QString path;
+    double in = 0, out = 0, timelineStart = 0, speed = 1;
+    bool clip = false, reversed = false;
+
+    QJsonObject interval(double start, double end) const
+    {
+        QJsonObject item{{"startSec", start}, {"endSec", end}, {"durationSec", end - start}};
+        if (clip) {
+            item.insert("timelineStartSec", timelineStart + (reversed ? out - end : start - in) / speed);
+            item.insert("timelineEndSec", timelineStart + (reversed ? out - start : end - in) / speed);
+        }
+        return item;
+    }
+};
+
+bool analysisSource(const QJsonObject &args, MainWindow *window, Timeline *timeline,
+                    AnalysisSource &source, QString *err)
+{
+    if (args.contains("filePath")) {
+        if (args.contains("kind") || args.contains("trackIndex") || args.contains("clipIndex"))
+            return setError(err, "Specify filePath or a clip, not both");
+        source.path = args.value("filePath").toString().trimmed();
+    } else {
+        ClipTarget target;
+        if (!readClipTarget(args, window, timeline, &target, err)) return false;
+        const auto clip = target.track->clips().at(target.clipIndex);
+        source.clip = true;
+        source.path = clip.filePath;
+        source.in = clip.inPoint;
+        source.out = clip.outPoint > 0 ? clip.outPoint : clip.duration;
+        source.timelineStart = target.startSec;
+        source.speed = clip.speed;
+        source.reversed = clip.reversed;
+        if (!(source.speed > 0 && source.out > source.in && source.in >= 0))
+            return setError(err, "Invalid source range or speed");
+    }
+    const QFileInfo file(source.path);
+    if (!file.isFile() || !file.isReadable())
+        return setError(err, "Missing or unreadable media file: " + source.path);
+    if (!source.clip) {
+        const auto duration = libavcore::probeDurationMicroseconds(source.path.toStdString());
+        if (!duration || *duration <= 0) return setError(err, "Cannot determine media duration");
+        source.out = *duration / 1e6;
+    }
+    return true;
+}
+
+QJsonObject analyzeCuts(const AnalysisSource &source, const QJsonObject &args)
+{
+    smartedit::AnalysisConfig cfg;
+    cfg.silenceThreshold = args.value("silenceThreshold").toDouble();
+    cfg.sceneChangeThreshold = args.value("sceneChangeThreshold").toDouble();
+    cfg.minSilenceMs = args.value("minSilenceMs").toInt();
+    cfg.mergeAdjacentMs = args.value("mergeAdjacentMs").toInt();
+    cfg.minClipDurationMs = args.value("minClipDurationMs").toInt();
+    smartedit::Assistant assistant;
+    QJsonArray items;
+    int silences = 0, scenes = 0;
+    using Cut = smartedit::CutSuggestion;
+    for (const auto &cut : assistant.analyze(source.path, cfg)) {
+        const double start = std::max(source.in, cut.startMs / 1000.0);
+        const double end = std::min(source.out, cut.endMs / 1000.0);
+        // A scene transition is a point, unlike a silence interval.
+        if (end < start || (end == start && cut.endMs != cut.startMs)) continue;
+        auto item = source.interval(start, end);
+        if (cut.reason != Cut::SceneChange) ++silences;
+        if (cut.reason != Cut::Silence) ++scenes;
+        item.insert("reason", cut.reason == Cut::Silence ? "Silence"
+                              : cut.reason == Cut::SceneChange ? "SceneChange" : "Combined");
+        item.insert("confidence", cut.confidence);
+        items.append(item);
+    }
+    return {{"ok", true}, {"filePath", source.path}, {"count", int(items.size())},
+            {"silenceCount", silences}, {"sceneChangeCount", scenes}, {"suggestions", items}};
+}
+
+QJsonObject detectHighlights(const AnalysisSource &source, const QJsonObject &args, QString *err)
+{
+    HighlightConfig cfg;
+    cfg.minHighlightDuration = args.value("minDurationSec").toDouble();
+    cfg.maxHighlightDuration = args.value("maxDurationSec").toDouble();
+    cfg.targetCount = args.value("targetCount").toInt();
+    cfg.motionSampleFps = args.value("motionSampleFps").toInt();
+    cfg.audioWeight = args.value("audioWeight").toDouble();
+    cfg.motionWeight = args.value("motionWeight").toDouble();
+    cfg.sceneWeight = args.value("sceneWeight").toDouble();
+    if (cfg.minHighlightDuration <= 0 || cfg.maxHighlightDuration < cfg.minHighlightDuration)
+        return setError(err, "Require 0 < minDurationSec <= maxDurationSec"), QJsonObject{};
+    const double sum = cfg.audioWeight + cfg.motionWeight + cfg.sceneWeight;
+    if (!std::isfinite(sum) || sum <= 0)
+        return setError(err, "Weights must have a positive finite sum"), QJsonObject{};
+    cfg.audioWeight /= sum;
+    cfg.motionWeight /= sum;
+    cfg.sceneWeight /= sum;
+
+    // Restrict scoring to the trim before ranking so off-clip peaks cannot
+    // consume the requested targetCount. The score grid starts at zero.
+    auto localScores = [&](QVector<ScoredSegment> scores) {
+        scores.erase(std::remove_if(scores.begin(), scores.end(), [&](const ScoredSegment &s) {
+            return s.time < source.in || s.time >= source.out;
+        }), scores.end());
+        for (auto &s : scores) s.time -= source.in;
+        return scores;
+    };
+    const auto audio = localScores(AIHighlight::analyzeAudioEnergy(source.path, cfg));
+    const auto motion = localScores(AIHighlight::analyzeMotionActivity(source.path, cfg));
+    const auto scenes = localScores(AIHighlight::analyzeSceneChanges(source.path, cfg));
+    QVector<Highlight> candidates;
+    for (auto h : AIHighlight::combineScores(audio, motion, scenes, cfg)) {
+        h.startTime += source.in;
+        h.endTime = std::min(source.out, h.endTime + source.in);
+        if (h.startTime >= source.out) continue;
+        h.startTime = std::max(source.in, std::min(h.startTime, h.endTime - cfg.minHighlightDuration));
+        candidates.append(h);
+    }
+    QJsonArray items;
+    for (const auto &h : AIHighlight::selectTopHighlights(candidates, cfg)) {
+        auto item = source.interval(h.startTime, h.endTime);
+        item.insert("score", h.score);
+        switch (h.type) {
+        case HighlightType::LoudMoment: item.insert("type", "LoudMoment"); break;
+        case HighlightType::SceneChange: item.insert("type", "SceneChange"); break;
+        case HighlightType::MotionPeak: item.insert("type", "MotionPeak"); break;
+        case HighlightType::SpeechSegment: item.insert("type", "SpeechSegment"); break;
+        case HighlightType::Combined: item.insert("type", "Combined"); break;
+        }
+        item.insert("description", h.description);
+        items.append(item);
+    }
+    return {{"ok", true}, {"filePath", source.path}, {"count", int(items.size())}, {"highlights", items}};
+}
+
+QJsonObject numericOption(double fallback, double minimum, bool integer = false,
+                          double maximum = std::numeric_limits<double>::max())
+{
+    QJsonObject field{{"type", integer ? "integer" : "number"}, {"default", fallback}, {"minimum", minimum}};
+    if (maximum < std::numeric_limits<double>::max()) field.insert("maximum", maximum);
+    return field;
+}
+
 // wiggle の入力。未指定のキーは wiggle::WiggleParams の既定値になる (全置換)。
 // 未知キーは拒否し、octaves は wiggle 側の有効範囲 [1, 6] に丸める。
 bool parseWiggleArgument(const QJsonValue& raw, wiggle::WiggleParams* out, QString* err)
@@ -1569,6 +2015,12 @@ bool toolMutatesTimeline(const QString& toolName)
 ToolHandler McpEditorTools::guardedWrite(const QString& toolName, ToolHandler inner)
 {
     return [this, toolName, inner](const QJsonObject& args, QString* err) -> QJsonObject {
+        // Consume the outer guard's one dispatch before invoking any handler.
+        // Reentrant writes from nested events still see batch_edit as busy.
+        if (m_activeWriteTool == "batch_edit" && m_pendingBatchTool == toolName) {
+            m_pendingBatchTool.clear();
+            return inner(args, err);
+        }
         if (!beginExclusiveWrite(toolName, err))
             return {};
         struct Reset {
@@ -1790,10 +2242,301 @@ QJsonObject McpEditorTools::exportStatus(const QString& jobId, QString* err)
     return setError(err, QStringLiteral("不明な jobId: %1").arg(jobId)), QJsonObject();
 }
 
+namespace {
+const QStringList interpolationNames{
+    "Linear", "EaseIn", "EaseOut", "EaseInOut", "Hold", "Bezier", "ElasticOut", "BounceOut", "BackOut"
+};
+const QJsonObject secondsField{{"type", "number"}, {"minimum", 0}};
+const QJsonObject markerFields{
+    {"timeSec", secondsField}, {"durationSec", secondsField}, {"label", stringField},
+    {"color", QJsonObject{{"type", "string"}, {"pattern", "^#[0-9a-fA-F]{6}$"}}}, {"comment", stringField}
+};
+
+QJsonObject markerJson(const Marker &m)
+{
+    return {{"id", m.id}, {"timeSec", m.timelineUs / 1e6}, {"durationSec", m.durationUs / 1e6},
+            {"label", m.label}, {"color", m.color.name()}, {"comment", m.note}};
+}
+
+bool markerTime(const QJsonObject &args, const QString &key, qint64 *us, QString *err)
+{
+    double seconds;
+    if (!finiteNumberForMcp(args, key, &seconds, err)) return false;
+    if (seconds < 0 || seconds * 1e6 >= double(std::numeric_limits<qint64>::max()))
+        return setError(err, key + " out of range");
+    *us = std::llround(seconds * 1e6);
+    return true;
+}
+
+int pointAt(const KeyframeTrack &track, double time)
+{
+    for (int i = 0; i < track.count(); ++i)
+        if (std::abs(track.keyframes().at(i).time - time) <= 1e-6) return i;
+    return -1;
+}
+
+QJsonObject editKeyframe(KeyframeManager &manager, const QJsonObject &args, bool remove, QString *err)
+{
+    const QString property = args.value("property").toString();
+    if (property.trimmed().isEmpty())
+        return setError(err, "property must be a non-empty string"), QJsonObject{};
+    double time = 0;
+    if (!remove || args.contains("timeSec")) {
+        if (!finiteNumberForMcp(args, "timeSec", &time, err)) return {};
+        if (time < 0) return setError(err, "timeSec must be >= 0"), QJsonObject{};
+    }
+    auto *track = manager.track(property);
+    if (remove) {
+        if (args.contains("all") + args.contains("timeSec") + args.contains("keyframeIndex") != 1
+            || (args.contains("all") && !args.value("all").toBool()))
+            return setError(err, "Specify exactly one of keyframeIndex, timeSec or all=true"), QJsonObject{};
+        if (!track || !track->hasKeyframes())
+            return setError(err, "keyframe track not found"), QJsonObject{};
+        int removed = track->count();
+        if (!args.contains("all")) {
+            int index;
+            if (!nonNegativeInteger(args, "keyframeIndex", -1, &index, err)) return {};
+            if (index < 0) index = pointAt(*track, time);
+            if (index < 0 || index >= track->count())
+                return setError(err, "keyframe not found"), QJsonObject{};
+            track->removeKeyframe(index);
+            removed = 1;
+        }
+        const int remaining = args.contains("all") ? 0 : track->count();
+        if (!remaining) manager.removeTrack(property);
+        return {{"ok", true}, {"property", property}, {"removedCount", removed}, {"remainingCount", remaining}};
+    }
+
+    double value;
+    if (!finiteNumberForMcp(args, "value", &value, err)) return {};
+    const auto name = args.contains("interpolation") ? args.value("interpolation").toString() : QStringLiteral("Linear");
+    int mode = 0;
+    while (mode < interpolationNames.size() && interpolationNames.at(mode).compare(name, Qt::CaseInsensitive))
+        ++mode;
+    if (mode == interpolationNames.size())
+        return setError(err, "invalid interpolation"), QJsonObject{};
+    if (!track) {
+        manager.addTrack(KeyframeTrack(property));
+        track = manager.track(property);
+    }
+    const int index = pointAt(*track, time);
+    auto point = index < 0 ? KeyframePoint{} : track->keyframes().at(index);
+    point.time = time;
+    point.value = value;
+    point.interpolation = static_cast<KeyframePoint::Interpolation>(mode);
+    if (index < 0) track->insertKeyframePoint(point);
+    else track->setKeyframePoint(index, point);
+    return {{"ok", true}, {"property", property}, {"timeSec", time}, {"value", value},
+            {"interpolation", interpolationNames.at(mode)}, {"keyframeCount", track->count()}};
+}
+} // namespace
+
+void McpEditorTools::registerAnimationReads()
+{
+    const auto props = mergedProperties(clipSelectorProperties(), {{"property", stringField}});
+    const auto point = allRequired({{"index", integerField}, {"timeSec", numberField},
+                                    {"value", numberField}, {"interpolation", stringField}});
+    const auto track = allRequired({{"property", stringField}, {"count", integerField}, {"keyframes", arrayField(point)}});
+    m_registry->registerTool(withOutputSchema({
+        "get_clip_keyframes", "List numeric keyframes in clip-local seconds, optionally filtered by property.",
+        schemaWithRequired(props, {"clipIndex"}),
+        [this, allowed = props.keys()](const QJsonObject &args, QString *err) -> QJsonObject {
+            ClipTarget target;
+            if (!rejectUnknownArguments(args, allowed, err)
+                || !readClipTarget(args, m_window, timeline(), &target, err)) return {};
+            const auto filter = args.value("property").toString();
+            if (args.contains("property") && filter.trimmed().isEmpty())
+                return setError(err, "property must be a non-empty string"), QJsonObject{};
+            QJsonArray tracks;
+            const auto &km = target.track->clips().at(target.clipIndex).keyframes;
+            for (const auto &t : km.tracks()) {
+                if (!filter.isEmpty() && filter != t.propertyName()) continue;
+                QJsonArray points;
+                for (const auto &p : t.keyframes())
+                    points.append(QJsonObject{{"index", points.size()}, {"timeSec", p.time}, {"value", p.value},
+                                              {"interpolation", interpolationNames.value(p.interpolation, "Linear")}});
+                tracks.append(QJsonObject{{"property", t.propertyName()}, {"count", points.size()}, {"keyframes", points}});
+            }
+            return {{"ok", true}, {"trackCount", tracks.size()}, {"tracks", tracks}};
+        }
+    }, allRequired({{"ok", boolField}, {"trackCount", integerField}, {"tracks", arrayField(track)}})));
+
+    m_registry->registerTool(withOutputSchema({
+        "get_markers", "List timeline markers by start time (inclusive range in seconds).",
+        objectSchema({{"startSec", secondsField}, {"endSec", secondsField}}),
+        [this](const QJsonObject &args, QString *err) -> QJsonObject {
+            if (!timeline()) return setError(err, "editor not available"), QJsonObject{};
+            qint64 start = 0, end = std::numeric_limits<qint64>::max();
+            if (!rejectUnknownArguments(args, {"startSec", "endSec"}, err)
+                || (args.contains("startSec") && !markerTime(args, "startSec", &start, err))
+                || (args.contains("endSec") && !markerTime(args, "endSec", &end, err))) return {};
+            if (start > end) return setError(err, "startSec exceeds endSec"), QJsonObject{};
+            QJsonArray markers;
+            for (const auto &m : timeline()->markersInRange(start, end)) markers.append(markerJson(m));
+            return {{"ok", true}, {"count", markers.size()}, {"markers", markers}};
+        }
+    }, allRequired({{"ok", boolField}, {"count", integerField},
+        {"markers", arrayField(allRequired(mergedProperties(markerFields, {{"id", integerField}})))}})));
+}
+
+void McpEditorTools::registerAnimationWrites()
+{
+    const auto clipProperties = clipSelectorProperties();
+    for (bool remove : {false, true}) {
+        const QString name = remove ? "remove_keyframe" : "set_keyframe";
+        auto props = mergedProperties(clipProperties, {{"property", stringField}, {"timeSec", secondsField}});
+        QStringList required{"clipIndex", "property"};
+        QJsonObject output{{"ok", boolField}, {"property", stringField}};
+        if (remove) {
+            props.insert("keyframeIndex", QJsonObject{{"type", "integer"}, {"minimum", 0}});
+            props.insert("all", boolField);
+            output.insert("removedCount", integerField);
+            output.insert("remainingCount", integerField);
+        } else {
+            props.insert("value", numberField);
+            props.insert("interpolation", QJsonObject{{"type", "string"}, {"default", "Linear"},
+                {"description", interpolationNames.join(", ") + " (case-insensitive)"}});
+            required << "timeSec" << "value";
+            output = mergedProperties(output, {{"timeSec", numberField}, {"value", numberField},
+                                               {"interpolation", stringField}, {"keyframeCount", integerField}});
+        }
+        m_registry->registerTool(withOutputSchema({
+            name, remove ? "Remove by zero-based keyframeIndex, clip-local timeSec or all=true."
+                         : "Set a numeric keyframe at clip-local timeSec, replacing within 1 microsecond.",
+            schemaWithRequired(props, required),
+            guardedWrite(name, [this, remove, allowed = props.keys()](const QJsonObject &args, QString *err) -> QJsonObject {
+                ClipTarget target;
+                if (!rejectUnknownArguments(args, allowed, err)
+                    || !readClipTarget(args, m_window, timeline(), &target, err)) return {};
+                if (target.track->isLocked()) return setError(err, "track locked"), QJsonObject{};
+                auto km = target.track->clips().at(target.clipIndex).keyframes;
+                const auto result = editKeyframe(km, args, remove, err);
+                if (result.isEmpty()) return {};
+                if (!timeline()->setClipKeyframes(target.audio ? TrackKind::Audio : TrackKind::Video,
+                                                  target.trackIndex, target.clipIndex, km))
+                    return setError(err, "keyframe edit failed"), QJsonObject{};
+                syncSelectionAfterEdit();
+                return result;
+            })
+        }, allRequired(output)));
+    }
+
+    // Native marker CRUD has no history of its own. Share the outer transaction, if any.
+    const auto markerEdit = [this](const QString &label, const std::function<bool()> &edit) {
+        return activeWriteTool() == "batch_edit" ? edit() : timeline()->runAtomicEdit(label, edit);
+    };
+    m_registry->registerTool(withOutputSchema({
+        "add_marker", "Add a point or duration marker in timeline seconds.", schemaWithRequired(markerFields, {"timeSec"}),
+        guardedWrite("add_marker", [this, markerEdit](const QJsonObject &args, QString *err) -> QJsonObject {
+            if (!timeline()) return setError(err, "editor not available"), QJsonObject{};
+            qint64 time, duration = 0;
+            if (!rejectUnknownArguments(args, markerFields.keys(), err)
+                || !markerTime(args, "timeSec", &time, err)
+                || (args.contains("durationSec") && !markerTime(args, "durationSec", &duration, err))) return {};
+            for (const QString key : {"label", "comment", "color"})
+                if (args.contains(key) && !args.value(key).isString())
+                    return setError(err, key + " must be a string"), QJsonObject{};
+            const QString color = args.value("color").toString("#ff5050");
+            if (color.size() != 7 || !color.startsWith('#') || !QColor(color).isValid())
+                return setError(err, "color must be #RRGGBB"), QJsonObject{};
+            Marker m;
+            if (!markerEdit("Add marker", [&] {
+                const int id = timeline()->addMarker(time, args.value("label").toString(), QColor(color));
+                m = timeline()->markerById(id);
+                m.durationUs = duration;
+                m.note = args.value("comment").toString();
+                return timeline()->updateMarker(id, m);
+            })) return setError(err, "marker edit failed"), QJsonObject{};
+            return {{"ok", true}, {"marker", markerJson(m)}};
+        })
+    }, allRequired({{"ok", boolField}, {"marker", allRequired(mergedProperties(markerFields, {{"id", integerField}}))}})));
+
+    m_registry->registerTool(withOutputSchema({
+        "remove_marker", "Remove a timeline marker by id.", schemaWithRequired({{"id", integerField}}, {"id"}),
+        guardedWrite("remove_marker", [this, markerEdit](const QJsonObject &args, QString *err) -> QJsonObject {
+            if (!timeline()) return setError(err, "editor not available"), QJsonObject{};
+            int id;
+            if (!rejectUnknownArguments(args, {"id"}, err) || !positiveInteger(args, "id", -1, &id, err)) return {};
+            if (id < 1 || timeline()->markerById(id).id != id
+                || !markerEdit("Remove marker", [&] { return timeline()->removeMarker(id); }))
+                return setError(err, "marker id not found"), QJsonObject{};
+            return {{"ok", true}, {"id", id}, {"remainingCount", timeline()->markers().size()}};
+        })
+    }, allRequired({{"ok", boolField}, {"id", integerField}, {"remainingCount", integerField}})));
+
+    const QJsonObject object{{"type", "object"}};
+    auto operations = arrayField(schemaWithRequired({{"tool", stringField}, {"arguments", object}}, {"tool", "arguments"}));
+    operations.insert("minItems", 1);
+    operations.insert("maxItems", 64);
+    // Only synchronous tools whose effects are covered by TimelineState or marker deltas.
+    // In particular, never dispatch run_command, file IO, project or history navigation.
+    static const QStringList batchTools{
+        "set_keyframe", "remove_keyframe", "add_marker", "remove_marker",
+        "add_clip_effect", "update_clip_effect", "remove_clip_effect", "set_color_correction",
+        "apply_lut", "set_clip_property", "set_clip_wiggle", "set_clip_expression",
+        "set_clip_text3d", "set_clip_brush", "set_clip_camera_raw", "dynamic_zoom",
+        "set_clip_enabled", "set_clip_label", "set_transition", "trim_clip", "split_clip",
+        "delete_clip", "move_clip", "connect_clip", "disconnect_clip", "replace_clip",
+        "ripple_delete_range", "blade_all_tracks", "ripple_insert_clip", "add_text_overlay",
+        "add_track", "remove_track", "move_track", "set_track_property", "set_track_locked",
+        "select_clip", "clear_selection", "set_playhead", "get_timeline", "get_clip_keyframes",
+        "get_clip_effects", "get_markers", "list_effects"
+    };
+    m_registry->registerTool(withOutputSchema({
+        "batch_edit", "Execute 1–64 operations as one undo step. Allowed tools: " + batchTools.join(", "),
+        schemaWithRequired({{"operations", operations}, {"label", stringField}}, {"operations"}),
+        guardedWrite("batch_edit", [this](const QJsonObject &args, QString *err) -> QJsonObject {
+            if (!timeline()) return setError(err, "editor not available"), QJsonObject{};
+            if (!rejectUnknownArguments(args, {"operations", "label"}, err)) return {};
+            const auto ops = args.value("operations").toArray();
+            if (ops.isEmpty() || ops.size() > 64)
+                return setError(err, "operations must be an array of 1 to 64 items"), QJsonObject{};
+            if (args.contains("label") && !args.value("label").isString())
+                return setError(err, "label must be a string"), QJsonObject{};
+            const auto failure = [err](int index, const QString &tool, const QString &reason) {
+                return setError(err, QStringLiteral("operations[%1] (%2): %3").arg(index).arg(tool, reason));
+            };
+            for (int i = 0; i < ops.size(); ++i) {
+                const auto op = ops.at(i).toObject();
+                const auto tool = op.value("tool").toString();
+                if (!m_registry->contains(tool) || !batchTools.contains(tool)) {
+                    failure(i, tool, "unknown or disallowed tool");
+                    return {};
+                }
+                if (op.size() != 2 || !op.value("arguments").isObject()) {
+                    failure(i, tool, "expected tool and arguments object");
+                    return {};
+                }
+            }
+            QJsonArray results;
+            const bool committed = timeline()->runAtomicEdit(args.value("label").toString("Batch edit"), [&] {
+                for (int i = 0; i < ops.size(); ++i) {
+                    const auto op = ops.at(i).toObject();
+                    const auto tool = op.value("tool").toString();
+                    bool found = false;
+                    QString reason;
+                    m_pendingBatchTool = tool;
+                    const auto result = m_registry->callTool(tool, op.value("arguments").toObject(), &found, &reason);
+                    m_pendingBatchTool.clear();
+                    if (!found || !reason.isEmpty() || result.isEmpty() || result.value("ok") == false)
+                        return failure(i, tool, reason.isEmpty() ? result.value("reason").toString("edit failed") : reason);
+                    results.append(QJsonObject{{"index", i}, {"tool", tool}, {"result", result}});
+                }
+                return true;
+            });
+            syncSelectionAfterEdit();
+            if (!committed) return {};
+            return {{"ok", true}, {"executedCount", results.size()}, {"results", results}};
+        })
+    }, allRequired({{"ok", boolField}, {"executedCount", integerField},
+        {"results", arrayField(allRequired({{"index", integerField}, {"tool", stringField}, {"result", object}}))}})));
+}
+
 void McpEditorTools::registerReadTools()
 {
     if (!m_registry)
         return;
+    registerAnimationReads();
 
     m_registry->registerTool(withOutputSchema({
         QStringLiteral("get_sequences"),
@@ -1945,6 +2688,169 @@ void McpEditorTools::registerReadTools()
         QStringLiteral("hasUnsavedChanges"),
         QStringLiteral("timecodeBurnIn")})));
 
+    const QJsonObject catalogItem = allRequired({
+        {"name", stringField}, {"gpuAccelerated", boolField}, {"defaultParam1", numberField},
+        {"defaultParam2", numberField}, {"defaultParam3", numberField}, {"paramDescription", stringField}});
+    m_registry->registerTool(withOutputSchema({
+        "list_effects", "映像エフェクトの名前、既定値、パラメータ、GPU 対応を返す。",
+        objectSchema({{"gpuOnly", QJsonObject{{"type", "boolean"}, {"default", false}}}}),
+        [](const QJsonObject &args, QString *err) -> QJsonObject {
+            if (!rejectUnknownArguments(args, {"gpuOnly"}, err)) return {};
+            if (args.contains("gpuOnly") && !args.value("gpuOnly").isBool())
+                return setError(err, "gpuOnly must be boolean"), QJsonObject{};
+            QJsonArray items;
+            int gpuCount = 0;
+            for (const auto &spec : effectCatalog()) {
+                const bool gpu = spec.gpu();
+                if (gpu) ++gpuCount;
+                if (!gpu && args.value("gpuOnly").toBool()) continue;
+                const auto &e = spec.defaults;
+                items.append(QJsonObject{{"name", QString::fromLatin1(spec.name)}, {"gpuAccelerated", gpu},
+                    {"defaultParam1", e.param1}, {"defaultParam2", e.param2}, {"defaultParam3", e.param3},
+                    {"paramDescription", QString::fromLatin1(spec.description)}});
+            }
+            return {{"ok", true}, {"count", int(items.size())}, {"gpuCount", gpuCount}, {"effects", items}};
+        }
+    }, allRequired({{"ok", boolField}, {"count", integerField}, {"gpuCount", integerField},
+                    {"effects", arrayField(catalogItem)}})));
+
+    m_registry->registerTool(withOutputSchema({
+        "get_clip_effects", "映像クリップのエフェクトを適用順で返す。",
+        schemaWithRequired(clipSelectorProperties(), {"clipIndex"}),
+        [this](const QJsonObject &args, QString *err) -> QJsonObject {
+            ClipTarget target;
+            if (!rejectUnknownArguments(args, clipSelectorProperties().keys(), err)
+                || !readVideoClipTarget(args, m_window, timeline(), false, &target, err)) return {};
+            const auto items = effectsJson(target.track->clips().at(target.clipIndex));
+            return {{"ok", true}, {"count", int(items.size())}, {"effects", items}};
+        }
+    }, allRequired({{"ok", boolField}, {"count", integerField}, {"effects", arrayField(effectSchema())}})));
+
+    const auto registerAnalysis = [this](bool cuts, const QString &name, const QString &description,
+                                         const QJsonObject &options) {
+        auto props = mergedProperties(clipSelectorProperties(), options);
+        props.insert("filePath", stringField);
+        auto input = objectSchema(props);
+        input.insert("oneOf", QJsonArray{QJsonObject{{"required", QJsonArray{"clipIndex"}}},
+                                         QJsonObject{{"required", QJsonArray{"filePath"}}}});
+        QJsonObject item{{"startSec", numberField}, {"endSec", numberField}, {"durationSec", numberField}};
+        QJsonObject output{{"ok", boolField}, {"filePath", stringField}, {"count", integerField}};
+        if (cuts) {
+            item.insert("reason", stringField);
+            item.insert("confidence", numberField);
+            output.insert("silenceCount", integerField);
+            output.insert("sceneChangeCount", integerField);
+        } else {
+            item.insert("score", numberField);
+            item.insert("type", stringField);
+            item.insert("description", stringField);
+        }
+        const auto required = item.keys();
+        item.insert("timelineStartSec", numberField);
+        item.insert("timelineEndSec", numberField);
+        output.insert(cuts ? "suggestions" : "highlights", arrayField(outputSchemaOf(item, required)));
+        m_registry->registerTool(withOutputSchema({
+            name, description, input,
+            [this, cuts, options, allowed = props.keys()](const QJsonObject &args, QString *err) -> QJsonObject {
+                if (!rejectUnknownArguments(args, allowed, err)) return {};
+                QJsonObject values;
+                for (auto it = options.begin(); it != options.end(); ++it) {
+                    const auto field = it.value().toObject();
+                    double value = field.value("default").toDouble();
+                    if (args.contains(it.key()) && !finiteNumberForMcp(args, it.key(), &value, err)) return {};
+                    if (value < field.value("minimum").toDouble()
+                        || (field.contains("maximum") && value > field.value("maximum").toDouble())
+                        || (field.value("type") == "integer" && (value > std::numeric_limits<int>::max()
+                                                                || std::floor(value) != value)))
+                        return setError(err, "Invalid value for " + it.key()), QJsonObject{};
+                    values.insert(it.key(), value);
+                }
+                AnalysisSource source;
+                if (!analysisSource(args, m_window, timeline(), source, err)) return {};
+                return cuts ? analyzeCuts(source, values) : detectHighlights(source, values, err);
+            }
+        }, allRequired(output)));
+    };
+    registerAnalysis(true, "analyze_clip_cuts",
+        "filePath またはクリップの無音・シーン転換を解析。素材秒とクリップ指定時のタイムライン秒を返す。",
+        {{"silenceThreshold", numericOption(0.02, 0, false, 1)}, {"minSilenceMs", numericOption(500, 50, true)},
+         {"sceneChangeThreshold", numericOption(0.3, 0.01, false, 1)}, {"mergeAdjacentMs", numericOption(200, 0, true)},
+         {"minClipDurationMs", numericOption(1000, 100, true)}});
+    registerAnalysis(false, "detect_highlights",
+        "filePath またはクリップの音量・動き・シーン転換から見どころを検出。素材秒とクリップ指定時のタイムライン秒を返す。",
+        {{"minDurationSec", numericOption(3, 0)}, {"maxDurationSec", numericOption(30, 0)},
+         {"targetCount", numericOption(10, 1, true, 50)}, {"motionSampleFps", numericOption(1, 1, true, 10)},
+         {"audioWeight", numericOption(0.4, 0)}, {"motionWeight", numericOption(0.3, 0)},
+         {"sceneWeight", numericOption(0.3, 0)}});
+
+    const QJsonObject storyboardProps{
+        {"startSec", numericOption(0, 0)}, {"endSec", numberField},
+        {"count", numericOption(6, 2, true, 16)}, {"columns", numericOption(3, 1, true, 8)},
+        {"maxWidth", numericOption(960, 64, true)}};
+    m_registry->registerTool(withOutputSchema({
+        "get_storyboard", "タイムラインの指定範囲を等分し、各区間中央の合成フレームを時刻付き PNG 一覧で返す。",
+        objectSchema(storyboardProps), {},
+        [this, allowed = storyboardProps.keys()](const QJsonObject &args, QString *err,
+                                                 QJsonArray *content) -> QJsonObject {
+            if (!rejectUnknownArguments(args, allowed, err)) return {};
+            if (!m_window || !timeline() || !content)
+                return setError(err, "Timeline or image output unavailable"), QJsonObject{};
+            const double duration = timeline()->totalDuration();
+            double start = 0, end = duration;
+            int count, columns, maxWidth;
+            if ((args.contains("startSec") && !finiteNumberForMcp(args, "startSec", &start, err))
+                || (args.contains("endSec") && !finiteNumberForMcp(args, "endSec", &end, err))
+                || !positiveInteger(args, "count", 6, &count, err)
+                || !positiveInteger(args, "columns", 3, &columns, err)
+                || !positiveInteger(args, "maxWidth", 960, &maxWidth, err)) return {};
+            if (!(start >= 0 && start < end && end <= duration))
+                return setError(err, "Require 0 <= startSec < endSec <= timeline duration"), QJsonObject{};
+            if (count < 2 || count > 16 || columns > 8 || maxWidth < 64)
+                return setError(err, "Require count 2..16, columns 1..8 and maxWidth >= 64"), QJsonObject{};
+
+            const int rows = (count + columns - 1) / columns;
+            const auto &project = m_window->m_projectConfig;
+            const double aspect = double(qMax(1, project.height)) / qMax(1, project.width);
+            // Bound working memory independently of caller width, including portrait grids.
+            const int tileWidth = std::max(1, std::min({maxWidth / columns, 4096 / columns,
+                int(std::sqrt(16000000.0 / (rows * columns * aspect)))}));
+            const int tileHeight = qMax(1, qRound(tileWidth * aspect));
+            QImage sheet(columns * tileWidth, rows * tileHeight, QImage::Format_RGBA8888);
+            if (sheet.isNull()) return setError(err, "Cannot allocate storyboard"), QJsonObject{};
+            sheet.fill(QColor(22, 24, 29));
+            QPainter painter(&sheet);
+            QFont font("Consolas");
+            font.setPixelSize(qBound(1, qMin(tileWidth / 6, tileHeight / 4), 20));
+            painter.setFont(font);
+            painter.setPen(Qt::white);
+            QJsonArray times;
+            const qint64 lastUsec = qMax<qint64>(0, qint64(std::ceil(duration * 1e6)) - 1);
+            for (int i = 0; i < count; ++i) {
+                const double time = std::min(std::nextafter(end, start), start + (end - start) * ((i + 0.5) / count));
+                times.append(time);
+                const QImage frame = tlrender::renderFrameAt(timeline(), qMin(lastUsec, qRound64(time * 1e6)),
+                                                             QSize(tileWidth, tileHeight));
+                if (frame.isNull()) return setError(err, "Cannot render storyboard frame"), QJsonObject{};
+                const QRect tile((i % columns) * tileWidth, (i / columns) * tileHeight, tileWidth, tileHeight);
+                painter.setClipRect(tile);
+                painter.drawImage(tile, frame);
+                const qint64 cs = qRound64(time * 100);
+                const auto label = QStringLiteral("%1:%2.%3").arg(cs / 6000, 2, 10, QChar('0'))
+                    .arg(cs / 100 % 60, 2, 10, QChar('0')).arg(cs % 100, 2, 10, QChar('0'));
+                const int pad = font.pixelSize() / 4;
+                const QRect badge(tile.topLeft() + QPoint(pad, pad),
+                    painter.fontMetrics().size(Qt::TextSingleLine, label) + QSize(2 * pad, pad));
+                painter.fillRect(badge, QColor(0, 0, 0, 180));
+                painter.drawText(badge, Qt::AlignCenter, label);
+            }
+            painter.end();
+            return pngResponse(sheet, content, err, {{"count", count}, {"columns", columns},
+                                                      {"rows", rows}, {"timestamps", times}});
+        }
+    }, allRequired({{"ok", boolField}, {"width", integerField}, {"height", integerField},
+                    {"byteSize", integerField}, {"base64Bytes", integerField}, {"count", integerField},
+                    {"columns", integerField}, {"rows", integerField}, {"timestamps", arrayField(numberField)}})));
+
     m_registry->registerTool(withOutputSchema({
         QStringLiteral("get_frame"),
         QStringLiteral("指定したタイムライン時刻の合成フレームを PNG 画像として返す。maxWidth 省略時は 640px 以下に縮小し、LLM のコンテキストを圧迫しないよう応答を 1MB 以内に抑える。"),
@@ -2009,63 +2915,7 @@ void McpEditorTools::registerReadTools()
             if (image.isNull())
                 return setError(err, QStringLiteral("指定時刻のフレームをレンダリングできませんでした")),
                        QJsonObject();
-            if (image.format() != QImage::Format_RGBA8888)
-                image = image.convertToFormat(QImage::Format_RGBA8888);
-
-            // 指定幅が大きくても、base64 と JSON envelope を含む応答全体が
-            // 1MB を超えないよう PNG の再圧縮ではなく画像自体を段階的に縮小する。
-            QByteArray png;
-            QByteArray base64;
-            bool fitsResponseLimit = false;
-            for (int attempt = 0; attempt < 16; ++attempt) {
-                if (!encodePng(image, &png))
-                    return setError(err, QStringLiteral("フレームを PNG にエンコードできませんでした")),
-                           QJsonObject();
-                base64 = png.toBase64();
-                if (base64.size() + kFrameResponseOverhead
-                        <= kMaxFrameResponseBytes
-                    || image.width() <= 1) {
-                    fitsResponseLimit = base64.size() + kFrameResponseOverhead
-                        <= kMaxFrameResponseBytes;
-                    break;
-                }
-
-                const int nextWidth = qMax(1, qMin(image.width() - 1,
-                                                   qRound(image.width() * 0.8)));
-                const int nextHeight = qMax(1, qRound(
-                    static_cast<double>(image.height()) * nextWidth
-                    / static_cast<double>(image.width())));
-                image = image.scaled(QSize(nextWidth, nextHeight),
-                                     Qt::KeepAspectRatio,
-                                     Qt::SmoothTransformation);
-            }
-            // ループ上限で縮小した場合にも、content と payload が同じ PNG を
-            // 参照するよう最後の画像を必ず再エンコードして判定する。
-            if (!fitsResponseLimit) {
-                if (!encodePng(image, &png))
-                    return setError(err, QStringLiteral("フレームを PNG にエンコードできませんでした")),
-                           QJsonObject();
-                base64 = png.toBase64();
-                fitsResponseLimit = base64.size() + kFrameResponseOverhead
-                    <= kMaxFrameResponseBytes;
-            }
-            if (!fitsResponseLimit)
-                return setError(err, QStringLiteral("PNG 応答を 1MB 以内に縮小できませんでした")),
-                       QJsonObject();
-
-            content->append(QJsonObject{
-                {QStringLiteral("type"), QStringLiteral("image")},
-                {QStringLiteral("data"), QString::fromLatin1(base64)},
-                {QStringLiteral("mimeType"), QStringLiteral("image/png")}
-            });
-            return QJsonObject{
-                {QStringLiteral("ok"), true},
-                {QStringLiteral("timeSec"), timeSec},
-                {QStringLiteral("width"), image.width()},
-                {QStringLiteral("height"), image.height()},
-                {QStringLiteral("byteSize"), static_cast<qint64>(png.size())},
-                {QStringLiteral("base64Bytes"), static_cast<qint64>(base64.size())}
-            };
+            return pngResponse(image, content, err, {{"timeSec", timeSec}});
         }
     }, outputSchemaOf(QJsonObject{
         {QStringLiteral("ok"), QJsonObject{{QStringLiteral("type"), QStringLiteral("boolean")}}},
@@ -2300,6 +3150,7 @@ void McpEditorTools::registerWriteTools()
 {
     if (!m_registry)
         return;
+    registerAnimationWrites();
 
     m_registry->registerTool(withOutputSchema({
         QStringLiteral("import_edl"),
@@ -4295,6 +5146,53 @@ void McpEditorTools::registerWriteTools()
             };
         })
     }, relinkMediaOutputSchema));
+
+    const auto registerEffectEdit = [this, &clipProperties](EffectEdit edit, const QString &name,
+                                                             const QString &description) {
+        QJsonObject props = clipProperties;
+        QStringList required{"clipIndex"};
+        QJsonObject output{{"ok", boolField}};
+        const QJsonObject indexField{{"type", "integer"}, {"minimum", 0}};
+        if (edit == EffectEdit::Remove) {
+            props.insert("effectIndex", indexField);
+            props.insert("all", boolField);
+            output.insert("removedCount", integerField);
+            output.insert("remainingCount", integerField);
+        } else {
+            props = mergedProperties(props, effectFields());
+            output.insert("effectIndex", integerField);
+            output.insert("effect", effectSchema());
+            if (edit == EffectEdit::Add) {
+                props.insert("type", stringField);
+                props.insert("insertIndex", indexField);
+                required.append("type");
+                output.insert("effects", arrayField(effectSchema()));
+            } else {
+                props.insert("effectIndex", indexField);
+                required.append("effectIndex");
+            }
+        }
+        m_registry->registerTool(withOutputSchema({
+            name, description, schemaWithRequired(props, required),
+            guardedWrite(name, [this, edit, allowed = props.keys()](const QJsonObject &args, QString *err) -> QJsonObject {
+                ClipTarget target;
+                if (!rejectUnknownArguments(args, allowed, err)
+                    || !readVideoClipTarget(args, m_window, timeline(), true, &target, err)) return {};
+                ClipInfo clip = target.track->clips().at(target.clipIndex);
+                const auto result = editEffects(edit, args, clip, err);
+                if (result.isEmpty()) return {};
+                timeline()->setClipEffectsAndKeyframes(target.trackIndex, target.clipIndex, clip.effects, clip.keyframes);
+                syncSelectionAfterEdit();
+                return result;
+            })
+        }, allRequired(output)));
+    };
+    registerEffectEdit(EffectEdit::Add, "add_clip_effect",
+        "映像エフェクトを末尾または insertIndex に追加。type は list_effects 参照。中心と透明端は LensDistortion 専用。");
+    registerEffectEdit(EffectEdit::Update, "update_clip_effect",
+        "effectIndex (0 始まり) の指定項目のみ変更。中心と透明端は LensDistortion 専用。");
+    registerEffectEdit(EffectEdit::Remove, "remove_clip_effect",
+        "effectIndex (0 始まり) のエフェクトを削除、または all=true で全削除。");
 
     m_registry->registerTool(withOutputSchema({
         QStringLiteral("set_color_correction"),

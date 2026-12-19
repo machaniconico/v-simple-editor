@@ -6,12 +6,13 @@ UndoManager::UndoManager(QObject *parent)
 }
 
 void UndoManager::saveState(const TimelineState &state, const QString &description,
-                            const QVector<Marker> &addedMarkers)
+                            const QVector<Marker> &addedMarkers,
+                            const QVector<Marker> &removedMarkers)
 {
     const bool wasClean = isClean();
     m_redoStack.clear();
     const quint64 id = ++m_saveSerial;
-    m_undoStack.push({state, description, id, addedMarkers});
+    m_undoStack.push({state, description, id, addedMarkers, removedMarkers});
     if (m_undoStack.size() > MAX_UNDO)
         m_undoStack.removeFirst();
     emit stateChanged();
@@ -27,6 +28,8 @@ TimelineState UndoManager::undo()
     m_redoStack.push(m_undoStack.pop());
     if (!m_redoStack.top().addedMarkers.isEmpty())
         emit undoAddedMarkers(m_redoStack.top().addedMarkers);
+    if (!m_redoStack.top().removedMarkers.isEmpty())
+        emit redoAddedMarkers(m_redoStack.top().removedMarkers);
     emit stateChanged();
     emit historyChanged();
     if (isClean() != wasClean)
@@ -41,11 +44,20 @@ TimelineState UndoManager::redo()
     m_undoStack.push(m_redoStack.pop());
     if (!m_undoStack.top().addedMarkers.isEmpty())
         emit redoAddedMarkers(m_undoStack.top().addedMarkers);
+    if (!m_undoStack.top().removedMarkers.isEmpty())
+        emit undoAddedMarkers(m_undoStack.top().removedMarkers);
     emit stateChanged();
     emit historyChanged();
     if (isClean() != wasClean)
         emit cleanChanged();
     return m_undoStack.top().state;
+}
+
+int UndoManager::indexOfId(quint64 id) const
+{
+    for (int i = currentIndex(); i >= 0; --i)
+        if (m_undoStack.at(i).id == id) return i;
+    return -1;
 }
 
 QString UndoManager::undoDescription() const
@@ -113,10 +125,14 @@ void UndoManager::clear()
 
 void UndoManager::clearAddedMarkers()
 {
-    for (Entry &entry : m_undoStack)
+    for (Entry &entry : m_undoStack) {
         entry.addedMarkers.clear();
-    for (Entry &entry : m_redoStack)
+        entry.removedMarkers.clear();
+    }
+    for (Entry &entry : m_redoStack) {
         entry.addedMarkers.clear();
+        entry.removedMarkers.clear();
+    }
 }
 
 void UndoManager::markClean()

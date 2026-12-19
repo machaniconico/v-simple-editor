@@ -1,6 +1,7 @@
 #include "VideoEffect.h"
 #include "VideoEffectKeyers.h"
 #include "EffectParamSchema.h"
+#include "LensEdgeFill.h"
 #include "FractalNoise.h"
 #include "WarpDistortion.h"
 #include <QColorSpace>
@@ -1289,7 +1290,7 @@ void setParamValue(VideoEffect &effect, const QString &paramName, double value)
             packed = paramName == "centerX"
                 ? (packed & 4095u) | (encoded << 12)
                 : (packed & 0xfff000u) | encoded;
-            effect.keyColor = QColor::fromRgb(0xff000000u | packed);
+            effect.keyColor = QColor::fromRgba((effect.keyColor.rgba() & 0xff000000u) | packed);
             return;
         }
     }
@@ -4421,7 +4422,7 @@ QImage VideoEffectProcessor::applyLensDistortion(const QImage &input,
     const QImage src = rgba ? input : input.convertToFormat(QImage::Format_ARGB32);
     const int srcChannel[4] = {rgba ? 2 : 0, 1, rgba ? 0 : 2, 3};
     QImage out(src.size(), QImage::Format_ARGB32);
-    out.fill(transparentEdgeFill ? Qt::transparent : Qt::black);
+    out.fill(videoeffect::transparentLensEdge(effect, transparentEdgeFill) ? Qt::transparent : Qt::black);
     const double shortSide = std::min(src.width(), src.height());
     const double radius = shortSide * 0.5;
     // Integer coordinates denote pixel centers. GLSL uses uv*size - 0.5.

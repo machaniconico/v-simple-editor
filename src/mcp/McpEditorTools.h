@@ -54,6 +54,9 @@ private:
     QMetaObject::Connection m_exportProgressConnection;
     QMetaObject::Connection m_exportCompletedConnection;
     QString m_activeWriteTool;
+    QString m_pendingBatchTool;
+    void registerAnimationReads();
+    void registerAnimationWrites();
     // MCP の export_video ジョブは McpEditorTools の存続中、最終スナップショットを
     // 削除しない。通常は MainWindow と同じくプロセス終了まで jobId を照会できる。
     QHash<QString, ExportJobObservation> m_exportJobObservations;
