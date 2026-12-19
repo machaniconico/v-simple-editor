@@ -1,5 +1,5 @@
 // Phase 3 Track B: VRAM 常駐 GPU チェーンと本番耐性の R3 受け入れセルフテスト。
-//   runGpuChainParitySelftest        (--selftest=gpu-chain-parity, 6 gates)
+//   runGpuChainParitySelftest        (--selftest=gpu-chain-parity, 9 gates)
 //     G1: identity チェーンの bit-exact (maxChannelDiff == 0)
 //     G2: 非 identity の Grade / FX で alpha を保持 (alphaDiff == 0)
 //     G3: runFullClipChain vs processGrade -> processFx (maxDiff <= 2, MSE <= 1.0)
@@ -15,6 +15,7 @@
 //         GaussianBlur -> Bloom が純 CPU と一致 (maxRgb <= 1、alpha 一致。Blur は CPU に回る)
 //         Bloom -> Bloom / LGG -> Bloom / LGG -> Exposure(+4) / 別々の調整クリップの Bloom -> Bloom
 //         (Adj->Adj、renderFrameAt) の ±1 LSB 増幅の回帰 (純 CPU と maxRgb == 0)。
+//     G7-G9: RadialBlur (Spin / Zoom), Sharpen, Vignette の CPU parity と境界条件。
 //   runGpuFallbackRobustnessSelftest (--selftest=gpu-fallback-robustness, 7 gates)
 //     G1: RGBA64 は GPU を辞退し、circuit breaker に数えない
 //     G2: 過大サイズ / 空画像は null を返し、クラッシュしない
@@ -1063,6 +1064,122 @@ int runGpuChainParitySelftest()
         checkChain("opaque", input);
         checkChain("translucent", translucent);
         gate("G6_BloomCpuParity", ok, detail);
+    }
+
+    // G7-G9 include hidden RGB (alpha 0), the CPU output format and both entry points.
+    qputenv(kPipeEnv, "1");
+    gpupipe::setAllowWarpInProductionForTest(gpu.isWarp());
+    gpupipe::resetGpuCircuitBreakerForTest();
+    const QImage pattern = makeTestImage(hd.width(), hd.height());
+    const QImage unsupported(8, 8, QImage::Format_RGBA64);
+    const double nanParam = std::numeric_limits<double>::quiet_NaN();
+    const double infParam = std::numeric_limits<double>::infinity();
+    auto declined = [](const QImage &out) {
+        return out.isNull() && !gpupipe::lastGpuCallHadTransientFailure()
+            && gpupipe::gpuConsecutiveFailureCount() == 0 && !gpupipe::isGpuCircuitBroken();
+    };
+    // A forced device failure proves the renderer attempted the terminal GPU
+    // effect exactly once, then returned the same frame as the CPU-only path.
+    auto checkFallback = [&](const VideoEffect &effect) {
+        ClipInfo clip;
+        clip.isAdjustment = true;
+        clip.outPoint = clip.duration = 2.0;
+        clip.effects = {effect};
+        const tlrender::EchoFrameProvider none = [](double, double) { return QImage(); };
+        qputenv(kPipeEnv, "0");
+        const QImage cpu = tlrender::applyClipFxPackWithEcho(src, clip, 1.0, 1.0, none);
+        qputenv(kPipeEnv, "1");
+        gpupipe::injectGpuDeviceRemovedForTest(true);
+        const QImage fallback = tlrender::applyClipFxPackWithEcho(src, clip, 1.0, 1.0, none);
+        gpupipe::injectGpuDeviceRemovedForTest(false);
+        const bool attempted = gpupipe::lastGpuCallHadTransientFailure()
+            && gpupipe::gpuConsecutiveFailureCount() == 1 && !gpupipe::isGpuCircuitBroken();
+        gpupipe::resetGpuCircuitBreakerForTest();
+        return attempted && !cpu.isNull() && cpu == fallback;
+    };
+    auto checkEffect = [&](const char *name, const QImage &input, const VideoEffect &effect,
+                           auto direct, auto shared, int tolerance = 2) {
+        QElapsedTimer timer;
+        timer.start();
+        const QImage cpu = VideoEffectProcessor::applyEffect(input, effect);
+        const double cpuMs = double(timer.nsecsElapsed()) / 1e6;
+        double gpuMs = 0, sharedMs = 0;
+        QString err;
+        const QImage out = direct(&gpuMs, &err);
+        const QImage viaShared = shared(&sharedMs);
+        const ImageDiff d = compareRgba(cpu, out);
+        const ImageDiff ds = compareRgba(cpu, viaShared);
+        std::cout << "  " << name << " " << input.width() << "x" << input.height()
+                  << " cpuMs=" << cpuMs << " gpuMs=" << gpuMs << " sharedGpuMs=" << sharedMs
+                  << " maxRgb=" << d.maxRgb << " alpha=" << d.maxAlpha
+                  << " shared=" << ds.maxRgb << "/" << ds.maxAlpha
+                  << " err=" << err.toStdString() << "\n";
+        return !cpu.isNull() && !out.isNull() && !viaShared.isNull()
+            && out.format() == cpu.format() && viaShared.format() == cpu.format()
+            && d.maxRgb <= tolerance && d.maxAlpha <= tolerance
+            && ds.maxRgb <= tolerance && ds.maxAlpha <= tolerance
+            && !gpupipe::lastGpuCallHadTransientFailure() && !gpupipe::gpuConsecutiveFailureCount();
+    };
+    {
+        auto radial = [&](const char *name, const QImage &input, double amount, int mode) {
+            return checkEffect(name, input, VideoEffect::createRadialBlur(amount, mode),
+                [&](double *ms, QString *err) { return gpu.applyRadialBlur(input, amount, mode, ms, err); },
+                [&](double *ms) { return gpupipe::tryGpuApplyRadialBlur(input, amount, mode, ms); });
+        };
+        const QImage opaque = makeOpaqueCopy(pattern);
+        bool ok = radial("Spin opaque", opaque, 12, 0);
+        ok &= radial("Spin translucent", pattern, 12, 0);
+        ok &= radial("Zoom opaque", opaque, 15, 1);
+        ok &= radial("Zoom translucent", pattern, 15, 1);
+        ok &= radial("Spin 30 degree ties", src, 30, 0);
+        ok &= radial("Zoom clamped", makeTestImage(97, 65), 75, 1);
+        for (double amount : {0.0, -1.0}) {
+            ok &= gpu.applyRadialBlur(src, amount, 0).cacheKey() == src.cacheKey();
+            ok &= gpupipe::tryGpuApplyRadialBlur(src, amount, 1).cacheKey() == src.cacheKey();
+        }
+        for (double amount : {nanParam, infParam}) {
+            ok &= gpu.applyRadialBlur(src, amount, 0).isNull();
+            ok &= declined(gpupipe::tryGpuApplyRadialBlur(src, amount, 1));
+        }
+        ok &= declined(gpupipe::tryGpuApplyRadialBlur(unsupported, 12, 0));
+        ok &= checkFallback(VideoEffect::createRadialBlur(12, 0));
+        gate("G7_RadialBlurCpuParity", ok);
+    }
+    {
+        bool ok = checkEffect("Sharpen", pattern, VideoEffect::createSharpen(1.2),
+            [&](double *ms, QString *err) { return gpu.applySharpen(pattern, 1.2, ms, err); },
+            [&](double *ms) { return gpupipe::tryGpuApplySharpen(pattern, 1.2, ms); });
+        for (const QSize size : {QSize(2, 5), QSize(5, 2)}) {
+            const QImage tiny = makeTestImage(size.width(), size.height());
+            ok &= gpu.applySharpen(tiny, 1.2).isNull();
+            ok &= declined(gpupipe::tryGpuApplySharpen(tiny, 1.2));
+        }
+        ok &= declined(gpupipe::tryGpuApplySharpen(unsupported, 1.2));
+        for (double amount : {nanParam, infParam}) {
+            ok &= gpu.applySharpen(src, amount).isNull();
+            ok &= declined(gpupipe::tryGpuApplySharpen(src, amount));
+        }
+        ok &= checkFallback(VideoEffect::createSharpen(1.2));
+        gate("G8_SharpenCpuParity", ok);
+    }
+    {
+        bool ok = true;
+        for (double radius : {0.45, 1.0}) {
+            ok &= checkEffect(radius == 1 ? "Vignette boundary" : "Vignette",
+                pattern, VideoEffect::createVignette(0.65, radius),
+                [&](double *ms, QString *err) { return gpu.applyVignette(pattern, 0.65, radius, ms, err); },
+                [&](double *ms) { return gpupipe::tryGpuApplyVignette(pattern, 0.65, radius, ms); },
+                radius == 1 ? 0 : 2);
+        }
+        ok &= declined(gpupipe::tryGpuApplyVignette(unsupported, 0.65, 0.45));
+        for (double bad : {nanParam, infParam}) {
+            ok &= gpu.applyVignette(src, bad, 0.45).isNull();
+            ok &= gpu.applyVignette(src, 0.65, bad).isNull();
+            ok &= declined(gpupipe::tryGpuApplyVignette(src, bad, 0.45));
+            ok &= declined(gpupipe::tryGpuApplyVignette(src, 0.65, bad));
+        }
+        ok &= checkFallback(VideoEffect::createVignette(0.65, 0.45));
+        gate("G9_VignetteCpuParity", ok);
     }
 
     return gate.finish("gpu-chain-parity");

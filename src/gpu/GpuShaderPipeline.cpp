@@ -31,6 +31,10 @@ using Microsoft::WRL::ComPtr;
 
 namespace gpupipe {
 
+namespace {
+enum SingleEffect { Spin = 0, Zoom = 1, Sharpen = 2, Vignette = 3 };
+}
+
 bool GpuGradeParams::isDefault() const
 {
     if (!raw.isDefault())
@@ -343,6 +347,103 @@ void main(uint3 tid : SV_DispatchThreadID) {
 }
 )";
 
+// One pass for the three terminal effects. Spin uses the angle addition formula
+// so the rotation coefficients are shared by all pixels (no atan2(0,0)).
+struct alignas(16) SingleEffectCB {
+    int width, height, effect, steps;
+    float amount, radius, invFalloff, padding;
+    int rotation[101][4]; // cos/sin, split into high and low 15-bit limbs
+};
+static_assert(sizeof(SingleEffectCB) == 103 * 16);
+
+constexpr const char *kSingleEffectHlsl = R"(
+cbuffer SingleEffectCB : register(b0) {
+    int2 sizePx;
+    int fxKind;
+    int steps;
+    float amount;
+    float radius;
+    float invFalloff;
+    float padding;
+    int4 rotation[101];
+};
+Texture2D<float4> src : register(t0);
+Texture2D<float4> zoomIndex : register(t1);
+RWTexture2D<float4> dst : register(u0);
+
+int2 rotateVector(int2 v, int2 cs) {
+    return v * cs.x + int2(-v.y, v.x) * cs.y;
+}
+
+[numthreads(16,16,1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    int2 p = int2(id.xy);
+    if (any(p >= sizePx)) return;
+    float4 original = src[p];
+    int2 v = 2 * p - sizePx;
+    if (fxKind == 2) {
+        float3 rgb = round(original.rgb * 255);
+        if (all(p > 0) && all(p < sizePx - 1)) {
+            float3 neighbors = src[p + int2(1,0)].rgb + src[p - int2(1,0)].rgb
+                             + src[p + int2(0,1)].rgb + src[p - int2(0,1)].rgb;
+            rgb += amount * (4 * rgb - round(neighbors * 255)) * 0.25;
+        }
+        dst[p] = float4(saturate(rgb / 255), 1);
+        return;
+    }
+    if (fxKind == 3) {
+        int maxSq = sizePx.x * sizePx.x + sizePx.y * sizePx.y;
+        int distSq = v.x * v.x + v.y * v.y;
+        float normDist = sqrt(float(distSq) / float(maxSq));
+        float gain = 1;
+        if (radius < 1 && normDist > radius) {
+            // Rationalize 1 - normDist to retain precision near the corner.
+            float gap = float(maxSq - distSq) / (float(maxSq) * (1 + normDist));
+            float t = saturate(1 - gap * invFalloff);
+            gain = max(0.0, 1 - amount * t * t);
+        }
+        dst[p] = float4(saturate(original.rgb * gain), 1);
+        return;
+    }
+    if (all(v == 0)) {
+        dst[p] = original.a > 0 ? original : float4(0,0,0,0);
+        return;
+    }
+
+    int count = fxKind == 1 ? steps + 1 : 2 * steps + 1;
+    uint4 sums = 0;
+    bool ambiguous = false;
+    [loop] for (int i = 0; i < count; ++i) {
+        int2 q;
+        if (fxKind == 1) {
+            int2 xb = int2(round(zoomIndex[int2(p.x,i)].rg * 255));
+            int2 yb = int2(round(zoomIndex[int2(p.y,i)].ba * 255));
+            q = int2(xb.x + 256 * xb.y, yb.x + 256 * yb.y);
+        } else {
+            // Q30 rotation of doubled offsets. Each limb product fits int32
+            // even at 8192px. Adding one before halving implements round-half-up.
+            int4 cs = rotation[i];
+            int2 lo = rotateVector(v, cs.zw);
+            int2 hi = rotateVector(v, cs.xy) + (lo >> 15) + ((sizePx + 1) << 15);
+            q = hi >> 16;
+            int2 residual = ((hi & 65535) << 15) + (lo & 32767);
+            // Coefficient error <= (abs(v.x)+abs(v.y))/2 units of Q30.
+            ambiguous = ambiguous || any(residual <= 8193) || any(residual >= 2147475455);
+        }
+        uint4 rgba = uint4(round(src[clamp(q, int2(0,0), sizePx - 1)] * 255));
+        sums += uint4(rgba.rgb * rgba.a, rgba.a);
+    }
+    // Reserve transparent magenta for rare Spin ties repaired after readback.
+    // If the color occurs naturally, recomputing it is harmless.
+    uint4 result = 0;
+    if (sums.a > 0) {
+        result.rgb = (sums.rgb + sums.a / 2u) / sums.a;
+        result.a = (sums.a + uint(count) / 2u) / uint(count);
+    }
+    dst[p] = ambiguous ? float4(1,0,1,0) : float4(result) / 255;
+}
+)";
+
 // ── GaussianBlur / Bloom (VideoEffectProcessor::applyGaussianBlur / applyBloom の GPU 版) ──
 // 値の尺度は CPU と同じ 0..255 (前乗算 RGB と alpha)。中間は R32G32B32A32_FLOAT の 2 枚を往復する。
 // RGBA16F (仮数 10bit) だと横パスの前乗算和が相対 2^-11 で丸まり、縦パス後の unpremultiply
@@ -628,7 +729,7 @@ bool supportedGradeImage(const QImage &src)
         || src.format() == QImage::Format_RGBA64_Premultiplied);
 }
 
-// GaussianBlur / Bloom は 8bit 4ch (非前乗算) だけを受ける。前乗算・16bit・パレット等は CPU に任せる。
+// 単体エフェクトは 8bit 4ch (非前乗算) だけを受ける。前乗算・16bit・パレット等は CPU に任せる。
 bool supportedEffectImage(const QImage &src)
 {
     if (!supportedImage(src))
@@ -678,6 +779,9 @@ struct GpuShaderPipeline::Impl {
     QImage runGaussianBlur(const QImage &rgba, double sigma, double *gpuMsOut, QString *errorOut);
     QImage runBloom(const QImage &rgba, double threshold, int blurRadius, double intensity,
                     double *gpuMsOut, QString *errorOut);
+
+    QImage runSingleEffect(const QImage &src, SingleEffect effect, double amount, double radius,
+                           double *gpuMsOut, QString *errorOut);
 
     bool initialized = false;
     bool isWarp = false;
@@ -736,9 +840,13 @@ struct GpuShaderPipeline::Impl {
     mutable ComPtr<ID3D11ShaderResourceView> cachedFloatBSrv;
     mutable ComPtr<ID3D11UnorderedAccessView> cachedFloatBUav;
 
-    bool createEffectShaders()
+    ComPtr<ID3D11ComputeShader> singleEffectCS;
+    ComPtr<ID3D11Buffer> singleEffectCB;
+
+    bool createEffectShaders(QString *errorOut)
     {
-        if (!compileComputeShader(device.Get(), kGaussHComputeHlsl, gaussHCS, nullptr)
+        if (!compileComputeShader(device.Get(), kSingleEffectHlsl, singleEffectCS, errorOut)
+            || !compileComputeShader(device.Get(), kGaussHComputeHlsl, gaussHCS, nullptr)
             || !compileComputeShader(device.Get(), kGaussVComputeHlsl, gaussVCS, nullptr)
             || !compileComputeShader(device.Get(), kBloomBrightComputeHlsl, bloomBrightCS, nullptr)
             || !compileComputeShader(device.Get(), kBoxBlurComputeHlsl, boxBlurCS, nullptr)
@@ -747,6 +855,9 @@ struct GpuShaderPipeline::Impl {
         D3D11_BUFFER_DESC cbDesc{};
         cbDesc.Usage = D3D11_USAGE_DEFAULT;
         cbDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        cbDesc.ByteWidth = sizeof(SingleEffectCB);
+        if (FAILED(device->CreateBuffer(&cbDesc, nullptr, singleEffectCB.GetAddressOf())))
+            return false;
         cbDesc.ByteWidth = sizeof(GaussCB);
         if (FAILED(device->CreateBuffer(&cbDesc, nullptr, gaussCB.GetAddressOf())))
             return false;
@@ -1110,9 +1221,9 @@ bool GpuShaderPipeline::initialize(bool allowWarpFallback, QString *errorOut)
     if (FAILED(m_impl->device->CreateSamplerState(&sampDesc, m_impl->lutSampler.GetAddressOf())))
         return failTransient();
 
-    // GaussianBlur / Bloom のシェーダと定数バッファも同じ扱い。失敗を「使えない」とキャッシュすると
+    // 単体エフェクトのシェーダと定数バッファも同じ扱い。失敗を「使えない」とキャッシュすると
     // 一時的な OOM でも以後ずっと CPU に落ちるので、初期化全体を一過性の失敗にする。
-    if (!m_impl->createEffectShaders())
+    if (!m_impl->createEffectShaders(errorOut))
         return failTransient();
 
     m_impl->initialized = true;
@@ -1820,6 +1931,165 @@ QImage GpuShaderPipeline::applyBloom(const QImage &src, double threshold, double
                             bloomIntensity, gpuMsOut, errorOut);
 }
 
+#ifdef Q_OS_WIN
+namespace {
+// Zoom is separable. Compute only (w+h)*(steps+1) coordinates in double,
+// preserving std::round at half pixels even for fractional amounts.
+QImage zoomCoordinates(int w, int h, int steps, double amount)
+{
+    QImage table(std::max(w, h), steps + 1, QImage::Format_RGBA8888);
+    if (table.isNull()) return {};
+    table.fill(0);
+    for (int i = 0; i <= steps; ++i) {
+        const double scale = 1.0 - (amount / 50.0) * (double(i) / steps);
+        uchar *row = table.scanLine(i);
+        for (int axis = 0; axis < 2; ++axis) {
+            const double center = (axis ? h : w) * 0.5;
+            for (int j = 0; j < (axis ? h : w); ++j) {
+                const int q = int(std::round(center + (j - center) * scale));
+                row[4 * j + 2 * axis] = uchar(q & 255);
+                row[4 * j + 2 * axis + 1] = uchar(q >> 8);
+            }
+        }
+    }
+    return table;
+}
+
+// A one-pixel sampling error can exceed the RGB tolerance at a hard edge.
+// Only recompute pixels whose Q30 rotation straddled a rounding boundary.
+void repairSpinTies(QImage &out, const QImage &rgba, int steps, double arc)
+{
+    const int w = out.width(), h = out.height();
+    const double cx = w * 0.5, cy = h * 0.5;
+    for (int y = 0; y < h; ++y) {
+        auto *row = reinterpret_cast<QRgb *>(out.scanLine(y));
+        for (int x = 0; x < w; ++x) {
+            if (row[x] != qRgba(255, 0, 255, 0)) continue;
+            const double vx = x - cx, vy = y - cy;
+            const double r = std::sqrt(vx * vx + vy * vy);
+            const double base = std::atan2(vy, vx);
+            int red = 0, green = 0, blue = 0, alpha = 0;
+            for (int i = -steps; i <= steps; ++i) {
+                const double a = base + arc * i / steps;
+                const int sx = std::clamp(int(std::round(cx + std::cos(a) * r)), 0, w - 1);
+                const int sy = std::clamp(int(std::round(cy + std::sin(a) * r)), 0, h - 1);
+                const uchar *p = rgba.constScanLine(sy) + 4 * sx;
+                red += p[0] * p[3];
+                green += p[1] * p[3];
+                blue += p[2] * p[3];
+                alpha += p[3];
+            }
+            row[x] = alpha ? qRgba((red + alpha / 2) / alpha, (green + alpha / 2) / alpha,
+                                   (blue + alpha / 2) / alpha, (alpha + steps) / (2 * steps + 1)) : 0;
+        }
+    }
+}
+} // namespace
+#endif
+
+QImage GpuShaderPipeline::Impl::runSingleEffect(const QImage &src, SingleEffect effect,
+                                                double amount, double radius,
+                                                double *gpuMsOut, QString *errorOut)
+{
+    if (!initialized) {
+        if (errorOut) *errorOut = QStringLiteral("GpuShaderPipeline not initialized");
+        return {};
+    }
+#ifdef Q_OS_WIN
+    QElapsedTimer timer;
+    timer.start();
+    const int w = src.width(), h = src.height();
+    const QImage rgba = src.convertToFormat(QImage::Format_RGBA8888);
+    if (rgba.isNull() || !ensureGradeTextures(rgba)) {
+        if (errorOut) *errorOut = QStringLiteral("Failed to allocate GPU effect textures");
+        return {};
+    }
+    SingleEffectCB cb{};
+    cb.width = w;
+    cb.height = h;
+    cb.effect = effect;
+    cb.amount = float(amount);
+    // Preserve the radius < 1 test even when the double rounds up to 1.0f.
+    cb.radius = radius < 1.0 ? std::min(float(radius), std::nextafter(1.0f, 0.0f)) : 1.0f;
+    cb.invFalloff = radius < 1.0 ? float(1.0 / (1.0 - radius)) : 0.0f;
+    const double arc = effect == Spin ? amount * 3.14159265358979323846 / 180.0 : 0.0;
+    ComPtr<ID3D11Texture2D> tableTex;
+    ComPtr<ID3D11ShaderResourceView> tableSrv;
+    if (effect == Spin || effect == Zoom) {
+        cb.steps = std::clamp(int(std::ceil(amount)), 1, 50);
+        if (effect == Zoom) {
+            const QImage table = zoomCoordinates(w, h, cb.steps, amount);
+            if (table.isNull() || !createTexture2D(table, tableTex, tableSrv)) {
+                if (errorOut) *errorOut = QStringLiteral("GPU Zoom coordinate upload failed");
+                return {};
+            }
+        } else {
+            for (int i = -cb.steps; i <= cb.steps; ++i) {
+                const double a = arc * i / cb.steps;
+                int *cs = cb.rotation[i + cb.steps];
+                const int c = int(std::round(std::cos(a) * (1 << 30)));
+                const int s = int(std::round(std::sin(a) * (1 << 30)));
+                cs[0] = c / 32768;
+                cs[1] = s / 32768;
+                cs[2] = c % 32768;
+                cs[3] = s % 32768;
+            }
+        }
+    }
+    context->UpdateSubresource(singleEffectCB.Get(), 0, nullptr, &cb, 0, 0);
+    ID3D11Buffer *cbs[] = {singleEffectCB.Get()};
+    ID3D11ShaderResourceView *srvs[] = {cachedSrcSrv.Get(), tableSrv.Get()};
+    dispatchEffectPass(singleEffectCS.Get(), cbs, 1, srvs, 2, cachedDstUav.Get(), w, h);
+    const bool radial = effect == Spin || effect == Zoom;
+    QImage out = readbackTexture2D(cachedDstTex.Get(), w, h)
+                     .convertToFormat(radial ? QImage::Format_ARGB32 : QImage::Format_RGB888);
+    if (out.isNull() && errorOut) *errorOut = QStringLiteral("GPU effect readback failed");
+    if (effect == Spin && !out.isNull())
+        repairSpinTies(out, rgba, cb.steps, arc);
+    if (gpuMsOut) *gpuMsOut = double(timer.nsecsElapsed()) / 1e6;
+    return out;
+#else
+    Q_UNUSED(src); Q_UNUSED(effect); Q_UNUSED(amount); Q_UNUSED(radius); Q_UNUSED(gpuMsOut);
+    return {};
+#endif
+}
+
+QImage GpuShaderPipeline::applyRadialBlur(const QImage &src, double amount, int mode,
+                                      double *gpuMsOut, QString *errorOut)
+{
+    if (gpuMsOut) *gpuMsOut = 0.0;
+    if (!supportedEffectImage(src) || !std::isfinite(amount)) {
+        if (errorOut) *errorOut = QStringLiteral("Unsupported input for GPU RadialBlur");
+        return {};
+    }
+    if (amount <= 0.0)
+        return src;
+    return m_impl->runSingleEffect(src, mode == 1 ? Zoom : Spin, std::min(amount, 50.0), 0.0, gpuMsOut, errorOut);
+}
+
+QImage GpuShaderPipeline::applySharpen(const QImage &src, double amount,
+                                      double *gpuMsOut, QString *errorOut)
+{
+    if (gpuMsOut) *gpuMsOut = 0.0;
+    if (!supportedEffectImage(src) || !std::isfinite(amount)
+        || src.width() < 3 || src.height() < 3) {
+        if (errorOut) *errorOut = QStringLiteral("Unsupported input for GPU Sharpen");
+        return {};
+    }
+    return m_impl->runSingleEffect(src, Sharpen, amount, 0.0, gpuMsOut, errorOut);
+}
+
+QImage GpuShaderPipeline::applyVignette(const QImage &src, double intensity, double radius,
+                                      double *gpuMsOut, QString *errorOut)
+{
+    if (gpuMsOut) *gpuMsOut = 0.0;
+    if (!supportedEffectImage(src) || !std::isfinite(intensity) || !std::isfinite(radius)) {
+        if (errorOut) *errorOut = QStringLiteral("Unsupported input for GPU Vignette");
+        return {};
+    }
+    return m_impl->runSingleEffect(src, Vignette, intensity, radius, gpuMsOut, errorOut);
+}
+
 bool isGpuCircuitBroken() { return g_circuitBroken.load(); }
 int gpuConsecutiveFailureCount() { return g_consecutiveFailures.load(); }
 bool lastGpuCallHadTransientFailure() { return g_lastCallTransientFailure; }
@@ -2007,6 +2277,45 @@ QImage tryGpuApplyBloom(const QImage &src, double threshold, double radius, doub
         return src; // CPU の no-op と同じく入力をそのまま返す
     return GpuShaderPipeline::runSharedEffect([&](GpuShaderPipeline &pipe) {
         return pipe.applyBloom(src, threshold, radius, intensity, gpuMsOut, nullptr);
+    });
+}
+
+QImage tryGpuApplyRadialBlur(const QImage &src, double amount, int mode, double *gpuMsOut)
+{
+    g_lastCallTransientFailure = false;
+    if (gpuMsOut) *gpuMsOut = 0.0;
+    if (!supportedEffectImage(src) || !std::isfinite(amount)
+        || !gpuShaderPipeEnabled() || isGpuCircuitBroken())
+        return {};
+    if (amount <= 0.0)
+        return src;
+    return GpuShaderPipeline::runSharedEffect([&](GpuShaderPipeline &pipe) {
+        return pipe.applyRadialBlur(src, amount, mode, gpuMsOut);
+    });
+}
+
+QImage tryGpuApplySharpen(const QImage &src, double amount, double *gpuMsOut)
+{
+    g_lastCallTransientFailure = false;
+    if (gpuMsOut) *gpuMsOut = 0.0;
+    if (!supportedEffectImage(src) || !std::isfinite(amount)
+        || src.width() < 3 || src.height() < 3
+        || !gpuShaderPipeEnabled() || isGpuCircuitBroken())
+        return {};
+    return GpuShaderPipeline::runSharedEffect([&](GpuShaderPipeline &pipe) {
+        return pipe.applySharpen(src, amount, gpuMsOut);
+    });
+}
+
+QImage tryGpuApplyVignette(const QImage &src, double intensity, double radius, double *gpuMsOut)
+{
+    g_lastCallTransientFailure = false;
+    if (gpuMsOut) *gpuMsOut = 0.0;
+    if (!supportedEffectImage(src) || !std::isfinite(intensity) || !std::isfinite(radius)
+        || !gpuShaderPipeEnabled() || isGpuCircuitBroken())
+        return {};
+    return GpuShaderPipeline::runSharedEffect([&](GpuShaderPipeline &pipe) {
+        return pipe.applyVignette(src, intensity, radius, gpuMsOut);
     });
 }
 
