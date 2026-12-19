@@ -8,12 +8,14 @@
 #   <clip>  Path to a real video file (mp4 / mov / mkv / etc.)
 #
 # OPTIONS
+#   --exe <path>         Windows executable (WSL path, overrides REALFOOTAGE_EXE)
 #   -h, --help            Show this help and exit 0
 #
 # ENVIRONMENT
 #   REALFOOTAGE_CLIP      Alternative to positional <clip> argument
-#   REALFOOTAGE_BUILD=1   Run  cmd.exe /c cmake.exe --build build_win --config Release
-#                         before executing selftests
+#   REALFOOTAGE_EXE       Defaults to build_win/Release/v-simple-editor.exe
+#   REALFOOTAGE_FILTER    Comma-separated names or Bash ERE matched against test variables
+#   REALFOOTAGE_BUILD=1   Build build_win Release via winbuild before executing selftests
 #
 # OUTPUT FORMAT
 #   [REALFOOTAGE_PARITY] PASS: <testname>
@@ -25,7 +27,7 @@
 #   2  usage error (missing clip, file not found)
 #
 # NOTES
-#   * Runs env-gated selftests via cmd.exe so env vars reach the Windows .exe
+#   * Runs env-gated selftests via winbuild so env vars reach the Windows .exe
 #     (WSL env is not propagated to Windows processes — reference_selftest_wsl_windows_env).
 #   * Idempotent: temporary files live under a mktemp -d dir removed on exit.
 #   * C++ sources are never modified by this script.
@@ -46,8 +48,19 @@ usage() {
 # ── arg parsing ──────────────────────────────────────────────────────────────
 CLIP="${REALFOOTAGE_CLIP:-}"
 
-for arg in "$@"; do
+EXE_WSL="${REALFOOTAGE_EXE:-}"
+
+while (( $# )); do
+    arg="$1"
+    shift
     case "$arg" in
+        --exe)
+            if [[ -z "${1:-}" || "$1" == -* ]]; then
+                echo "ERROR: --exe requires a path" >&2
+                exit 2
+            fi
+            EXE_WSL="$1"
+            shift ;;
         -h|--help) usage ;;
         -*) echo "Unknown option: $arg" >&2; exit 2 ;;
         *)  CLIP="$arg" ;;
@@ -75,16 +88,26 @@ if [[ "${REALFOOTAGE_BUILD:-0}" == "1" ]]; then
 fi
 
 # ── locate Windows binary (WSL → Windows path) ───────────────────────────────
-EXE_WSL="${REPO_ROOT}/build_win/Release/v-simple-editor.exe"
+EXE_WSL="${EXE_WSL:-$REPO_ROOT/build_win/Release/v-simple-editor.exe}"
 
 if [[ ! -f "$EXE_WSL" ]]; then
     echo "[REALFOOTAGE_PARITY] INFO: binary not found at '${EXE_WSL}' — skipping exe-based selftests"
     EXE_WIN=""
 else
+    EXE_WSL="$(realpath -- "$EXE_WSL")"
     EXE_WIN="$(wslpath -w "$EXE_WSL")"
+    EXE_DIR="$(dirname "$EXE_WSL")"
 fi
 
-CLIP_WIN="$(wslpath -w "$CLIP" 2>/dev/null || echo "$CLIP")"
+CLIP_WIN="$(wslpath -w "$(realpath -- "$CLIP")")"
+# winbuild executes a single batch line. Keep path data inside quotes and
+# escape literal percent signs to avoid batch variable expansion.
+if [[ "$CLIP_WIN$EXE_WIN" == *'"'* || "$CLIP_WIN$EXE_WIN" == *$'\n'* || "$CLIP_WIN$EXE_WIN" == *$'\r'* ]]; then
+    echo "ERROR: invalid Windows path" >&2
+    exit 2
+fi
+CLIP_WIN="${CLIP_WIN//%/%%}"
+EXE_WIN="${EXE_WIN//%/%%}"
 
 # ── selftest registry ─────────────────────────────────────────────────────────
 # Dynamically populated from grep:
@@ -145,6 +168,21 @@ SELFTESTS=(
 )
 
 # ── run selftests ─────────────────────────────────────────────────────────────
+if [[ -n "${REALFOOTAGE_FILTER:-}" ]]; then
+    FILTER="${REALFOOTAGE_FILTER//,/|}"
+    SELECTED=()
+    for TEST in "${SELFTESTS[@]}"; do
+        if [[ "$TEST" =~ $FILTER ]]; then
+            SELECTED+=("$TEST")
+        fi
+    done
+    if (( ! ${#SELECTED[@]} )); then
+        echo "ERROR: no selftests match REALFOOTAGE_FILTER" >&2
+        exit 2
+    fi
+    SELFTESTS=("${SELECTED[@]}")
+fi
+
 OVERALL_RC=0
 TIMEOUT_SECS=120
 
@@ -158,12 +196,11 @@ for TEST in "${SELFTESTS[@]}"; do
         continue
     fi
 
-    # Build the cmd.exe command string: set envvars then run the exe
-    # Use cmd.exe canonical quoting: set "VAR=value" to handle spaces in paths
+    # Set both variables in the Windows runner job.
     CMD_STR="set \"${TEST}=1\" && set \"VEDITOR_E2E_CLIP=${CLIP_WIN}\" && \"${EXE_WIN}\""
 
     RC=0
-    timeout "$TIMEOUT_SECS" cmd.exe /c "$CMD_STR" \
+    winbuild -C "$EXE_DIR" -t "$TIMEOUT_SECS" -- "$CMD_STR" \
         >"${SCRIPT_TMPDIR}/${TEST}.stdout" 2>"${SCRIPT_TMPDIR}/${TEST}.stderr" || RC=$?
 
     if [[ $RC -eq 0 ]]; then

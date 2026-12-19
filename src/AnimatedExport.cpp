@@ -1,13 +1,18 @@
 #include "AnimatedExport.h"
 
-#include <QImageWriter>
+#include <QBuffer>
+#include <QByteArrayView>
 #include <QFile>
-#include <QDataStream>
 #include <QHash>
+#include <QImageWriter>
+#include <QSaveFile>
+#include <QtEndian>
 #include <QtGlobal>
 #include <QtMath>
 
 #include <algorithm>
+#include <array>
+#include <cstring>
 #include <vector>
 #include <limits>
 #include <cstdint>
@@ -435,60 +440,287 @@ bool writeGif(const QVector<QImage> &frames, const QString &outPath,
     return written == out.size();
 }
 
+void appendLittleEndian(QByteArray &out, quint32 value, int bytes)
+{
+    for (int i = 0; i < bytes; ++i) {
+        out.append(static_cast<char>(value & 0xff));
+        value >>= 8;
+    }
+}
+
+void appendWebpChunkHeader(QByteArray &out, const char *tag, quint32 size)
+{
+    out.append(tag, 4);
+    appendLittleEndian(out, size, 4);
+}
+
+QByteArray extractWebpFrame(const QByteArray &riff, bool hasAlpha)
+{
+    if (riff.size() < 12 || !riff.startsWith("RIFF") ||
+        QByteArrayView(riff.constData() + 8, 4) != "WEBP" ||
+        qFromLittleEndian<quint32>(riff.constData() + 4) != riff.size() - 8)
+        return {};
+
+    QByteArray chunks;
+    bool foundImage = false;
+    bool foundAlpha = false;
+    for (qsizetype offset = 12; offset < riff.size();) {
+        if (riff.size() - offset < 8)
+            return {};
+        const char *header = riff.constData() + offset;
+        const QByteArrayView tag(header, 4);
+        const quint32 size = qFromLittleEndian<quint32>(header + 4);
+        const quint64 paddedSize = quint64(size) + (size & 1);
+        if (paddedSize > quint64(riff.size() - offset - 8))
+            return {};
+        const qsizetype chunkSize = 8 + static_cast<qsizetype>(paddedSize);
+        const char *payload = header + 8;
+        if ((size & 1) && payload[size] != 0)
+            return {};
+
+        if (tag == "ALPH") {
+            if (foundImage || foundAlpha || size < 2)
+                return {};
+            foundAlpha = true;
+            chunks.append(header, chunkSize);
+        } else if (tag == "VP8 " || tag == "VP8L") {
+            if (foundImage)
+                return {};
+            if (tag == "VP8L") {
+                if (foundAlpha || size < 5 || payload[0] != 0x2f)
+                    return {};
+                foundAlpha = (static_cast<quint8>(payload[4]) & 0x10) != 0;
+            } else if (size < 10) {
+                return {};
+            }
+            foundImage = true;
+            chunks.append(header, chunkSize);
+        } else if (tag == "ANIM" || tag == "ANMF") {
+            return {};
+        }
+        offset += chunkSize;
+    }
+    return foundImage && foundAlpha == hasAlpha ? chunks : QByteArray{};
+}
+
+// VP8L packs fields least-significant bit first.
+class WebpBitWriter {
+public:
+    explicit WebpBitWriter(QByteArray &out) : m_out(out) {}
+
+    void write(quint32 value, int bits)
+    {
+        m_acc |= value << m_bits;
+        m_bits += bits;
+        while (m_bits >= 8) {
+            m_out.append(static_cast<char>(m_acc & 0xff));
+            m_acc >>= 8;
+            m_bits -= 8;
+        }
+    }
+
+    void finish()
+    {
+        if (m_bits != 0)
+            m_out.append(static_cast<char>(m_acc));
+    }
+
+private:
+    QByteArray &m_out;
+    quint32 m_acc = 0;
+    int m_bits = 0;
+};
+
+void writeWebpLiteralTree(WebpBitWriter &bits, int unusedSymbols)
+{
+    bits.write(0, 1); // Normal code lengths.
+    bits.write(8, 4); // 12 code-length entries, through symbol 8.
+    // In VP8L's code-length order, symbols 0 and 8 are at indices 2 and 11.
+    for (int i = 0; i < 12; ++i)
+        bits.write(i == 2 || i == 11 ? 1 : 0, 3);
+    bits.write(0, 1); // Describe the full alphabet.
+    // The code-length tree maps 0 to bit 0 and 8 to bit 1.
+    for (int i = 0; i < 256; ++i)
+        bits.write(1, 1);
+    for (int i = 0; i < unusedSymbols; ++i)
+        bits.write(0, 1);
+}
+
+QByteArray encodeLosslessWebpFrame(const QImage &frame, bool hasAlpha)
+{
+    QByteArray chunk;
+    chunk.reserve(qsizetype(frame.width()) * frame.height() * 4 + 256);
+    appendWebpChunkHeader(chunk, "VP8L", 0);
+    WebpBitWriter bits(chunk);
+    bits.write(0x2f, 8);
+    bits.write(frame.width() - 1, 14);
+    bits.write(frame.height() - 1, 14);
+    bits.write(hasAlpha, 1);
+    bits.write(0, 3); // Version.
+    bits.write(0, 1); // No transforms.
+    bits.write(0, 1); // No color cache.
+    bits.write(0, 1); // One group of prefix codes for the whole image.
+    writeWebpLiteralTree(bits, 24); // Green: 256 literals, 24 unused length symbols.
+    writeWebpLiteralTree(bits, 0);  // Red.
+    writeWebpLiteralTree(bits, 0);  // Blue.
+    writeWebpLiteralTree(bits, 0);  // Alpha.
+    bits.write(1, 1); // Simple distance tree.
+    bits.write(0, 3); // One symbol, a 1-bit first symbol, and symbol value 0.
+
+    // Canonical 8-bit codes equal their symbol values. Reverse the order
+    // before packing so the most significant code bit is read first.
+    static constexpr auto reversed = [] {
+        std::array<quint8, 256> codes{};
+        for (unsigned int i = 0; i < codes.size(); ++i) {
+            for (int bit = 0; bit < 8; ++bit)
+                codes[i] |= ((i >> bit) & 1) << (7 - bit);
+        }
+        return codes;
+    }();
+    for (int y = 0; y < frame.height(); ++y) {
+        const uchar *pixel = frame.constScanLine(y);
+        for (int x = 0; x < frame.width(); ++x, pixel += 4) {
+            bits.write(reversed[pixel[1]], 8);
+            bits.write(reversed[pixel[0]], 8);
+            bits.write(reversed[pixel[2]], 8);
+            bits.write(reversed[pixel[3]], 8);
+        }
+    }
+    bits.finish();
+
+    const auto size = static_cast<quint32>(chunk.size() - 8);
+    qToLittleEndian(size, chunk.data() + 4);
+    if (size & 1)
+        chunk.append('\0');
+    return chunk;
+}
+
+QByteArray encodeWebpFrame(const QImage &frame, bool hasAlpha, int quality)
+{
+    {
+        QBuffer buffer;
+        if (buffer.open(QIODevice::WriteOnly)) {
+            QImageWriter writer(&buffer, "webp");
+            writer.setQuality(quality);
+            if (writer.canWrite() && writer.write(frame)) {
+                QByteArray chunks = extractWebpFrame(buffer.data(), hasAlpha);
+                if (!chunks.isEmpty())
+                    return chunks;
+            }
+        }
+    }
+    return encodeLosslessWebpFrame(frame, hasAlpha);
+}
+
+bool hasTransparentPixels(const QImage &frame)
+{
+    for (int y = 0; y < frame.height(); ++y) {
+        const uchar *pixel = frame.constScanLine(y);
+        for (int x = 0; x < frame.width(); ++x, pixel += 4) {
+            if (pixel[3] != 255)
+                return true;
+        }
+    }
+    return false;
+}
+
 bool writeWebp(const QVector<QImage> &frames, const QString &outPath,
                const ExportConfig &cfg)
 {
+    constexpr int maxDimension = 16383;
+    if (cfg.width > maxDimension)
+        return false;
+
     QVector<QImage> scaled;
     scaled.reserve(frames.size());
-    for (const QImage &f : frames) {
-        if (f.isNull())
+    int canvasW = 0;
+    int canvasH = 0;
+    for (const QImage &frame : frames) {
+        if (frame.isNull())
             continue;
-        if (cfg.width > 0 && f.width() != cfg.width)
-            scaled.append(f.scaledToWidth(cfg.width, Qt::SmoothTransformation));
-        else
-            scaled.append(f);
+        QImage image = frame;
+        if (cfg.width > 0 && image.width() != cfg.width) {
+            if (qint64(image.height()) * cfg.width >= qint64(maxDimension + 1) * image.width())
+                return false;
+            image = image.scaledToWidth(cfg.width, Qt::SmoothTransformation);
+        }
+        if (image.width() > maxDimension || image.height() > maxDimension)
+            return false;
+        image = image.convertToFormat(QImage::Format_RGBA8888);
+        if (image.isNull())
+            return false;
+        canvasW = qMax(canvasW, image.width());
+        canvasH = qMax(canvasH, image.height());
+        scaled.append(image);
     }
     if (scaled.isEmpty())
         return false;
 
-    QImageWriter writer(outPath, "webp");
-    if (!writer.canWrite()) {
-        qWarning("animexport: WebP write not supported by this Qt build "
-                 "(install the Qt imageformats plugin)");
+    QVector<bool> frameAlpha;
+    frameAlpha.reserve(scaled.size());
+    bool hasAlpha = false;
+    for (const QImage &frame : scaled) {
+        const bool transparent = frame.width() != canvasW || frame.height() != canvasH ||
+                                 hasTransparentPixels(frame);
+        frameAlpha.append(transparent);
+        hasAlpha |= transparent;
+    }
+
+    const bool animated = scaled.size() > 1;
+    QByteArray header("RIFF\0\0\0\0WEBP", 12);
+    if (animated || hasAlpha) {
+        appendWebpChunkHeader(header, "VP8X", 10);
+        appendLittleEndian(header, (animated ? 0x02 : 0) | (hasAlpha ? 0x10 : 0), 4);
+        appendLittleEndian(header, canvasW - 1, 3);
+        appendLittleEndian(header, canvasH - 1, 3);
+    }
+    if (animated) {
+        appendWebpChunkHeader(header, "ANIM", 6);
+        appendLittleEndian(header, 0, 4); // Transparent BGRA background.
+        appendLittleEndian(header, qBound(0, cfg.loop, 65535), 2);
+    }
+
+    QSaveFile file(outPath);
+    if (!file.open(QIODevice::WriteOnly) || file.write(header) != header.size())
         return false;
-    }
 
-    writer.setQuality(qBound(0, cfg.quality, 100));
-
-    // QImageWriter in this Qt build has no per-writer animation query API.
-    // Probe multi-frame support empirically: if the format/plugin accepts a
-    // first write and at least one subsequent frame, treat it as animated;
-    // otherwise fall back to writing only the first frame.
-    if (scaled.size() > 1) {
-        writer.setFormat("webp");
-        bool ok = writer.write(scaled.first());
-        if (ok) {
-            bool allOk = true;
-            for (int i = 1; i < scaled.size(); ++i) {
-                if (!writer.write(scaled[i])) {
-                    allOk = false;
-                    break;
-                }
-            }
-            if (allOk)
-                return true;
-            qWarning("animexport: multi-frame WebP not supported by this "
-                     "Qt imageformats plugin; writing first frame only");
-        } else {
-            qWarning("animexport: animated WebP needs the Qt imageformats "
-                     "plugin; writing first frame only");
+    const int durationMs = qMax(10, qRound(1000.0 / qMax(1, cfg.fps)));
+    const int quality = qBound(0, cfg.quality, 100);
+    constexpr qint64 maxRiffSize = (qint64(1) << 32) - 10;
+    for (qsizetype i = 0; i < scaled.size(); ++i) {
+        QImage frame = scaled[i];
+        if (frame.width() != canvasW || frame.height() != canvasH) {
+            QImage padded(canvasW, canvasH, QImage::Format_RGBA8888);
+            if (padded.isNull())
+                return false;
+            padded.fill(0);
+            for (int y = 0; y < frame.height(); ++y)
+                std::memcpy(padded.scanLine(y), frame.constScanLine(y), frame.width() * 4);
+            frame = padded;
         }
+
+        const QByteArray chunks = encodeWebpFrame(frame, frameAlpha[i], quality);
+        QByteArray frameHeader;
+        if (animated) {
+            // Each subchunk already includes its padding, so ANMF is even.
+            appendWebpChunkHeader(frameHeader, "ANMF", static_cast<quint32>(16 + chunks.size()));
+            appendLittleEndian(frameHeader, 0, 3); // X / 2.
+            appendLittleEndian(frameHeader, 0, 3); // Y / 2.
+            appendLittleEndian(frameHeader, canvasW - 1, 3);
+            appendLittleEndian(frameHeader, canvasH - 1, 3);
+            appendLittleEndian(frameHeader, durationMs, 3);
+            frameHeader.append(char(0x03)); // Dispose to background, no blend.
+        }
+        if (file.pos() - 8 + frameHeader.size() + chunks.size() > maxRiffSize ||
+            (!frameHeader.isEmpty() && file.write(frameHeader) != frameHeader.size()) ||
+            file.write(chunks) != chunks.size())
+            return false;
     }
 
-    // Single frame fallback (still a success if the file is written).
-    QImageWriter single(outPath, "webp");
-    single.setQuality(qBound(0, cfg.quality, 100));
-    return single.write(scaled.first());
+    const auto riffSize = static_cast<quint32>(file.pos() - 8);
+    QByteArray sizeField;
+    appendLittleEndian(sizeField, riffSize, 4);
+    return file.seek(4) && file.write(sizeField) == sizeField.size() && file.commit();
 }
 
 } // anonymous namespace

@@ -2,7 +2,7 @@
 
 **目的**: Sprint 17-22 で追加されたモジュールについて、コアロジックが実装済みか、スタブにとどまるかを正直に評価する。  
 **生成日**: 2026-05-16  
-**更新日**: 2026-12-18
+**更新日**: 2026-12-19
 
 **調査方法**: 各 `.cpp` を `qWarning / stub / dummy / fallback / no-op / TODO` でgrepし、コアロジック（avformat呼び出し、数学、XMLシリアライズ等）の実在を目視確認。
 
@@ -27,7 +27,7 @@
 | ColorMatchLutGenerator | REAL | `ColorMatchLutGenerator.cpp:36-56` — mean/stddev 転送によるRGB空間の 3D LUT 生成ロジックが実装済み。`.cube` ファイルエクスポートも実装 | 完全スタンドアローン動作。外部依存なし |
 | SubtitleTranslator | PARTIAL | `SubtitleTranslator.cpp:50-57` — Stub / GoogleV2 / DeepL の 3 プロバイダを実装。Stub プロバイダはオフラインで `"[lang] text"` を返す。GoogleV2/DeepL は API キーが空なら即 `translateFailed` を emit (`SubtitleTranslator.cpp:88,156`) | Stub は無条件で動作する。Google/DeepL は API キーがなければ動かない |
 | AudioRestoration | REAL | `AudioRestoration.h/cpp` — `deClick / deHum / spectralSubtraction / processAll` に加え、`processFile()` が `libavcore::MediaDecoder` + `SwrContext` で任意音声/動画ファイルをデコードし、`QSaveFile` で原子的 16-bit PCM WAV へ書き出し。`AudioRestorationDialog` からも実ファイル修復を結線済み（`audiorestore` 17/17 PASS） | 完全スタンドアローン動作 |
-| AnimatedExport | PARTIAL | GIF: `AnimatedExport.cpp:239` — 独自LZWエンコーダを実装、GIF89a バイナリを直接生成。WebP: `AnimatedExport.cpp:456,480,483` — Qt の imageformats プラグイン依存で、アニメーションWebPは Qt ビルド次第で単一フレームへフォールバック (`qWarning` あり)。APNG: QImageWriter 経由 | GIF は常に動作する。WebP アニメーションはQtプラグインがなければ1フレームのみになる |
+| AnimatedExport | REAL | GIF: `AnimatedExport.cpp` — 独自 LZW エンコーダで GIF89a 生成。WebP: `AnimatedExport.cpp` — RIFF `VP8X`+`ANIM`+`ANMF` コンテナ生成 + Qt プラグイン不在時の内蔵ロスレス VP8L エンコーダ + `QSaveFile` 原子的保存（`animexport` selftest PASS、libwebp 往復デコード確認済み） | 完全スタンドアローン動作 |
 | ChromaKeyRefine | REAL | `ChromaKeyRefine.cpp:24-39` — HSV距離ベースのアルファ計算、`ChromaKeyRefine.cpp:59-86` — スピルサプレッション（Green/Blue/Red キー対応）を実装。QImage 画素処理ループが実装済み | 完全スタンドアローン動作 |
 | HdrGrading | REAL | `HdrGrading.cpp:18-59` — SMPTE ST 2084 (PQ) / ARIB STD-B67 (HLG) のEOTF数式を実装。トーンマッピングとガンマ変換が実装済み | 完全スタンドアローン動作 |
 | LowerThirdTemplates | REAL | `LowerThirdTemplates.cpp:73-210` — QPainter でタイトルバー、テキスト、アニメーション付き `renderFrame()` を実装。3スタイル (bar/side/wipe) のレンダリングロジックが実装済み | 完全スタンドアローン動作 |
@@ -91,7 +91,7 @@
 ### 要注意モジュール
 
 - **BatchExportQueue**: REAL。RenderQueue への実委譲済み。今回、実 UI の live Timeline 経路、Source 表示、fps 未指定時のフォールバック、codec/bitrate 設定伝播を修復した。
-- **AnimatedExport (WebP)**: QtのimageformatsプラグインがアニメーションWebPをサポートしない場合、1フレームのみ書き出す。GIFは常に動作する。
+- **AnimatedExport (GIF / WebP)**: REAL。GIF89a およびアニメーション WebP（`VP8X`/`ANIM`/`ANMF` + 内蔵 VP8L フォールバック）ともにスタンドアローン動作。
 - **LoudnessMaster**: MP4/WAV等のファイルへの呼び出しは -23.0 LUFS を返すため、実測と誤解させるリスクがある。
 
 ---
@@ -100,8 +100,8 @@
 
 | 区分 | 数 | モジュール |
 |---|---|---|
-| **REAL** | 14 | SmartEditAssistant, ColorMatchAnalyzer, ColorMatchLutGenerator, ChromaKeyRefine, HdrGrading, LowerThirdTemplates, WatermarkOverlay, DavinciResolveXmlExporter, FcpxmlExporter, ProjectTemplate, TwitchStreamConfig, BatchExportQueue, AudioRestoration, LoudnessMaster |
-| **PARTIAL** | 13 | YoutubeOAuth, YoutubeUploadClient, YoutubeUploadManager, VimeoOAuth, VimeoUploadClient, VimeoUploadManager, XVideoUpload, InstagramPublish, CloudRenderClient, FrameIoImporter, SubtitleTranslator, AnimatedExport, MultiCamSync |
+| **REAL** | 15 | SmartEditAssistant, ColorMatchAnalyzer, ColorMatchLutGenerator, ChromaKeyRefine, HdrGrading, LowerThirdTemplates, WatermarkOverlay, DavinciResolveXmlExporter, FcpxmlExporter, ProjectTemplate, TwitchStreamConfig, BatchExportQueue, AudioRestoration, LoudnessMaster, AnimatedExport |
+| **PARTIAL** | 12 | YoutubeOAuth, YoutubeUploadClient, YoutubeUploadManager, VimeoOAuth, VimeoUploadClient, VimeoUploadManager, XVideoUpload, InstagramPublish, CloudRenderClient, FrameIoImporter, SubtitleTranslator, MultiCamSync |
 | **STUB** | 0 | — |
 
-*(REAL 14 / PARTIAL 13 / STUB 0、合計27モジュール。2026-12-18 に AudioRestoration・LoudnessMaster の実ファイル対応を反映)*
+*(REAL 15 / PARTIAL 12 / STUB 0、合計27モジュール。2026-12-19 に AnimatedExport のアニメーション WebP 本実装を反映)*

@@ -666,26 +666,32 @@ QImage gradeClipNativeFrame(const QImage &native,
     return roto::clampAlphaToInput(native, img.convertToFormat(QImage::Format_RGBA8888));
 }
 
-// GaussianBlur / Bloom は GPU パイプが有効で遮断器が閉じていれば GPU (GpuShaderPipeline) で試す。
-// GPU 版は CPU (applyGaussianBlur / applyBloom) と同じ式・同じ Format_ARGB32 出力で、8bit の差は
-// 2 以内 (CPU の誤差拡散と GPU の四捨五入の差)。GPU が null を返したら CPU の applyEffect に落ちる。
-// エフェクトマスク付きは applyEffect の blendEffectMask を通すため CPU のまま。
-// GPU パイプ (VEDITOR_GPU_SHADER_PIPE / 設定) が無効なら従来の CPU 出力とバイト単位で同じ。
-// GaussianBlur / Bloom は後ろに有効なエフェクトが 1 つでもあれば CPU のまま (laterEffectEnabled)。
-// CPU と GPU の丸め (Blur の誤差拡散、Bloom の intensity の float32 化) による ±1 LSB の差を、後段の
-// 閾値系 (Bloom の明部抽出・キーヤー等) が 0 / 255 の差に増幅しうるため。GPU に載せるのは最後の
-// 有効エフェクトである GaussianBlur / Bloom だけ。クリップの外でも、後ろに調整クリップ / 調整レイヤーが
-// 控えているとき (gpuDownstreamPending) は同じ理由で CPU のまま。
+// マスクは CPU の blendEffectMask を通す。丸め差が後段の閾値処理で増幅されないよう、
+// 調整クリップ / 調整レイヤーも含めて最後の有効エフェクトだけ GPU で試す。
 QImage applyClipEffect(const QImage &input, const VideoEffect &effect, bool laterEffectEnabled)
 {
-    const bool gpuCandidate = effect.enabled && !effect.hasActiveEffectMask()
-        && !laterEffectEnabled && !gpuDownstreamPending
-        && (effect.type == VideoEffectType::GaussianBlur
-            || effect.type == VideoEffectType::Bloom);
-    if (gpuCandidate && gpupipe::gpuShaderPipeEnabled() && !gpupipe::isGpuCircuitBroken()) {
-        const QImage gpu = effect.type == VideoEffectType::GaussianBlur
-            ? gpupipe::tryGpuApplyGaussianBlur(input, effect.param1)
-            : gpupipe::tryGpuApplyBloom(input, effect.param1, effect.param2, effect.param3);
+    if (effect.enabled && !effect.hasActiveEffectMask() && !laterEffectEnabled && !gpuDownstreamPending
+        && gpupipe::gpuShaderPipeEnabled() && !gpupipe::isGpuCircuitBroken()) {
+        QImage gpu;
+        switch (effect.type) {
+        case VideoEffectType::GaussianBlur:
+            gpu = gpupipe::tryGpuApplyGaussianBlur(input, effect.param1);
+            break;
+        case VideoEffectType::Bloom:
+            gpu = gpupipe::tryGpuApplyBloom(input, effect.param1, effect.param2, effect.param3);
+            break;
+        case VideoEffectType::RadialBlur:
+            gpu = gpupipe::tryGpuApplyRadialBlur(input, effect.param1, static_cast<int>(effect.param2));
+            break;
+        case VideoEffectType::Sharpen:
+            gpu = gpupipe::tryGpuApplySharpen(input, effect.param1);
+            break;
+        case VideoEffectType::Vignette:
+            gpu = gpupipe::tryGpuApplyVignette(input, effect.param1, effect.param2);
+            break;
+        default:
+            return VideoEffectProcessor::applyEffect(input, effect);
+        }
         if (!gpu.isNull())
             return gpu;
         recordTransientGpuFallback();
@@ -765,7 +771,7 @@ QImage applyClipFxPack(const QImage &graded, const ClipInfo &clip,
                              || e.type == VideoEffectType::LumaKey
                              || e.type == VideoEffectType::ColorKey);
     });
-    // i 番目より後ろに有効なエフェクトがあるか (applyClipEffect の GaussianBlur / Bloom GPU 判定用)。
+    // i 番目より後ろに有効なエフェクトがあるか (applyClipEffect の GPU 判定用)。
     const auto laterEffectEnabled = [&effects](int i) {
         return std::any_of(effects.begin() + i + 1, effects.end(),
                            [](const VideoEffect &e) { return e.enabled; });
@@ -799,7 +805,7 @@ QImage applyClipFxPack(const QImage &graded, const ClipInfo &clip,
     // Exporter call at Exporter.cpp:494 minus the (already-done) CC.
     // applyEffectStack(graded, ColorCorrection(), effects) is exactly this loop
     // over applyEffect (default CC returns its input); the loop lets
-    // GaussianBlur / Bloom take the GPU path (applyClipEffect).
+    // the last eligible effect take the GPU path (applyClipEffect).
     QImage out = graded;
     for (int i = 0; i < effects.size(); ++i)
         out = applyClipEffect(out, effects[i], laterEffectEnabled(i));

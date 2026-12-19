@@ -105,10 +105,21 @@ public:
     QImage applyBloom(const QImage &src, double threshold, double radius, double intensity,
                       double *gpuMsOut = nullptr, QString *errorOut = nullptr);
 
+    // RadialBlur returns ARGB32 (or the original for a no-op), Sharpen and Vignette RGB888.
+    QImage applyRadialBlur(const QImage &src, double amount, int mode,
+                        double *gpuMsOut = nullptr, QString *errorOut = nullptr);
+    QImage applySharpen(const QImage &src, double amount,
+                        double *gpuMsOut = nullptr, QString *errorOut = nullptr);
+    QImage applyVignette(const QImage &src, double intensity, double radius,
+                        double *gpuMsOut = nullptr, QString *errorOut = nullptr);
+
 private:
     friend QImage tryGpuRunFullClipChain(const QImage &, const GpuClipChainParams &, double *);
     friend QImage tryGpuApplyGaussianBlur(const QImage &, double, double *);
     friend QImage tryGpuApplyBloom(const QImage &, double, double, double, double *);
+    friend QImage tryGpuApplyRadialBlur(const QImage &, double, int, double *);
+    friend QImage tryGpuApplySharpen(const QImage &, double, double *);
+    friend QImage tryGpuApplyVignette(const QImage &, double, double, double *);
     // 共有パイプラインで run を実行する (g_gpuMutex・遮断器・device removed の扱いは
     // tryGpuRunFullClipChain と同じ)。入力の適格性は呼び出し側が先に確かめる。
     static QImage runSharedEffect(const std::function<QImage(GpuShaderPipeline &)> &run);
@@ -132,13 +143,16 @@ QImage tryGpuDevelopAndLut3D(const QImage &src, const cameraraw::CameraRawParams
 QImage tryGpuApplyFx(const QImage &src, const GpuFxParams &fx);
 QImage tryGpuRunFullClipChain(const QImage &src, const GpuClipChainParams &params,
                               double *gpuMsOut = nullptr);
-// GaussianBlur / Bloom の GPU 版 (スレッドセーフ)。パイプ無効・遮断器が開いている・不適格な入力・
+// 単体エフェクトの GPU 版 (スレッドセーフ)。パイプ無効・遮断器が開いている・不適格な入力・
 // 非有限のパラメータ・GaussianBlur の sigma < 0.5・WARP 不許可でハードウェアなしは null を返し、
 // 遮断器に数えない。GPU 実行時の失敗・デバイス作成後の初期化失敗・ホストの std::bad_alloc だけ
 // 遮断器に数え、lastGpuCallHadTransientFailure() を立てる。例外は外に出さない。
 QImage tryGpuApplyGaussianBlur(const QImage &src, double radius, double *gpuMsOut = nullptr);
 QImage tryGpuApplyBloom(const QImage &src, double threshold, double radius, double intensity,
                         double *gpuMsOut = nullptr);
+QImage tryGpuApplyRadialBlur(const QImage &src, double amount, int mode, double *gpuMsOut = nullptr);
+QImage tryGpuApplySharpen(const QImage &src, double amount, double *gpuMsOut = nullptr);
+QImage tryGpuApplyVignette(const QImage &src, double intensity, double radius, double *gpuMsOut = nullptr);
 bool isGpuCircuitBroken();
 int gpuConsecutiveFailureCount();
 bool lastGpuCallHadTransientFailure();
