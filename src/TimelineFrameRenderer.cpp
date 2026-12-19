@@ -731,6 +731,32 @@ bool usesTransparentLensEdge(const ClipInfo &clip, const QVector<VideoEffect> &e
     return hasLensDistortion && roto::probeMediaHasAlpha(clip.filePath);
 }
 
+bool needsExactToneInput(const gpupipe::GpuEffectOp &op)
+{
+    using Fx = VideoEffectType;
+    switch (op.type) {
+    case Fx::Threshold: return true;
+    case Fx::Posterize: return std::round(op.param1) < 256;
+    case Fx::Exposure: return op.param1 > 1;
+    case Fx::BrightnessContrast: {
+        const double c = (100.0 + std::clamp(op.param2, -100.0, 100.0)) / 100.0;
+        return c * c > 2.0;
+    }
+    case Fx::Levels: {
+        const double black = std::clamp(std::round(op.param1), 0.0, 254.0);
+        const double white = std::clamp(std::round(op.param2), black + 1.0, 255.0);
+        const double gamma = std::clamp(op.param3, 0.1, 5.0);
+        // The largest one-byte step is at black for gamma < 1 and at white otherwise.
+        const double step = 1.0 / (white - black);
+        const double maxChange = gamma < 1.0 ? std::pow(step, gamma)
+                                             : 1.0 - std::pow(1.0 - step, gamma);
+        return 255.0 * maxChange > 2.0;
+    }
+    case Fx::HueSaturation: return op.param2 > 50.0;
+    default: return false;
+    }
+}
+
 QImage tryFusedClipFx(const QImage &native, const ClipInfo &clip, double seconds)
 {
     if (native.isNull() || gpuDownstreamPending || clip.effects.isEmpty()
@@ -750,6 +776,10 @@ QImage tryFusedClipFx(const QImage &native, const ClipInfo &clip, double seconds
     for (const auto &effect : effects) {
         if (!effect.enabled) continue;
         auto op = gpuEffectOp(effect);
+        // A byte difference from grading, LUT sampling or earlier FX can
+        // cross a hard boundary or grow under a steep tone curve.
+        if (needsExactToneInput(op))
+            return {};
         // A grade can move a byte across a key or skin-hue boundary.
         if (videoeffect::isKeyer(op.type) || (op.type == VideoEffectType::Vibrance && op.param1 > 0)
             || effect.hasActiveEffectMask() || !gpupipe::canGpuApplyEffect(native.size(), op))
@@ -841,7 +871,7 @@ QImage applyClipFxPack(const QImage &graded, const ClipInfo &clip,
     std::vector<gpupipe::GpuEffectOp> tail;
     if (last > 0 && !gpuDownstreamPending && gpupipe::gpuShaderPipeEnabled()
         && !gpupipe::isGpuCircuitBroken()) {
-        bool thresholdPending = false;
+        bool exactInputPending = false;
         for (int i = last; i >= 0; --i) {
             const auto &effect = effects[i];
             if (!effect.enabled)
@@ -849,16 +879,16 @@ QImage applyClipFxPack(const QImage &graded, const ClipInfo &clip,
             auto op = gpuEffectOp(effect);
             if (effect.hasActiveEffectMask() || !gpupipe::canGpuApplyEffect(graded.size(), op))
                 break;
-            // G6: bright extraction, keying and skin protection have hard thresholds.
-            // A one-byte error can put a pixel on the other side of its threshold.
-            if (thresholdPending && effect.type != VideoEffectType::RGBSplit
+            // Hard thresholds and steep tone curves can amplify a one-byte error.
+            if (exactInputPending && effect.type != VideoEffectType::RGBSplit
                 && effect.type != VideoEffectType::Blur && effect.type != VideoEffectType::Mosaic)
                 break;
             if ((effect.type == VideoEffectType::Bloom || effect.type == VideoEffectType::Glow)
                 && op.param3 > 0)
-                thresholdPending = true;
-            if (videoeffect::isKeyer(op.type) || (op.type == VideoEffectType::Vibrance && op.param1 > 0))
-                thresholdPending = true;
+                exactInputPending = true;
+            if (needsExactToneInput(op)
+                || videoeffect::isKeyer(op.type) || (op.type == VideoEffectType::Vibrance && op.param1 > 0))
+                exactInputPending = true;
             op.carryAlpha = carry;
             tail.push_back(op);
             first = i;

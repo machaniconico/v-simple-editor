@@ -1,4 +1,6 @@
 #include "Overlay.h"
+#include "TransitionPath.h"
+#include "gpu/GpuShaderPipeline.h"
 #include "BrushAnimation.h"
 #include "OpticalFlow.h"
 #include <QByteArray>
@@ -429,6 +431,8 @@ QImage OverlayRenderer::applyTransition(const QImage &from, const QImage &to,
         || !supportsEdgeParams(transition.type))
         return applyTransition(from, to, transition.type, progress);
     ++edgeParamsCalls;
+    if (const auto gpu = gpupipe::tryGpuApplyTransition(from, to, transition, progress); !gpu.isNull())
+        return gpu;
     const int w = qMax(from.width(), to.width());
     const int h = qMax(from.height(), to.height());
     if (w <= 0 || h <= 0) return QImage();
@@ -524,6 +528,11 @@ QImage OverlayRenderer::applyTransition(const QImage &from, const QImage &to,
     default: break;
     }
     if (type == TransitionType::None) return (progress < 0.5) ? from : to;
+
+    Transition transition;
+    transition.type = type;
+    if (const auto gpu = gpupipe::tryGpuApplyTransition(from, to, transition, progress); !gpu.isNull())
+        return gpu;
 
     // NOTE: easing must be applied by the caller (compose path) so the
     // Transition.easing field on the boundary clip can drive the curve.
@@ -640,13 +649,7 @@ QImage OverlayRenderer::applyTransition(const QImage &from, const QImage &to,
         // Circular iris expanding from the centre — B revealed inside the
         // growing disc.
         painter.drawImage(0, 0, fromScaled);
-        const int cx = w / 2;
-        const int cy = h / 2;
-        const double maxR = std::sqrt(double(cx) * cx + double(cy) * cy) + 2.0;
-        const double r = maxR * progress;
-        QPainterPath path;
-        path.addEllipse(QPointF(cx, cy), r, r);
-        painter.setClipPath(path);
+        painter.setClipPath(transitionClipPath(type, w, h, progress));
         painter.drawImage(0, 0, toScaled);
         break;
     }
@@ -672,17 +675,7 @@ QImage OverlayRenderer::applyTransition(const QImage &from, const QImage &to,
             break;
         }
         painter.drawImage(0, 0, fromScaled);
-        const int cx = w / 2;
-        const int cy = h / 2;
-        const double maxR = std::sqrt(double(cx) * cx + double(cy) * cy) + 2.0;
-        QPainterPath path;
-        path.moveTo(cx, cy);
-        // Qt arc angles: 0° at 3 o'clock, positive = counter-clockwise.
-        // Start at 90° (12 o'clock) and sweep negative for clockwise.
-        path.arcTo(cx - maxR, cy - maxR, maxR * 2, maxR * 2,
-                   90.0, -360.0 * progress);
-        path.closeSubpath();
-        painter.setClipPath(path);
+        painter.setClipPath(transitionClipPath(type, w, h, progress));
         painter.drawImage(0, 0, toScaled);
         break;
     }
@@ -1290,13 +1283,7 @@ QImage OverlayRenderer::applyTransition(const QImage &from, const QImage &to,
     // covers everything (all A). At p=1 the disc is gone (all B).
     case TransitionType::IrisRoundClose: {
         painter.drawImage(0, 0, toScaled);
-        const int cx = w / 2;
-        const int cy = h / 2;
-        const double maxR = std::sqrt(double(cx) * cx + double(cy) * cy) + 2.0;
-        const double r = maxR * (1.0 - progress);
-        QPainterPath path;
-        path.addEllipse(QPointF(cx, cy), r, r);
-        painter.setClipPath(path);
+        painter.setClipPath(transitionClipPath(type, w, h, progress));
         painter.drawImage(0, 0, fromScaled);
         break;
     }
@@ -1349,16 +1336,7 @@ QImage OverlayRenderer::applyTransition(const QImage &from, const QImage &to,
             break;
         }
         painter.drawImage(0, 0, fromScaled);
-        const int cx = w / 2;
-        const int cy = h / 2;
-        const double maxR = std::sqrt(double(cx) * cx + double(cy) * cy) + 2.0;
-        QPainterPath path;
-        path.moveTo(cx, cy);
-        // Counter-clockwise from 12 o'clock = positive sweep.
-        path.arcTo(cx - maxR, cy - maxR, maxR * 2, maxR * 2,
-                   90.0, +360.0 * progress);
-        path.closeSubpath();
-        painter.setClipPath(path);
+        painter.setClipPath(transitionClipPath(type, w, h, progress));
         painter.drawImage(0, 0, toScaled);
         break;
     }

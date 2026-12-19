@@ -1449,7 +1449,7 @@ const ArgvSelftestEntry kArgvSelftests[] = {
     { "cache-budget-eviction", "VEDITOR_CACHE_BUDGET_EVICTION_SELFTEST", runCacheBudgetEvictionSelftest, true,
       "Cache byte budget enforcement, oversized rejection and ClipStageCache eviction (3 gates)" },
     { "gpu-chain-parity", "VEDITOR_GPU_CHAIN_PARITY_SELFTEST", runGpuChainParitySelftest, false,
-      "GPU grade and effect chains, CPU parity, alpha carry and RGBA64 precision (28 gates)" },
+      "GPU grade and effect chains, CPU parity, alpha carry and RGBA64 precision and transitions (32 gates)" },
     { "gpu-fallback-robustness", "VEDITOR_GPU_FALLBACK_ROBUSTNESS_SELFTEST", runGpuFallbackRobustnessSelftest, false,
       "GPU decline, device-removed fallback, circuit breaker and WARP guard (5 gates)" },
     { "gpu-resource-leak", "VEDITOR_GPU_RESOURCE_LEAK_SELFTEST", runGpuResourceLeakSelftest, false,
