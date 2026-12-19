@@ -57,6 +57,8 @@ public:
                      double spatialOutY = 0.0,
                      double spatialInX = 0.0,
                      double spatialInY = 0.0);
+    // Insert without the interactive 1 ms snapping used by addKeyframe.
+    void insertKeyframePoint(const KeyframePoint &point);
     void removeKeyframe(int index);
     void setKeyframeValue(int index, double value);
     void setKeyframeTime(int index, double time);

@@ -5,6 +5,7 @@
 #include <QByteArray>
 #include <QLabel>
 #include <QPushButton>
+#include <QPlainTextEdit>
 #include <QSettings>
 #include <QToolButton>
 #include <QColor>
@@ -796,6 +797,7 @@ int runMcpSelftest()
     const QJsonArray readTools = readToolsList.value(QStringLiteral("result"))
         .toObject().value(QStringLiteral("tools")).toArray();
     const QStringList expectedReadToolNames{
+        "get_clip_keyframes", "get_markers",
         QStringLiteral("get_project_info"),
         QStringLiteral("get_frame"),
         QStringLiteral("get_export_status"),
@@ -842,6 +844,7 @@ int runMcpSelftest()
     const QJsonArray writeTools = writeToolsList.value(QStringLiteral("result"))
         .toObject().value(QStringLiteral("tools")).toArray();
     const QStringList expectedWriteToolNames{
+        "set_keyframe", "remove_keyframe", "add_marker", "remove_marker", "batch_edit",
         QStringLiteral("export_video"),
         QStringLiteral("import_media"),
         QStringLiteral("save_project"),
@@ -1273,7 +1276,7 @@ int runMcpSelftest()
             rpcRequest(73, QStringLiteral("tools/list")))))
         .value(QStringLiteral("result")).toObject()
         .value(QStringLiteral("tools")).toArray();
-    constexpr int kExpectedProjectInfoToolCount = 36 + 1 + 2 + 2 + 1 + 2 + 3 + 1 + 2 + 1 + 1 + 2 + 3 /* US-1711 */ + 4 /* US-1911 */ + 2 /* Wave 32: get/set_clip_puppet */ + 3 /* Wave 36: ripple_delete_range / blade_all_tracks / ripple_insert_clip */ + 6 /* Wave 63: camera_raw / surround / external_plugin_chains */ + 4 /* Wave 70: gpu_pipeline / dng_cache / audit_shortcuts / measure_surround_preview */ + 1 /* Wave 74: audit_project_health */ + 5 /* Wave 90: sandboxed_plugins / gpu_cache / pro_raw / templates / transcript_cuts */ + 1 /* Wave 93: get_local_ai_status */ + 2 /* Wave 94: get_blender_status / export_blender_camera_script */ + 1 /* Wave 95: render_cel_animation */ + 3 /* import_xmeml / import_prproj / import_drp */ + 8 /* effects, analysis and storyboard */;
+    constexpr int kExpectedProjectInfoToolCount = 36 + 1 + 2 + 2 + 1 + 2 + 3 + 1 + 2 + 1 + 1 + 2 + 3 /* US-1711 */ + 4 /* US-1911 */ + 2 /* Wave 32: get/set_clip_puppet */ + 3 /* Wave 36: ripple_delete_range / blade_all_tracks / ripple_insert_clip */ + 6 /* Wave 63: camera_raw / surround / external_plugin_chains */ + 4 /* Wave 70: gpu_pipeline / dng_cache / audit_shortcuts / measure_surround_preview */ + 1 /* Wave 74: audit_project_health */ + 5 /* Wave 90: sandboxed_plugins / gpu_cache / pro_raw / templates / transcript_cuts */ + 1 /* Wave 93: get_local_ai_status */ + 2 /* Wave 94: get_blender_status / export_blender_camera_script */ + 1 /* Wave 95: render_cel_animation */ + 3 /* import_xmeml / import_prproj / import_drp */ + 8 /* effects, analysis and storyboard */ + 7 /* keyframes, markers and batch_edit */;
     // These existing tools were registered without the optional outputSchema.
     // All other descriptors must advertise an object schema, including the XML import tools.
     const QSet<QString> toolsWithOptionalSchema{
@@ -8502,7 +8505,7 @@ int runMcpSelftest()
 
     // Use the public JSON-RPC path for every edit and readback.
     if (!projectTimeline) {
-        for (int gate = 209; gate <= 216; ++gate)
+        for (int gate = 209; gate <= 224; ++gate)
             tallyObserved(gate, false, "Missing timeline");
     } else {
         int requestId = 20900;
@@ -8704,6 +8707,166 @@ int runMcpSelftest()
             && rejected("detect_highlights", {{"clipIndex", 0}, {"motionSampleFps", 0}})
             && rejected("detect_highlights", {{"clipIndex", 0}, {"minDurationSec", 5}, {"maxDurationSec", 2}})
             && undo->currentIndex() == readBaseline, "Highlight analysis, mapping or read-only behavior failed");
+
+        // Keep the additional fixtures off runMcpSelftest's large Windows stack frame.
+        const std::function<void()> testEditing = [&] {
+            projectTimeline->setMarkers({});
+            const auto key = [](double time, double value) {
+                return QJsonObject{{"clipIndex", 0}, {"property", "opacity"}, {"timeSec", time}, {"value", value}};
+            };
+            const QJsonObject filter{{"clipIndex", 0}, {"property", "opacity"}};
+            const auto points = [&] {
+                return success("get_clip_keyframes", filter).value("tracks").toArray().at(0).toObject()
+                    .value("keyframes").toArray();
+            };
+            const auto first = success("set_keyframe", key(2, 0.8));
+            auto second = key(1, 0.4);
+            second.insert("interpolation", "eAsEiN");
+            const auto inserted = success("set_keyframe", second);
+            const auto ordered = points();
+            const auto replaced = success("set_keyframe", key(1.0000005, 0.5));
+            auto byIndex = filter;
+            byIndex.insert("keyframeIndex", 0);
+            const auto removedKey = success("remove_keyframe", byIndex);
+            const bool keyUndo = undo->currentIndex() == readBaseline + 4 && points().size() == 1
+                && success("undo").value("ok").toBool() && points().size() == 2
+                && success("redo").value("ok").toBool() && points().size() == 1;
+            auto invalid = key(1, 1);
+            invalid.insert("interpolation", "Smoothish");
+            auto extra = key(1, 1);
+            extra.insert("extra", true);
+            projectTimeline->trackAt(false, 0)->setLocked(true);
+            const bool locked = rejected("set_keyframe", key(0, 0)) && rejected("remove_keyframe", byIndex);
+            projectTimeline->trackAt(false, 0)->setLocked(false);
+            tallyObserved(217, first.value("interpolation") == "Linear" && inserted.value("keyframeCount") == 2
+                && ordered.at(0).toObject().value("interpolation") == "EaseIn"
+                && ordered.at(1).toObject().value("timeSec") == 2 && replaced.value("keyframeCount") == 2
+                && removedKey.value("remainingCount") == 1 && keyUndo && locked
+                && rejected("set_keyframe", invalid) && rejected("set_keyframe", extra)
+                && rejected("set_keyframe", key(-1, 1)) && rejected("remove_keyframe", filter)
+                && undo->currentIndex() == readBaseline + 4, "Keyframe ordering, replacement, undo or validation failed");
+            success("remove_keyframe", byIndex);
+
+            const QJsonObject markerArgs{{"timeSec", 1.25}, {"durationSec", 0.75}, {"color", "#01abef"},
+                                         {"label", "Intro"}, {"comment", "Opening"}};
+            const auto markers = [&] { return success("get_markers").value("markers").toArray(); };
+            const int markerBase = undo->currentIndex();
+            const auto marker = success("add_marker", markerArgs).value("marker").toObject();
+            const QJsonObject id{{"id", marker.value("id")}};
+            const bool range = success("get_markers", {{"startSec", 1.25}, {"endSec", 1.25}})
+                    .value("markers").toArray() == QJsonArray{marker}
+                && success("get_markers", {{"startSec", 1.26}}).value("count") == 0;
+            const auto removedMarker = success("remove_marker", id);
+            tallyObserved(218, range && marker.value("label") == "Intro" && marker.value("comment") == "Opening"
+                && marker.value("durationSec") == 0.75 && marker.value("color") == "#01abef"
+                && removedMarker.value("remainingCount") == 0 && rejected("remove_marker", id)
+                && undo->currentIndex() == markerBase + 2 && success("undo").value("ok").toBool()
+                && markers() == QJsonArray{marker} && success("undo").value("ok").toBool()
+                && markers().isEmpty(), "Marker metadata, range, removal or undo failed");
+
+            const auto op = [](const QString &name, const QJsonObject &args = {}) {
+                return QJsonObject{{"tool", name}, {"arguments", args}};
+            };
+            const auto batch = [](const QJsonArray &ops) {
+                return QJsonObject{{"label", "Intro edits"}, {"operations", ops}};
+            };
+            const auto effectOp = op("add_clip_effect", {{"clipIndex", 0}, {"type", "GaussianBlur"}});
+            const auto keyOp = op("set_keyframe", key(1, 0.9));
+            const auto markerOp = op("add_marker", markerArgs);
+            const int batchBase = undo->currentIndex();
+            const auto result = success("batch_edit", batch({effectOp, keyOp, markerOp}));
+            const auto editedMarkers = markers();
+            const auto edited = [&] { return stack().size() == 1 && points().size() == 1
+                && editedMarkers.size() == 1 && markers() == editedMarkers; };
+            const auto pristine = [&] { return stack().isEmpty() && points().isEmpty() && markers().isEmpty(); };
+            tallyObserved(219, result.value("executedCount") == 3 && result.value("results").toArray().size() == 3
+                && undo->currentIndex() == batchBase + 1 && undo->undoDescription() == "Intro edits" && edited()
+                && success("undo").value("ok").toBool() && pristine()
+                && success("redo").value("ok").toBool() && edited(), "Atomic commit or undo/redo failed");
+
+            success("undo");
+            const auto serial = undo->saveSerial();
+            const auto history = undo->historyDescriptions();
+            const auto failed = call("batch_edit", batch({markerOp, keyOp, effectOp, op("set_keyframe", key(-1, 1))}));
+            const auto reason = toolErrorText(failed);
+            tallyObserved(220, toolResult(failed).value("isError").toBool() && reason.contains("[3]")
+                && reason.contains("set_keyframe") && reason.contains("timeSec") && pristine()
+                && rejected("batch_edit", batch({op("batch_edit")})) && rejected("batch_edit", batch({op("undo")}))
+                && undo->saveSerial() == serial && undo->currentIndex() == batchBase && undo->historyDescriptions() == history
+                && success("redo").value("ok").toBool() && edited(), "Failed batch leaked changes or lost redo");
+
+            success("select_clip", {{"clipIndex", 0}});
+            projectTimeline->setPlayheadPosition(1.25);
+            const auto header = AiChatDock::buildContextHeader(projectTimeline);
+            tallyObserved(221, header.contains("playhead=1.250s") && header.contains("duration=5.000s")
+                && header.contains(QStringLiteral("video tracks=%1 clips=1").arg(projectTimeline->videoTracks().size()))
+                && header.contains(QStringLiteral("audio tracks=%1 clips=1").arg(projectTimeline->audioTracks().size()))
+                && header.contains("selected=video trackIndex=0 clipIndex=0") && header.contains("batch_edit")
+                && header.contains("list_effects") && header.contains("get_storyboard") && header.contains("analyze_clip_cuts")
+                && AiChatDock::composePromptWithContext("edit", header) == header + "\n\nedit"
+                && AiChatDock::composePromptWithContext("edit", {}) == "edit", "Prompt context incomplete");
+
+            auto *dock = projectInfoWindow.findChild<AiChatDock *>("AiChatDock");
+            auto *fresh = dock ? dock->findChild<QPushButton *>("AiChatNewSessionButton") : nullptr;
+            auto *back = dock ? dock->findChild<QPushButton *>("AiChatUndoAiButton") : nullptr;
+            bool controls = fresh && back;
+            if (controls) {
+                dock->processCodexOutputLine({{"type", "thread.started"}, {"thread_id", "test-session"}});
+                dock->m_model = "test-model";
+                dock->appendLog("test");
+                dock->beginAiTurn();
+                controls = !fresh->isEnabled() && !back->isEnabled() && dock->m_sessionId == "test-session";
+                success("set_keyframe", key(2, 1));
+                success("add_marker", markerArgs);
+                dock->finishAiTurn();
+                controls &= fresh->isEnabled() && back->isEnabled() && back->text().contains("2");
+                back->click();
+                controls &= !back->isEnabled() && edited();
+                dock->beginAiTurn();
+                success("set_keyframe", key(2, 1));
+                dock->finishAiTurn();
+                controls &= back->isEnabled();
+                success("undo");
+                controls &= !back->isEnabled();
+                fresh->click();
+                controls &= dock->m_sessionId.isEmpty() && dock->m_model.isEmpty() && dock->m_log->toPlainText().isEmpty();
+            }
+            tallyObserved(222, controls, "Chat session reset or multi-step turn undo failed");
+
+            success("set_keyframe", key(1.0001, 0.7));
+            auto byTime = filter;
+            byTime.insert("timeSec", 1);
+            auto all = filter;
+            all.insert("all", true);
+            auto ambiguous = byTime;
+            ambiguous.insert("all", true);
+            auto volume = key(0, 0.5);
+            volume.insert("kind", "audio");
+            volume.insert("property", "volume");
+            tallyObserved(223, points().size() == 2 && rejected("remove_keyframe", ambiguous)
+                && success("remove_keyframe", byTime).value("remainingCount") == 1
+                && success("remove_keyframe", all).value("remainingCount") == 0
+                && success("get_clip_keyframes", filter).value("trackCount") == 0
+                && success("set_keyframe", volume).value("keyframeCount") == 1
+                && rejected("add_marker", {{"timeSec", 0}, {"color", "red"}})
+                && rejected("get_markers", {{"startSec", 3}, {"endSec", 2}}), "Selector, precision, audio or marker validation failed");
+
+            QJsonArray tooMany;
+            for (int i = 0; i < 65; ++i) tooMany.append(markerOp);
+            bool limits = rejected("batch_edit", batch({})) && rejected("batch_edit", batch(tooMany))
+                && rejected("batch_edit", batch({QJsonObject{{"tool", "add_marker"}}}));
+            for (const QString tool : {"redo", "save_project", "open_project", "export_video", "unknown_tool", "run_command"})
+                limits &= rejected("batch_edit", batch({markerOp, op(tool)}));
+            const auto existing = markers();
+            const auto removeOp = op("remove_marker", {{"id", existing.at(0).toObject().value("id")}});
+            tallyObserved(224, limits && existing == editedMarkers
+                && success("batch_edit", batch({removeOp, markerOp})).value("executedCount") == 2
+                && markers().size() == 1 && markers() != existing
+                && success("undo").value("ok").toBool() && markers() == existing,
+                "Batch bounds, forbidden tools or marker replacement undo failed");
+        };
+        testEditing();
+
     }
 
     server.stop();

@@ -1,6 +1,7 @@
 #include "AiChatDock.h"
 
 #include "MainWindow.h"
+#include "UndoManager.h"
 #include "mcp/McpHttpServer.h"
 
 #include <QComboBox>
@@ -55,6 +56,37 @@ AiChatDock::AiChatDock(MainWindow *mainWindow, mcp::McpHttpServer *server,
     auto *layout = new QVBoxLayout(content);
     layout->setContentsMargins(6, 6, 6, 6);
     layout->setSpacing(6);
+
+    auto *session = new QHBoxLayout();
+    m_newSessionButton = new QPushButton(QStringLiteral("新規会話"), content);
+    m_newSessionButton->setObjectName("AiChatNewSessionButton");
+    m_undoAiButton = new QPushButton(QStringLiteral("AI編集を戻す"), content);
+    m_undoAiButton->setObjectName("AiChatUndoAiButton");
+    resetAiUndo();
+    session->addWidget(m_newSessionButton);
+    session->addStretch();
+    session->addWidget(m_undoAiButton);
+    layout->addLayout(session);
+    connect(m_newSessionButton, &QPushButton::clicked, this, [this] {
+        m_sessionId.clear();
+        m_model.clear();
+        m_log->clear();
+        resetAiUndo();
+        m_statusLabel->setText(QStringLiteral("待機中"));
+        refreshConnectionStatus();
+    });
+    if (auto *tl = editorTimeline()) {
+        connect(tl->undoManager(), &UndoManager::historyChanged, this, [this] {
+            if (m_afterTurnId) resetAiUndo();
+        });
+    }
+    connect(m_undoAiButton, &QPushButton::clicked, this, [this] {
+        auto *tl = editorTimeline();
+        const int steps = tl && tl->undoManager()->currentId() == m_afterTurnId ? m_turnSteps : 0;
+        resetAiUndo();
+        for (int i = 0; i < steps && tl->canUndo(); ++i)
+            tl->undo();
+    });
 
     m_log = new QPlainTextEdit(content);
     m_log->setReadOnly(true);
@@ -168,6 +200,71 @@ AiChatDock::AiChatDock(MainWindow *mainWindow, mcp::McpHttpServer *server,
     // そこから MCP 経由でエディタを操作させるしかない。子プロセスの環境から
     // ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN を削除しないと、Claude Code は
     // Console の従量課金に落ちるため、起動時に childEnvironment() を適用する。
+}
+
+Timeline *AiChatDock::editorTimeline() const
+{
+    return m_mainWindow ? m_mainWindow->findChild<Timeline *>("mainTimeline") : nullptr;
+}
+
+QString AiChatDock::buildContextHeader(const Timeline *timeline)
+{
+    if (!timeline) return {};
+    QStringList selection;
+    const auto describe = [&selection](const QString &kind, const QVector<TimelineTrack *> &tracks) {
+        int clips = 0;
+        for (int i = 0; i < tracks.size(); ++i) {
+            const auto *track = tracks.at(i);
+            if (!track) continue;
+            clips += track->clipCount();
+            const int index = track->selectedClip();
+            if (index >= 0 && index < track->clipCount())
+                selection << QStringLiteral("%1 trackIndex=%2 clipIndex=%3 (%4s)")
+                    .arg(kind).arg(i).arg(index).arg(track->clips().at(index).effectiveDuration(), 0, 'f', 3);
+        }
+        return QStringLiteral("%1 tracks=%2 clips=%3").arg(kind).arg(tracks.size()).arg(clips);
+    };
+    const auto video = describe("video", timeline->videoTracks());
+    const auto audio = describe("audio", timeline->audioTracks());
+    return QStringLiteral("[Editor] playhead=%1s duration=%2s | %3 | %4 | selected=%5\n"
+                          "Tools: batch_edit, list_effects, get_storyboard, analyze_clip_cuts")
+        .arg(timeline->playheadPosition(), 0, 'f', 3).arg(timeline->totalDuration(), 0, 'f', 3)
+        .arg(video, audio, selection.isEmpty() ? QStringLiteral("none") : selection.join(", "));
+}
+
+QString AiChatDock::composePromptWithContext(const QString &userPrompt, const QString &contextHeader)
+{
+    return contextHeader.trimmed().isEmpty() ? userPrompt : contextHeader.trimmed() + "\n\n" + userPrompt;
+}
+
+void AiChatDock::resetAiUndo()
+{
+    m_beforeTurnId = m_afterTurnId = 0;
+    m_turnSteps = 0;
+    m_undoAiButton->setEnabled(false);
+    m_undoAiButton->setText(QStringLiteral("AI編集を戻す"));
+}
+
+void AiChatDock::beginAiTurn()
+{
+    resetAiUndo();
+    m_newSessionButton->setEnabled(false);
+    if (auto *tl = editorTimeline())
+        m_beforeTurnId = tl->undoManager()->currentId();
+}
+
+void AiChatDock::finishAiTurn()
+{
+    m_newSessionButton->setEnabled(true);
+    auto *tl = editorTimeline();
+    if (!tl || !m_beforeTurnId) return;
+    auto *history = tl->undoManager();
+    const int before = history->indexOfId(m_beforeTurnId);
+    if (before < 0 || before >= history->currentIndex()) return;
+    m_afterTurnId = history->currentId();
+    m_turnSteps = history->currentIndex() - before;
+    m_undoAiButton->setText(QStringLiteral("AI編集を戻す (%1)").arg(m_turnSteps));
+    m_undoAiButton->setEnabled(true);
 }
 
 void AiChatDock::focusPrompt()
@@ -736,6 +833,8 @@ void AiChatDock::sendPrompt()
     if (m_statusTimer)
         m_statusTimer->start();
 
+    const auto request = composePromptWithContext(prompt, buildContextHeader(editorTimeline()));
+    beginAiTurn();
     if (cli.needsShell) {
 #ifdef Q_OS_WIN
         const QString comspec = qEnvironmentVariable("COMSPEC").isEmpty()
@@ -752,7 +851,7 @@ void AiChatDock::sendPrompt()
         m_process->start(cli.program, arguments);
     }
     armWatchdog();
-    m_process->write(prompt.toUtf8());
+    m_process->write(request.toUtf8());
     m_process->closeWriteChannel();
 }
 
@@ -953,6 +1052,7 @@ void AiChatDock::processFinished(int exitCode, QProcess::ExitStatus exitStatus)
         m_sessionResumeFailureReported = true;
     }
 
+    finishAiTurn();
     const bool abnormalExit = exitStatus == QProcess::CrashExit || exitCode != 0;
     if (abnormalExit) {
         QString message = QStringLiteral("%1 が終了コード %2 で終了しました")
@@ -991,6 +1091,7 @@ void AiChatDock::processError(QProcess::ProcessError error)
         m_statusTimer->stop();
     m_gotError = true;
     if (error == QProcess::FailedToStart) {
+        finishAiTurn();
         const QString command = QSettings(QStringLiteral("VSimpleEditor"),
                                           QStringLiteral("Preferences"))
             .value(QStringLiteral("aiChatCommand"), QStringLiteral("claude"))

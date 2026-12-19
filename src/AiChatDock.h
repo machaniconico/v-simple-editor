@@ -9,6 +9,7 @@
 #include <QStringList>
 
 class MainWindow;
+class Timeline;
 class QEvent;
 class QLabel;
 class QPlainTextEdit;
@@ -45,6 +46,8 @@ public:
     static QByteArray buildMcpConfig(quint16 port, const QString& token);
     // 入力欄にキーボードフォーカスを移す (「LLM に指示を出す」ボタンから呼ばれる)。
     void focusPrompt();
+    static QString buildContextHeader(const Timeline *timeline);
+    static QString composePromptWithContext(const QString &userPrompt, const QString &contextHeader);
 
     // Dock が起動する CLI。Claude Code は HTTP の MCP 設定ファイル、Codex CLI は
     // `codex exec --json` に stdio ブリッジ (このエディタ自身 --mcp-stdio) を -c で渡す。
@@ -70,6 +73,16 @@ private slots:
     void processError(QProcess::ProcessError error);
 
 private:
+    friend int runMcpSelftest();
+    Timeline *editorTimeline() const;
+    void beginAiTurn();
+    void finishAiTurn();
+    void resetAiUndo();
+    QPushButton *m_newSessionButton = nullptr;
+    QPushButton *m_undoAiButton = nullptr;
+    quint64 m_beforeTurnId = 0;
+    quint64 m_afterTurnId = 0;
+    int m_turnSteps = 0;
     static void cleanupStaleConfigs();
     void appendLog(const QString& text, const QColor& color = QColor());
     void processOutputLine(const QByteArray& line);

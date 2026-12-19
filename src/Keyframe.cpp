@@ -206,6 +206,13 @@ void KeyframeTrack::addKeyframe(double time,
         [](const KeyframePoint &a, const KeyframePoint &b) { return a.time < b.time; });
 }
 
+void KeyframeTrack::insertKeyframePoint(const KeyframePoint &point)
+{
+    auto pos = std::upper_bound(m_keyframes.begin(), m_keyframes.end(), point.time,
+        [](double time, const KeyframePoint &p) { return time < p.time; });
+    m_keyframes.insert(pos, point);
+}
+
 void KeyframeTrack::removeKeyframe(int index)
 {
     if (index >= 0 && index < m_keyframes.size())
@@ -679,10 +686,7 @@ void KeyframeManager::fromJson(const QJsonObject &obj)
         QJsonArray keyframesArray = trackObj[QStringLiteral("keyframes")].toArray();
         for (const auto &kfVal : keyframesArray) {
             const KeyframePoint kf = keyframePointFromJson(kfVal.toObject());
-            track.addKeyframe(kf.time, kf.value, kf.interpolation,
-                              kf.bezX1, kf.bezY1, kf.bezX2, kf.bezY2,
-                              kf.hasSpatialTangent, kf.spatialOutX,
-                              kf.spatialOutY, kf.spatialInX, kf.spatialInY);
+            track.insertKeyframePoint(kf);
         }
         const LoopMode loopOut =
             loopModeFromJsonValue(trackObj.value(QStringLiteral("loopOut")));

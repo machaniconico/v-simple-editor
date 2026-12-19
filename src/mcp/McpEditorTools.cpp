@@ -2015,6 +2015,12 @@ bool toolMutatesTimeline(const QString& toolName)
 ToolHandler McpEditorTools::guardedWrite(const QString& toolName, ToolHandler inner)
 {
     return [this, toolName, inner](const QJsonObject& args, QString* err) -> QJsonObject {
+        // Consume the outer guard's one dispatch before invoking any handler.
+        // Reentrant writes from nested events still see batch_edit as busy.
+        if (m_activeWriteTool == "batch_edit" && m_pendingBatchTool == toolName) {
+            m_pendingBatchTool.clear();
+            return inner(args, err);
+        }
         if (!beginExclusiveWrite(toolName, err))
             return {};
         struct Reset {
@@ -2236,10 +2242,301 @@ QJsonObject McpEditorTools::exportStatus(const QString& jobId, QString* err)
     return setError(err, QStringLiteral("不明な jobId: %1").arg(jobId)), QJsonObject();
 }
 
+namespace {
+const QStringList interpolationNames{
+    "Linear", "EaseIn", "EaseOut", "EaseInOut", "Hold", "Bezier", "ElasticOut", "BounceOut", "BackOut"
+};
+const QJsonObject secondsField{{"type", "number"}, {"minimum", 0}};
+const QJsonObject markerFields{
+    {"timeSec", secondsField}, {"durationSec", secondsField}, {"label", stringField},
+    {"color", QJsonObject{{"type", "string"}, {"pattern", "^#[0-9a-fA-F]{6}$"}}}, {"comment", stringField}
+};
+
+QJsonObject markerJson(const Marker &m)
+{
+    return {{"id", m.id}, {"timeSec", m.timelineUs / 1e6}, {"durationSec", m.durationUs / 1e6},
+            {"label", m.label}, {"color", m.color.name()}, {"comment", m.note}};
+}
+
+bool markerTime(const QJsonObject &args, const QString &key, qint64 *us, QString *err)
+{
+    double seconds;
+    if (!finiteNumberForMcp(args, key, &seconds, err)) return false;
+    if (seconds < 0 || seconds * 1e6 >= double(std::numeric_limits<qint64>::max()))
+        return setError(err, key + " out of range");
+    *us = std::llround(seconds * 1e6);
+    return true;
+}
+
+int pointAt(const KeyframeTrack &track, double time)
+{
+    for (int i = 0; i < track.count(); ++i)
+        if (std::abs(track.keyframes().at(i).time - time) <= 1e-6) return i;
+    return -1;
+}
+
+QJsonObject editKeyframe(KeyframeManager &manager, const QJsonObject &args, bool remove, QString *err)
+{
+    const QString property = args.value("property").toString();
+    if (property.trimmed().isEmpty())
+        return setError(err, "property must be a non-empty string"), QJsonObject{};
+    double time = 0;
+    if (!remove || args.contains("timeSec")) {
+        if (!finiteNumberForMcp(args, "timeSec", &time, err)) return {};
+        if (time < 0) return setError(err, "timeSec must be >= 0"), QJsonObject{};
+    }
+    auto *track = manager.track(property);
+    if (remove) {
+        if (args.contains("all") + args.contains("timeSec") + args.contains("keyframeIndex") != 1
+            || (args.contains("all") && !args.value("all").toBool()))
+            return setError(err, "Specify exactly one of keyframeIndex, timeSec or all=true"), QJsonObject{};
+        if (!track || !track->hasKeyframes())
+            return setError(err, "keyframe track not found"), QJsonObject{};
+        int removed = track->count();
+        if (!args.contains("all")) {
+            int index;
+            if (!nonNegativeInteger(args, "keyframeIndex", -1, &index, err)) return {};
+            if (index < 0) index = pointAt(*track, time);
+            if (index < 0 || index >= track->count())
+                return setError(err, "keyframe not found"), QJsonObject{};
+            track->removeKeyframe(index);
+            removed = 1;
+        }
+        const int remaining = args.contains("all") ? 0 : track->count();
+        if (!remaining) manager.removeTrack(property);
+        return {{"ok", true}, {"property", property}, {"removedCount", removed}, {"remainingCount", remaining}};
+    }
+
+    double value;
+    if (!finiteNumberForMcp(args, "value", &value, err)) return {};
+    const auto name = args.contains("interpolation") ? args.value("interpolation").toString() : QStringLiteral("Linear");
+    int mode = 0;
+    while (mode < interpolationNames.size() && interpolationNames.at(mode).compare(name, Qt::CaseInsensitive))
+        ++mode;
+    if (mode == interpolationNames.size())
+        return setError(err, "invalid interpolation"), QJsonObject{};
+    if (!track) {
+        manager.addTrack(KeyframeTrack(property));
+        track = manager.track(property);
+    }
+    const int index = pointAt(*track, time);
+    auto point = index < 0 ? KeyframePoint{} : track->keyframes().at(index);
+    point.time = time;
+    point.value = value;
+    point.interpolation = static_cast<KeyframePoint::Interpolation>(mode);
+    if (index < 0) track->insertKeyframePoint(point);
+    else track->setKeyframePoint(index, point);
+    return {{"ok", true}, {"property", property}, {"timeSec", time}, {"value", value},
+            {"interpolation", interpolationNames.at(mode)}, {"keyframeCount", track->count()}};
+}
+} // namespace
+
+void McpEditorTools::registerAnimationReads()
+{
+    const auto props = mergedProperties(clipSelectorProperties(), {{"property", stringField}});
+    const auto point = allRequired({{"index", integerField}, {"timeSec", numberField},
+                                    {"value", numberField}, {"interpolation", stringField}});
+    const auto track = allRequired({{"property", stringField}, {"count", integerField}, {"keyframes", arrayField(point)}});
+    m_registry->registerTool(withOutputSchema({
+        "get_clip_keyframes", "List numeric keyframes in clip-local seconds, optionally filtered by property.",
+        schemaWithRequired(props, {"clipIndex"}),
+        [this, allowed = props.keys()](const QJsonObject &args, QString *err) -> QJsonObject {
+            ClipTarget target;
+            if (!rejectUnknownArguments(args, allowed, err)
+                || !readClipTarget(args, m_window, timeline(), &target, err)) return {};
+            const auto filter = args.value("property").toString();
+            if (args.contains("property") && filter.trimmed().isEmpty())
+                return setError(err, "property must be a non-empty string"), QJsonObject{};
+            QJsonArray tracks;
+            const auto &km = target.track->clips().at(target.clipIndex).keyframes;
+            for (const auto &t : km.tracks()) {
+                if (!filter.isEmpty() && filter != t.propertyName()) continue;
+                QJsonArray points;
+                for (const auto &p : t.keyframes())
+                    points.append(QJsonObject{{"index", points.size()}, {"timeSec", p.time}, {"value", p.value},
+                                              {"interpolation", interpolationNames.value(p.interpolation, "Linear")}});
+                tracks.append(QJsonObject{{"property", t.propertyName()}, {"count", points.size()}, {"keyframes", points}});
+            }
+            return {{"ok", true}, {"trackCount", tracks.size()}, {"tracks", tracks}};
+        }
+    }, allRequired({{"ok", boolField}, {"trackCount", integerField}, {"tracks", arrayField(track)}})));
+
+    m_registry->registerTool(withOutputSchema({
+        "get_markers", "List timeline markers by start time (inclusive range in seconds).",
+        objectSchema({{"startSec", secondsField}, {"endSec", secondsField}}),
+        [this](const QJsonObject &args, QString *err) -> QJsonObject {
+            if (!timeline()) return setError(err, "editor not available"), QJsonObject{};
+            qint64 start = 0, end = std::numeric_limits<qint64>::max();
+            if (!rejectUnknownArguments(args, {"startSec", "endSec"}, err)
+                || (args.contains("startSec") && !markerTime(args, "startSec", &start, err))
+                || (args.contains("endSec") && !markerTime(args, "endSec", &end, err))) return {};
+            if (start > end) return setError(err, "startSec exceeds endSec"), QJsonObject{};
+            QJsonArray markers;
+            for (const auto &m : timeline()->markersInRange(start, end)) markers.append(markerJson(m));
+            return {{"ok", true}, {"count", markers.size()}, {"markers", markers}};
+        }
+    }, allRequired({{"ok", boolField}, {"count", integerField},
+        {"markers", arrayField(allRequired(mergedProperties(markerFields, {{"id", integerField}})))}})));
+}
+
+void McpEditorTools::registerAnimationWrites()
+{
+    const auto clipProperties = clipSelectorProperties();
+    for (bool remove : {false, true}) {
+        const QString name = remove ? "remove_keyframe" : "set_keyframe";
+        auto props = mergedProperties(clipProperties, {{"property", stringField}, {"timeSec", secondsField}});
+        QStringList required{"clipIndex", "property"};
+        QJsonObject output{{"ok", boolField}, {"property", stringField}};
+        if (remove) {
+            props.insert("keyframeIndex", QJsonObject{{"type", "integer"}, {"minimum", 0}});
+            props.insert("all", boolField);
+            output.insert("removedCount", integerField);
+            output.insert("remainingCount", integerField);
+        } else {
+            props.insert("value", numberField);
+            props.insert("interpolation", QJsonObject{{"type", "string"}, {"default", "Linear"},
+                {"description", interpolationNames.join(", ") + " (case-insensitive)"}});
+            required << "timeSec" << "value";
+            output = mergedProperties(output, {{"timeSec", numberField}, {"value", numberField},
+                                               {"interpolation", stringField}, {"keyframeCount", integerField}});
+        }
+        m_registry->registerTool(withOutputSchema({
+            name, remove ? "Remove by zero-based keyframeIndex, clip-local timeSec or all=true."
+                         : "Set a numeric keyframe at clip-local timeSec, replacing within 1 microsecond.",
+            schemaWithRequired(props, required),
+            guardedWrite(name, [this, remove, allowed = props.keys()](const QJsonObject &args, QString *err) -> QJsonObject {
+                ClipTarget target;
+                if (!rejectUnknownArguments(args, allowed, err)
+                    || !readClipTarget(args, m_window, timeline(), &target, err)) return {};
+                if (target.track->isLocked()) return setError(err, "track locked"), QJsonObject{};
+                auto km = target.track->clips().at(target.clipIndex).keyframes;
+                const auto result = editKeyframe(km, args, remove, err);
+                if (result.isEmpty()) return {};
+                if (!timeline()->setClipKeyframes(target.audio ? TrackKind::Audio : TrackKind::Video,
+                                                  target.trackIndex, target.clipIndex, km))
+                    return setError(err, "keyframe edit failed"), QJsonObject{};
+                syncSelectionAfterEdit();
+                return result;
+            })
+        }, allRequired(output)));
+    }
+
+    // Native marker CRUD has no history of its own. Share the outer transaction, if any.
+    const auto markerEdit = [this](const QString &label, const std::function<bool()> &edit) {
+        return activeWriteTool() == "batch_edit" ? edit() : timeline()->runAtomicEdit(label, edit);
+    };
+    m_registry->registerTool(withOutputSchema({
+        "add_marker", "Add a point or duration marker in timeline seconds.", schemaWithRequired(markerFields, {"timeSec"}),
+        guardedWrite("add_marker", [this, markerEdit](const QJsonObject &args, QString *err) -> QJsonObject {
+            if (!timeline()) return setError(err, "editor not available"), QJsonObject{};
+            qint64 time, duration = 0;
+            if (!rejectUnknownArguments(args, markerFields.keys(), err)
+                || !markerTime(args, "timeSec", &time, err)
+                || (args.contains("durationSec") && !markerTime(args, "durationSec", &duration, err))) return {};
+            for (const QString key : {"label", "comment", "color"})
+                if (args.contains(key) && !args.value(key).isString())
+                    return setError(err, key + " must be a string"), QJsonObject{};
+            const QString color = args.value("color").toString("#ff5050");
+            if (color.size() != 7 || !color.startsWith('#') || !QColor(color).isValid())
+                return setError(err, "color must be #RRGGBB"), QJsonObject{};
+            Marker m;
+            if (!markerEdit("Add marker", [&] {
+                const int id = timeline()->addMarker(time, args.value("label").toString(), QColor(color));
+                m = timeline()->markerById(id);
+                m.durationUs = duration;
+                m.note = args.value("comment").toString();
+                return timeline()->updateMarker(id, m);
+            })) return setError(err, "marker edit failed"), QJsonObject{};
+            return {{"ok", true}, {"marker", markerJson(m)}};
+        })
+    }, allRequired({{"ok", boolField}, {"marker", allRequired(mergedProperties(markerFields, {{"id", integerField}}))}})));
+
+    m_registry->registerTool(withOutputSchema({
+        "remove_marker", "Remove a timeline marker by id.", schemaWithRequired({{"id", integerField}}, {"id"}),
+        guardedWrite("remove_marker", [this, markerEdit](const QJsonObject &args, QString *err) -> QJsonObject {
+            if (!timeline()) return setError(err, "editor not available"), QJsonObject{};
+            int id;
+            if (!rejectUnknownArguments(args, {"id"}, err) || !positiveInteger(args, "id", -1, &id, err)) return {};
+            if (id < 1 || timeline()->markerById(id).id != id
+                || !markerEdit("Remove marker", [&] { return timeline()->removeMarker(id); }))
+                return setError(err, "marker id not found"), QJsonObject{};
+            return {{"ok", true}, {"id", id}, {"remainingCount", timeline()->markers().size()}};
+        })
+    }, allRequired({{"ok", boolField}, {"id", integerField}, {"remainingCount", integerField}})));
+
+    const QJsonObject object{{"type", "object"}};
+    auto operations = arrayField(schemaWithRequired({{"tool", stringField}, {"arguments", object}}, {"tool", "arguments"}));
+    operations.insert("minItems", 1);
+    operations.insert("maxItems", 64);
+    // Only synchronous tools whose effects are covered by TimelineState or marker deltas.
+    // In particular, never dispatch run_command, file IO, project or history navigation.
+    static const QStringList batchTools{
+        "set_keyframe", "remove_keyframe", "add_marker", "remove_marker",
+        "add_clip_effect", "update_clip_effect", "remove_clip_effect", "set_color_correction",
+        "apply_lut", "set_clip_property", "set_clip_wiggle", "set_clip_expression",
+        "set_clip_text3d", "set_clip_brush", "set_clip_camera_raw", "dynamic_zoom",
+        "set_clip_enabled", "set_clip_label", "set_transition", "trim_clip", "split_clip",
+        "delete_clip", "move_clip", "connect_clip", "disconnect_clip", "replace_clip",
+        "ripple_delete_range", "blade_all_tracks", "ripple_insert_clip", "add_text_overlay",
+        "add_track", "remove_track", "move_track", "set_track_property", "set_track_locked",
+        "select_clip", "clear_selection", "set_playhead", "get_timeline", "get_clip_keyframes",
+        "get_clip_effects", "get_markers", "list_effects"
+    };
+    m_registry->registerTool(withOutputSchema({
+        "batch_edit", "Execute 1–64 operations as one undo step. Allowed tools: " + batchTools.join(", "),
+        schemaWithRequired({{"operations", operations}, {"label", stringField}}, {"operations"}),
+        guardedWrite("batch_edit", [this](const QJsonObject &args, QString *err) -> QJsonObject {
+            if (!timeline()) return setError(err, "editor not available"), QJsonObject{};
+            if (!rejectUnknownArguments(args, {"operations", "label"}, err)) return {};
+            const auto ops = args.value("operations").toArray();
+            if (ops.isEmpty() || ops.size() > 64)
+                return setError(err, "operations must be an array of 1 to 64 items"), QJsonObject{};
+            if (args.contains("label") && !args.value("label").isString())
+                return setError(err, "label must be a string"), QJsonObject{};
+            const auto failure = [err](int index, const QString &tool, const QString &reason) {
+                return setError(err, QStringLiteral("operations[%1] (%2): %3").arg(index).arg(tool, reason));
+            };
+            for (int i = 0; i < ops.size(); ++i) {
+                const auto op = ops.at(i).toObject();
+                const auto tool = op.value("tool").toString();
+                if (!m_registry->contains(tool) || !batchTools.contains(tool)) {
+                    failure(i, tool, "unknown or disallowed tool");
+                    return {};
+                }
+                if (op.size() != 2 || !op.value("arguments").isObject()) {
+                    failure(i, tool, "expected tool and arguments object");
+                    return {};
+                }
+            }
+            QJsonArray results;
+            const bool committed = timeline()->runAtomicEdit(args.value("label").toString("Batch edit"), [&] {
+                for (int i = 0; i < ops.size(); ++i) {
+                    const auto op = ops.at(i).toObject();
+                    const auto tool = op.value("tool").toString();
+                    bool found = false;
+                    QString reason;
+                    m_pendingBatchTool = tool;
+                    const auto result = m_registry->callTool(tool, op.value("arguments").toObject(), &found, &reason);
+                    m_pendingBatchTool.clear();
+                    if (!found || !reason.isEmpty() || result.isEmpty() || result.value("ok") == false)
+                        return failure(i, tool, reason.isEmpty() ? result.value("reason").toString("edit failed") : reason);
+                    results.append(QJsonObject{{"index", i}, {"tool", tool}, {"result", result}});
+                }
+                return true;
+            });
+            syncSelectionAfterEdit();
+            if (!committed) return {};
+            return {{"ok", true}, {"executedCount", results.size()}, {"results", results}};
+        })
+    }, allRequired({{"ok", boolField}, {"executedCount", integerField},
+        {"results", arrayField(allRequired({{"index", integerField}, {"tool", stringField}, {"result", object}}))}})));
+}
+
 void McpEditorTools::registerReadTools()
 {
     if (!m_registry)
         return;
+    registerAnimationReads();
 
     m_registry->registerTool(withOutputSchema({
         QStringLiteral("get_sequences"),
@@ -2853,6 +3150,7 @@ void McpEditorTools::registerWriteTools()
 {
     if (!m_registry)
         return;
+    registerAnimationWrites();
 
     m_registry->registerTool(withOutputSchema({
         QStringLiteral("import_edl"),

@@ -1096,7 +1096,10 @@ public:
     // US-1201: every undo point goes through here (or absorbIntoCurrentUndoPoint):
     // reconcileConnectedClips() runs first, then the post-edit state is saved and
     // the connection baseline is taken.
-    void saveUndoState(const QString &description, const QVector<Marker> &addedMarkers = {});
+    // Synchronous timeline edits only. Defer history until the callback succeeds.
+    bool runAtomicEdit(const QString &label, const std::function<bool()> &edit);
+    void saveUndoState(const QString &description, const QVector<Marker> &addedMarkers = {},
+                   const QVector<Marker> &removedMarkers = {});
     // US-2216: an undo burst (video drag / motion) keeps the state its last write left and takes
     // its point later. captureUndoSnapshot() is that state (pending key remap emitted, no
     // reconcile); saveUndoSnapshot() pushes it as a point without reconcile and without
@@ -2072,6 +2075,7 @@ private:
     bool m_playheadDragging = false;
     bool m_playheadDragMoved = false;
 
+    bool m_inAtomicEdit = false;
     UndoManager *m_undoManager;
     std::optional<ClipInfo> m_clipboard;
     // US-1203: the copied clip's linked audio and its offset from the copied
