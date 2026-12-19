@@ -4,6 +4,7 @@
 #include "UndoManager.h"
 #include "mcp/McpHttpServer.h"
 
+#include <QCheckBox>
 #include <QComboBox>
 #include <QCoreApplication>
 #include <QRegularExpression>
@@ -21,6 +22,7 @@
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QSettings>
+#include <QSignalBlocker>
 #include <QStandardPaths>
 #include <QTextCharFormat>
 #include <QTextCursor>
@@ -63,7 +65,11 @@ AiChatDock::AiChatDock(MainWindow *mainWindow, mcp::McpHttpServer *server,
     m_undoAiButton = new QPushButton(QStringLiteral("AI編集を戻す"), content);
     m_undoAiButton->setObjectName("AiChatUndoAiButton");
     resetAiUndo();
+    m_statusLabel = new QLabel(QStringLiteral("待機中"), content);
+    m_statusLabel->setObjectName(QStringLiteral("AiChatStatus"));
     session->addWidget(m_newSessionButton);
+    session->addStretch();
+    session->addWidget(m_statusLabel);
     session->addStretch();
     session->addWidget(m_undoAiButton);
     layout->addLayout(session);
@@ -93,9 +99,27 @@ AiChatDock::AiChatDock(MainWindow *mainWindow, mcp::McpHttpServer *server,
     m_log->setObjectName(QStringLiteral("AiChatLog"));
     layout->addWidget(m_log, 1);
 
+    auto *recipes = new QHBoxLayout();
+    recipes->setSpacing(6);
+    m_recipeCombo = new QComboBox(content);
+    m_recipeCombo->setObjectName("AiChatRecipeCombo");
+    m_recipeCombo->setAccessibleName(QStringLiteral("編集レシピ"));
+    m_recipeCombo->setToolTip(QStringLiteral("編集の目的に合うレシピを選びます。"));
+    for (const auto &recipe : editRecipes())
+        m_recipeCombo->addItem(recipe.name);
+    m_applyRecipeButton = new QPushButton(QStringLiteral("レシピを適用"), content);
+    m_applyRecipeButton->setObjectName("AiChatApplyRecipeButton");
+    m_applyRecipeButton->setToolTip(QStringLiteral("入力欄をレシピの指示文に置き換えます。送信前に編集できます。"));
+    connect(m_applyRecipeButton, &QPushButton::clicked, this, [this] {
+        applyRecipe(m_recipeCombo->currentIndex());
+    });
+    recipes->addWidget(m_recipeCombo, 1);
+    recipes->addWidget(m_applyRecipeButton);
+    layout->addLayout(recipes);
+
     m_input = new QPlainTextEdit(content);
     m_input->setObjectName(QStringLiteral("AiChatInput"));
-    m_input->setPlaceholderText(QStringLiteral("Claude Code に依頼する内容を入力…"));
+    m_input->setPlaceholderText(QStringLiteral("編集の指示を入力…"));
     m_input->setFixedHeight(72);
     m_input->installEventFilter(this);
     layout->addWidget(m_input);
@@ -106,24 +130,32 @@ AiChatDock::AiChatDock(MainWindow *mainWindow, mcp::McpHttpServer *server,
     m_sendButton->setToolTip(QStringLiteral("Ctrl+Enter でも送信できます。"));
     m_stopButton = new QPushButton(QStringLiteral("停止"), content);
     m_stopButton->setEnabled(false);
-    m_statusLabel = new QLabel(QStringLiteral("待機中"), content);
-    m_statusLabel->setObjectName(QStringLiteral("AiChatStatus"));
     connect(m_sendButton, &QPushButton::clicked, this, &AiChatDock::sendPrompt);
     connect(m_stopButton, &QPushButton::clicked, this, &AiChatDock::stopProcess);
-    buttons->addWidget(m_statusLabel);
+    m_attachContextCheck = new QCheckBox(QStringLiteral("編集情報を添付"), content);
+    m_attachContextCheck->setObjectName("AiChatAttachContextCheck");
+    m_attachContextCheck->setToolTip(QStringLiteral("再生位置、尺、トラック数、選択クリップなどを指示文の先頭に追加します。"));
+    m_attachContextCheck->setChecked(QSettings("VSimpleEditor", "Preferences")
+                                         .value("aiChatAttachContext", true).toBool());
+    connect(m_attachContextCheck, &QCheckBox::toggled, this, [](bool checked) {
+        QSettings("VSimpleEditor", "Preferences").setValue("aiChatAttachContext", checked);
+    });
+    buttons->addWidget(m_attachContextCheck);
     buttons->addStretch(1);
+    setTabOrder(m_input, m_attachContextCheck);
+    setTabOrder(m_attachContextCheck, m_sendButton);
     buttons->addWidget(m_sendButton);
     buttons->addWidget(m_stopButton);
     layout->addLayout(buttons);
 
-    // 接続状態と接続ボタン (送信ボタンの行の直下)。MCP サーバの待受と claude CLI の
-    // 検出状況を常時表示し、サーバが止まっていればここから起動 (稼働中は停止) できる。
+    // CLI とモデルを同じ行にまとめ、接続状態はその下に表示する。
     auto *connection = new QHBoxLayout();
     m_connectionLabel = new QLabel(content);
     m_connectionLabel->setObjectName(QStringLiteral("AiChatConnectionStatus"));
     m_connectionLabel->setTextFormat(Qt::PlainText);
     m_providerCombo = new QComboBox(content);
     m_providerCombo->setObjectName(QStringLiteral("AiChatProviderCombo"));
+    m_providerCombo->setAccessibleName(QStringLiteral("プロバイダー"));
     m_providerCombo->addItem(QStringLiteral("Claude Code"), QStringLiteral("claude"));
     m_providerCombo->addItem(QStringLiteral("Codex CLI"), QStringLiteral("codex"));
     m_providerCombo->setToolTip(QStringLiteral(
@@ -135,6 +167,21 @@ AiChatDock::AiChatDock(MainWindow *mainWindow, mcp::McpHttpServer *server,
         m_provider = saved == QStringLiteral("codex") ? Provider::Codex : Provider::Claude;
         m_providerCombo->setCurrentIndex(m_provider == Provider::Codex ? 1 : 0);
     }
+    m_modelCombo = new QComboBox(content);
+    m_modelCombo->setObjectName("AiChatModelCombo");
+    m_modelCombo->setAccessibleName(QStringLiteral("モデル"));
+    m_modelCombo->setToolTip(QStringLiteral("次の送信で使うモデルを選びます。CLI ごとに保存されます。"));
+    reloadModels();
+    connect(m_modelCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this] {
+        QSettings("VSimpleEditor", "Preferences").setValue(modelSettingsKey(), m_modelCombo->currentData());
+        m_model.clear();
+        refreshConnectionStatus();
+    });
+    auto *models = new QHBoxLayout();
+    models->setSpacing(6);
+    models->addWidget(m_providerCombo);
+    models->addWidget(m_modelCombo, 1);
+    layout->addLayout(models);
     connect(m_providerCombo, qOverload<int>(&QComboBox::currentIndexChanged), this,
             [this](int index) {
         const Provider next = m_providerCombo->itemData(index).toString()
@@ -142,6 +189,7 @@ AiChatDock::AiChatDock(MainWindow *mainWindow, mcp::McpHttpServer *server,
         if (next != m_provider) {
             // セッション id とモデルは CLI ごとの値なので切替時に捨てる。
             m_provider = next;
+            reloadModels();
             m_sessionId.clear();
             m_model.clear();
         }
@@ -155,7 +203,7 @@ AiChatDock::AiChatDock(MainWindow *mainWindow, mcp::McpHttpServer *server,
     m_connectButton->setObjectName(QStringLiteral("AiChatConnectButton"));
     connect(m_connectButton, &QPushButton::clicked, this, &AiChatDock::toggleConnection);
     connection->addWidget(m_connectionLabel, 1);
-    connection->addWidget(m_providerCombo);
+    m_connectionLabel->setWordWrap(true);
     connection->addWidget(m_connectButton);
     layout->addLayout(connection);
     if (m_server) {
@@ -227,7 +275,7 @@ QString AiChatDock::buildContextHeader(const Timeline *timeline)
     const auto video = describe("video", timeline->videoTracks());
     const auto audio = describe("audio", timeline->audioTracks());
     return QStringLiteral("[Editor] playhead=%1s duration=%2s | %3 | %4 | selected=%5\n"
-                          "Tools: batch_edit, list_effects, get_storyboard, analyze_clip_cuts")
+                          "Tools: batch_edit, list_effects, get_storyboard, compare_frames, analyze_clip_cuts")
         .arg(timeline->playheadPosition(), 0, 'f', 3).arg(timeline->totalDuration(), 0, 'f', 3)
         .arg(video, audio, selection.isEmpty() ? QStringLiteral("none") : selection.join(", "));
 }
@@ -235,6 +283,55 @@ QString AiChatDock::buildContextHeader(const Timeline *timeline)
 QString AiChatDock::composePromptWithContext(const QString &userPrompt, const QString &contextHeader)
 {
     return contextHeader.trimmed().isEmpty() ? userPrompt : contextHeader.trimmed() + "\n\n" + userPrompt;
+}
+
+const QList<AiChatDock::EditRecipe>& AiChatDock::editRecipes()
+{
+    static const QList<EditRecipe> recipes{
+        {"無音カット", "analyze_clip_cuts で無音区間を調べ、話し始めと語尾に余白を残してカットしてください。映像と音声の同期を保ち、短縮した秒数を教えてください。"},
+        {"シネマティック調色", "選択クリップをシネマティックに調色してください。肌色を自然に保ち、暗部を少し青く、明部を暖かく整え、白飛びを確認してください。"},
+        {"ダイジェスト作成", "detect_highlights で見どころを探し、話の流れを保って約30秒のダイジェストを作成してください。get_storyboard で構成を確認してください。"},
+        {"SNS縦動画化", "SNS 向けに縦長（9:16）に整えてください。被写体が画面内に収まるよう構図を調整し、字幕の見切れを確認してください。"}
+    };
+    return recipes;
+}
+
+void AiChatDock::applyRecipe(int index)
+{
+    if (index < 0 || index >= editRecipes().size() || !m_applyRecipeButton->isEnabled()) return;
+    // Keep the previous draft recoverable with the input editor’s Undo action.
+    m_input->selectAll();
+    m_input->insertPlainText(editRecipes().at(index).prompt);
+    focusPrompt();
+}
+
+QString AiChatDock::modelSettingsKey() const
+{
+    return m_provider == Provider::Codex ? QStringLiteral("aiChatCodexModel") : QStringLiteral("aiChatClaudeModel");
+}
+
+void AiChatDock::reloadModels()
+{
+    const QSignalBlocker blocker(m_modelCombo);
+    m_modelCombo->clear();
+    m_modelCombo->addItem(QStringLiteral("既定 (CLI設定)"), QString());
+    const QStringList presets = m_provider == Provider::Codex
+        ? QStringList{"gpt-5.4", "gpt-5.3-codex", "o3"} : QStringList{"sonnet", "opus", "haiku"};
+    for (const auto &model : presets)
+        m_modelCombo->addItem(model, model);
+    const auto saved = QSettings("VSimpleEditor", "Preferences").value(modelSettingsKey()).toString();
+    m_modelCombo->setCurrentIndex(qMax(0, m_modelCombo->findData(saved)));
+}
+
+void AiChatDock::setTurnControlsEnabled(bool enabled)
+{
+    m_newSessionButton->setEnabled(enabled);
+    m_recipeCombo->setEnabled(enabled);
+    m_applyRecipeButton->setEnabled(enabled);
+    m_attachContextCheck->setEnabled(enabled);
+    m_providerCombo->setEnabled(enabled);
+    m_modelCombo->setEnabled(enabled);
+    m_connectButton->setEnabled(enabled);
 }
 
 void AiChatDock::resetAiUndo()
@@ -248,14 +345,14 @@ void AiChatDock::resetAiUndo()
 void AiChatDock::beginAiTurn()
 {
     resetAiUndo();
-    m_newSessionButton->setEnabled(false);
+    setTurnControlsEnabled(false);
     if (auto *tl = editorTimeline())
         m_beforeTurnId = tl->undoManager()->currentId();
 }
 
 void AiChatDock::finishAiTurn()
 {
-    m_newSessionButton->setEnabled(true);
+    setTurnControlsEnabled(true);
     auto *tl = editorTimeline();
     if (!tl || !m_beforeTurnId) return;
     auto *history = tl->undoManager();
@@ -291,7 +388,7 @@ void AiChatDock::refreshConnectionStatus()
     const QString clientText = m_lastClientName.isEmpty()
         ? QStringLiteral("接続元: まだ接続なし")
         : QStringLiteral("接続元: %1 %2").arg(m_lastClientName, m_lastClientVersion).trimmed();
-    QString model = m_model;
+    QString model = m_model.isEmpty() ? m_modelCombo->currentData().toString() : m_model;
     if (model.isEmpty() && codex)
         model = codexConfiguredModel();
     const QString modelText = model.isEmpty()
@@ -374,7 +471,8 @@ void AiChatDock::processCodexOutputLine(const QJsonObject& object)
 
 QStringList AiChatDock::buildCodexArguments(quint16 port, const QString& token,
                                             const QString& editorPath,
-                                            const QString& threadId)
+                                            const QString& threadId,
+                                            const QString& model)
 {
     // 値は TOML のシングルクォート文字列にする (" を含むと cmd.exe 経由で拒否される)。
     // -s はトップレベルの exec だけが受けるので resume では付けない。
@@ -382,6 +480,8 @@ QStringList AiChatDock::buildCodexArguments(quint16 port, const QString& token,
     if (!threadId.isEmpty())
         arguments << QStringLiteral("resume");
     arguments << QStringLiteral("--json") << QStringLiteral("--skip-git-repo-check");
+    if (!model.isEmpty())
+        arguments << QStringLiteral("-m") << model;
     if (threadId.isEmpty())
         arguments << QStringLiteral("-s") << QStringLiteral("read-only");
     arguments << QStringLiteral("-c")
@@ -571,7 +671,8 @@ void AiChatDock::cleanupStaleConfigs()
 }
 
 QStringList AiChatDock::buildArguments(const QString& configPath,
-                                       const QString& sessionId)
+                                       const QString& sessionId,
+                                       const QString& model)
 {
     // プロンプトは argv に置かず stdin へ渡す。--allowedTools は可変長引数
     // なので必ず最後に置き、--resume はその前に置くこと。
@@ -582,6 +683,8 @@ QStringList AiChatDock::buildArguments(const QString& configPath,
         QStringLiteral("--mcp-config"), configPath,
         QStringLiteral("--strict-mcp-config")
     };
+    if (!model.isEmpty())
+        arguments << QStringLiteral("--model") << model;
     if (!sessionId.isEmpty())
         arguments << QStringLiteral("--resume") << sessionId;
     arguments << QStringLiteral("--allowedTools") << QStringLiteral("mcp__veditor");
@@ -704,6 +807,12 @@ bool AiChatDock::writeMcpConfig()
     return writeOk;
 }
 
+QString AiChatDock::promptForSend(const QString &prompt) const
+{
+    return m_attachContextCheck->isChecked()
+        ? composePromptWithContext(prompt, buildContextHeader(editorTimeline())) : prompt;
+}
+
 void AiChatDock::sendPrompt()
 {
     if (m_process && m_process->state() != QProcess::NotRunning) {
@@ -712,8 +821,8 @@ void AiChatDock::sendPrompt()
         return;
     }
 
-    const QString prompt = m_input ? m_input->toPlainText().trimmed() : QString();
-    if (prompt.isEmpty())
+    const QString prompt = m_input ? m_input->toPlainText() : QString();
+    if (prompt.trimmed().isEmpty())
         return;
 
     const QSettings settings(QStringLiteral("VSimpleEditor"),
@@ -776,11 +885,12 @@ void AiChatDock::sendPrompt()
         ? configuredTimeout : kDefaultAiChatTimeoutMs;
 
     // Codex は MCP 設定ファイルではなく -c 上書きで stdio ブリッジ (このエディタ自身) を渡す。
+    const QString model = m_modelCombo->currentData().toString();
     const QStringList arguments = codex
         ? buildCodexArguments(m_server->port(), m_server->token(),
                               QDir::fromNativeSeparators(QCoreApplication::applicationFilePath()),
-                              m_sessionId)
-        : buildArguments(m_configPath, m_sessionId);
+                              m_sessionId, model)
+        : buildArguments(m_configPath, m_sessionId, model);
 #ifdef Q_OS_WIN
     QString shellLine;
     if (cli.needsShell) {
@@ -833,7 +943,7 @@ void AiChatDock::sendPrompt()
     if (m_statusTimer)
         m_statusTimer->start();
 
-    const auto request = composePromptWithContext(prompt, buildContextHeader(editorTimeline()));
+    const auto request = promptForSend(prompt);
     beginAiTurn();
     if (cli.needsShell) {
 #ifdef Q_OS_WIN

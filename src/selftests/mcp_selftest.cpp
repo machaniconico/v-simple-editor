@@ -5,7 +5,10 @@
 #include <QByteArray>
 #include <QLabel>
 #include <QPushButton>
+#include <QCheckBox>
+#include <QComboBox>
 #include <QPlainTextEdit>
+#include <QSignalBlocker>
 #include <QSettings>
 #include <QToolButton>
 #include <QColor>
@@ -1276,7 +1279,7 @@ int runMcpSelftest()
             rpcRequest(73, QStringLiteral("tools/list")))))
         .value(QStringLiteral("result")).toObject()
         .value(QStringLiteral("tools")).toArray();
-    constexpr int kExpectedProjectInfoToolCount = 36 + 1 + 2 + 2 + 1 + 2 + 3 + 1 + 2 + 1 + 1 + 2 + 3 /* US-1711 */ + 4 /* US-1911 */ + 2 /* Wave 32: get/set_clip_puppet */ + 3 /* Wave 36: ripple_delete_range / blade_all_tracks / ripple_insert_clip */ + 6 /* Wave 63: camera_raw / surround / external_plugin_chains */ + 4 /* Wave 70: gpu_pipeline / dng_cache / audit_shortcuts / measure_surround_preview */ + 1 /* Wave 74: audit_project_health */ + 5 /* Wave 90: sandboxed_plugins / gpu_cache / pro_raw / templates / transcript_cuts */ + 1 /* Wave 93: get_local_ai_status */ + 2 /* Wave 94: get_blender_status / export_blender_camera_script */ + 1 /* Wave 95: render_cel_animation */ + 3 /* import_xmeml / import_prproj / import_drp */ + 8 /* effects, analysis and storyboard */ + 7 /* keyframes, markers and batch_edit */;
+    constexpr int kExpectedProjectInfoToolCount = 36 + 1 + 2 + 2 + 1 + 2 + 3 + 1 + 2 + 1 + 1 + 2 + 3 /* US-1711 */ + 4 /* US-1911 */ + 2 /* Wave 32: get/set_clip_puppet */ + 3 /* Wave 36: ripple_delete_range / blade_all_tracks / ripple_insert_clip */ + 6 /* Wave 63: camera_raw / surround / external_plugin_chains */ + 4 /* Wave 70: gpu_pipeline / dng_cache / audit_shortcuts / measure_surround_preview */ + 1 /* Wave 74: audit_project_health */ + 5 /* Wave 90: sandboxed_plugins / gpu_cache / pro_raw / templates / transcript_cuts */ + 1 /* Wave 93: get_local_ai_status */ + 2 /* Wave 94: get_blender_status / export_blender_camera_script */ + 1 /* Wave 95: render_cel_animation */ + 3 /* import_xmeml / import_prproj / import_drp */ + 8 /* effects, analysis and storyboard */ + 7 /* keyframes, markers and batch_edit */ + 1 /* compare_frames */;
     // These existing tools were registered without the optional outputSchema.
     // All other descriptors must advertise an object schema, including the XML import tools.
     const QSet<QString> toolsWithOptionalSchema{
@@ -8505,7 +8508,7 @@ int runMcpSelftest()
 
     // Use the public JSON-RPC path for every edit and readback.
     if (!projectTimeline) {
-        for (int gate = 209; gate <= 224; ++gate)
+        for (int gate = 209; gate <= 227; ++gate)
             tallyObserved(gate, false, "Missing timeline");
     } else {
         int requestId = 20900;
@@ -8802,7 +8805,7 @@ int runMcpSelftest()
                 && header.contains(QStringLiteral("video tracks=%1 clips=1").arg(projectTimeline->videoTracks().size()))
                 && header.contains(QStringLiteral("audio tracks=%1 clips=1").arg(projectTimeline->audioTracks().size()))
                 && header.contains("selected=video trackIndex=0 clipIndex=0") && header.contains("batch_edit")
-                && header.contains("list_effects") && header.contains("get_storyboard") && header.contains("analyze_clip_cuts")
+                && header.contains("compare_frames") && header.contains("list_effects") && header.contains("get_storyboard") && header.contains("analyze_clip_cuts")
                 && AiChatDock::composePromptWithContext("edit", header) == header + "\n\nedit"
                 && AiChatDock::composePromptWithContext("edit", {}) == "edit", "Prompt context incomplete");
 
@@ -8866,6 +8869,110 @@ int runMcpSelftest()
                 "Batch bounds, forbidden tools or marker replacement undo failed");
         };
         testEditing();
+
+        const std::function<void()> testPhase2 = [&] {
+            // Two synthetic clips avoid depending on motion or decoder seek accuracy.
+            const auto solid = [](QColor color) {
+                ShapeFill fill;
+                fill.color = color;
+                ShapeStroke stroke;
+                stroke.enabled = false;
+                Shape rect = ShapeLayer::createRectangle(QSizeF(640, 640), fill, stroke);
+                rect.position = QPointF(80, 45);
+                ClipInfo clip;
+                clip.duration = clip.outPoint = 1.0;
+                clip.shapes = {rect};
+                return clip;
+            };
+            projectTimeline->restoreFromProject(QVector<QVector<ClipInfo>>{{solid(Qt::red), solid(Qt::blue)}},
+                                                QVector<QVector<ClipInfo>>{}, 0, -1, -1, 100);
+            const auto same = call("compare_frames", {{"leftSec", 0}, {"rightSec", 0}, {"maxWidth", 320}});
+            const auto data = toolPayload(same);
+            const auto item = toolResult(same).value("content").toArray().at(0).toObject();
+            const auto pair = QImage::fromData(QByteArray::fromBase64(item.value("data").toString().toLatin1()), "PNG");
+            tallyObserved(225, requiredOutputFieldsPresent("compare_frames", data) && data.value("ok").toBool()
+                && data.value("identical") == true && data.value("meanAbsDiff") == 0
+                && data.value("changedPixelRatio") == 0 && data.value("leftLabel") == "Before"
+                && data.value("rightLabel") == "After" && item.value("mimeType") == "image/png"
+                && pair.size() == QSize(322, qRound(160.0 * config.height / config.width))
+                && pair.pixelColor(160, 0) == QColor(22, 24, 29) && pair.pixelColor(161, 0) == QColor(22, 24, 29)
+                && compact(same).size() <= 1024 * 1024, "Identical frame comparison or PNG layout failed");
+
+            const auto diff = success("compare_frames", {{"leftSec", 0.5}, {"rightSec", 2}, {"maxWidth", 320},
+                {"leftLabel", "  A  "}, {"rightLabel", QString(40, 'B')}});
+            const double mean = diff.value("meanAbsDiff").toDouble();
+            const double ratio = diff.value("changedPixelRatio").toDouble();
+            tallyObserved(226, observeTerm(226, "different frames", diff.value("identical") == false
+                    && mean > 0 && mean <= 255 && ratio > 0 && ratio <= 1
+                    && diff.value("leftLabel") == "A" && diff.value("rightLabel") == QString(32, 'B'))
+                && rejected("compare_frames", {{"leftSec", -1}, {"rightSec", 0}})
+                && rejected("compare_frames", {{"leftSec", 0}, {"rightSec", 2.1}})
+                && rejected("compare_frames", {{"leftSec", 0}})
+                && rejected("compare_frames", {{"leftSec", "0"}, {"rightSec", 1}})
+                && rejected("compare_frames", {{"leftSec", 0}, {"rightSec", 1}, {"leftLabel", 1}})
+                && rejected("compare_frames", {{"leftSec", 0}, {"rightSec", 1}, {"maxWidth", 63}})
+                && rejected("compare_frames", {{"leftSec", 0}, {"rightSec", 1}, {"maxWidth", 4097}})
+                && rejected("compare_frames", {{"leftSec", 0}, {"rightSec", 1}, {"maxWidth", 96.5}})
+                && rejected("compare_frames", {{"leftSec", 0}, {"rightSec", 1}, {"extra", 1}}),
+                "Frame difference or argument validation failed");
+
+            auto *dock = projectInfoWindow.findChild<AiChatDock *>("AiChatDock");
+            auto *recipes = dock ? dock->findChild<QComboBox *>("AiChatRecipeCombo") : nullptr;
+            auto *apply = dock ? dock->findChild<QPushButton *>("AiChatApplyRecipeButton") : nullptr;
+            auto *attach = dock ? dock->findChild<QCheckBox *>("AiChatAttachContextCheck") : nullptr;
+            auto *models = dock ? dock->findChild<QComboBox *>("AiChatModelCombo") : nullptr;
+            const QStringList labels{"無音カット", "シネマティック調色", "ダイジェスト作成", "SNS縦動画化"};
+            bool chat = recipes && apply && attach && models && models->count() == 4
+                && models->itemData(0).toString().isEmpty() && recipes->count() == labels.size()
+                && AiChatDock::editRecipes().size() == labels.size();
+            if (chat) {
+                const auto originalProvider = dock->provider();
+                for (auto provider : {AiChatDock::Provider::Claude, AiChatDock::Provider::Codex}) {
+                    dock->m_provider = provider;
+                    dock->reloadModels();
+                    const auto expected = provider == AiChatDock::Provider::Claude
+                        ? QStringList{"sonnet", "opus", "haiku"} : QStringList{"gpt-5.4", "gpt-5.3-codex", "o3"};
+                    chat &= models->itemText(0) == "既定 (CLI設定)" && models->itemData(0).toString().isEmpty();
+                    for (int i = 0; i < expected.size(); ++i)
+                        chat &= models->itemData(i + 1).toString() == expected.at(i);
+                }
+                dock->m_provider = originalProvider;
+                dock->reloadModels();
+                const auto draft = dock->m_input->toPlainText();
+                for (int i = 0; i < labels.size(); ++i) {
+                    recipes->setCurrentIndex(i);
+                    apply->click();
+                    const auto &recipe = AiChatDock::editRecipes().at(i);
+                    chat &= recipes->currentText() == labels.at(i) && !recipe.prompt.isEmpty()
+                        && dock->m_input->toPlainText() == recipe.prompt && !dock->m_process;
+                }
+                dock->applyRecipe(-1);
+                chat &= dock->m_input->toPlainText() == AiChatDock::editRecipes().last().prompt;
+                dock->m_input->setPlainText(draft);
+                const QSignalBlocker block(attach);
+                const bool saved = attach->isChecked();
+                chat &= saved == QSettings("VSimpleEditor", "Preferences").value("aiChatAttachContext", true).toBool();
+                attach->setChecked(false);
+                chat &= dock->promptForSend(" edit ") == " edit ";
+                attach->setChecked(true);
+                const auto header = AiChatDock::buildContextHeader(projectTimeline);
+                chat &= header.contains("compare_frames") && dock->promptForSend("edit") == header + "\n\nedit";
+                attach->setChecked(saved);
+                dock->beginAiTurn();
+                chat &= !attach->isEnabled() && !recipes->isEnabled() && !apply->isEnabled() && !models->isEnabled();
+                dock->finishAiTurn();
+                chat &= attach->isEnabled() && recipes->isEnabled() && apply->isEnabled() && models->isEnabled();
+            }
+            const auto claude = AiChatDock::buildArguments("config", "session", "sonnet");
+            const auto codex = AiChatDock::buildCodexArguments(1234, "token", "editor", "thread", "o3");
+            tallyObserved(227, observeTerm(227, "chat controls", chat)
+                && claude.contains("--model") && claude.value(claude.indexOf("--model") + 1) == "sonnet"
+                && claude.last() == "mcp__veditor" && !AiChatDock::buildArguments("config", {}).contains("--model")
+                && codex.contains("-m") && codex.value(codex.indexOf("-m") + 1) == "o3" && codex.last() == "-"
+                && !AiChatDock::buildCodexArguments(1234, "token", "editor", {}).contains("-m"),
+                "Recipe, context toggle or model override failed");
+        };
+        testPhase2();
 
     }
 

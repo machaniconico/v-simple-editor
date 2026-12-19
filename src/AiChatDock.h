@@ -14,6 +14,7 @@ class QEvent;
 class QLabel;
 class QPlainTextEdit;
 class QComboBox;
+class QCheckBox;
 class QPushButton;
 class QTimer;
 
@@ -38,7 +39,8 @@ public:
     static CliCommand resolveCliCommand(const QString& command,
                                         const QStringList& searchPaths = {});
     static QStringList buildArguments(const QString& configPath,
-                                      const QString& sessionId);
+                                      const QString& sessionId,
+                                      const QString& model = {});
     // cmd.exe /s /c 用。各引数を "…" で囲み、" % ! \r \n を含む値は拒否する。
     static QString buildShellCommandLine(const QString& program,
                                          const QStringList& args,
@@ -46,6 +48,9 @@ public:
     static QByteArray buildMcpConfig(quint16 port, const QString& token);
     // 入力欄にキーボードフォーカスを移す (「LLM に指示を出す」ボタンから呼ばれる)。
     void focusPrompt();
+    struct EditRecipe { QString name; QString prompt; };
+    static const QList<EditRecipe>& editRecipes();
+    void applyRecipe(int index);
     static QString buildContextHeader(const Timeline *timeline);
     static QString composePromptWithContext(const QString &userPrompt, const QString &contextHeader);
 
@@ -57,7 +62,8 @@ public:
     // クォート規則 (" % ! を拒否) を通す。threadId があれば `exec resume <id>`。
     static QStringList buildCodexArguments(quint16 port, const QString& token,
                                            const QString& editorPath,
-                                           const QString& threadId);
+                                           const QString& threadId,
+                                           const QString& model = {});
     // ~/.codex/config.toml (CODEX_HOME) の model = "..."。無ければ空。
     static QString codexConfiguredModel();
 
@@ -75,6 +81,10 @@ private slots:
 private:
     friend int runMcpSelftest();
     Timeline *editorTimeline() const;
+    QString promptForSend(const QString &prompt) const;
+    QString modelSettingsKey() const;
+    void reloadModels();
+    void setTurnControlsEnabled(bool enabled);
     void beginAiTurn();
     void finishAiTurn();
     void resetAiUndo();
@@ -106,6 +116,10 @@ private:
     QLabel *m_connectionLabel = nullptr;
     QPushButton *m_connectButton = nullptr;
     QComboBox *m_providerCombo = nullptr;
+    QComboBox *m_modelCombo = nullptr;
+    QComboBox *m_recipeCombo = nullptr;
+    QPushButton *m_applyRecipeButton = nullptr;
+    QCheckBox *m_attachContextCheck = nullptr;
     Provider m_provider = Provider::Claude;
     QString m_model;              // 起動した CLI が報告したモデル (Claude の init イベント)
     QString m_lastClientName;     // MCP サーバに initialize した最後のクライアント
