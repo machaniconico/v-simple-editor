@@ -1,5 +1,6 @@
 #include "TimelineFrameRenderer.h"
 #include "ExternalPluginChain.h"
+#include "EffectParamSchema.h"
 #include "gpu/GpuShaderPipeline.h"
 #include "gpu/GpuSmartRenderCache.h"
 #include "color/BayerDngDecoder.h"
@@ -9,6 +10,7 @@
 #include "Timeline.h"
 #include "OpticalFlow.h"
 #include <atomic>
+#include <vector>
 #include "Light3D.h"
 #include "BrushAnimation.h"
 #include "Overlay.h"
@@ -666,44 +668,28 @@ QImage gradeClipNativeFrame(const QImage &native,
     return roto::clampAlphaToInput(native, img.convertToFormat(QImage::Format_RGBA8888));
 }
 
-// マスクは CPU の blendEffectMask を通す。丸め差が後段の閾値処理で増幅されないよう、
-// 調整クリップ / 調整レイヤーも含めて最後の有効エフェクトだけ GPU で試す。
+gpupipe::GpuEffectOp gpuEffectOp(const VideoEffect &effect)
+{
+    gpupipe::GpuEffectOp op{effect.type, effect.param1, effect.param2, effect.param3};
+    if (effect.type == VideoEffectType::LensDistortion) {
+        op.centerX = effectctrl::paramValue(effect, QStringLiteral("centerX"));
+        op.centerY = effectctrl::paramValue(effect, QStringLiteral("centerY"));
+        op.transparentEdge = VideoEffectProcessor::isTransparentEdgeFillActive();
+    }
+    return op;
+}
+
 QImage applyClipEffect(const QImage &input, const VideoEffect &effect, bool laterEffectEnabled)
 {
     if (effect.enabled && !effect.hasActiveEffectMask() && !laterEffectEnabled && !gpuDownstreamPending
         && gpupipe::gpuShaderPipeEnabled() && !gpupipe::isGpuCircuitBroken()) {
-        QImage gpu;
-        switch (effect.type) {
-        case VideoEffectType::GaussianBlur:
-            gpu = gpupipe::tryGpuApplyGaussianBlur(input, effect.param1);
-            break;
-        case VideoEffectType::Bloom:
-            gpu = gpupipe::tryGpuApplyBloom(input, effect.param1, effect.param2, effect.param3);
-            break;
-        case VideoEffectType::Glow:
-            gpu = gpupipe::tryGpuApplyGlow(input, effect.param1, effect.param2, effect.param3);
-            break;
-        case VideoEffectType::Blur:
-            gpu = gpupipe::tryGpuApplyBoxBlur(input, effect.param1);
-            break;
-        case VideoEffectType::Mosaic:
-            gpu = gpupipe::tryGpuApplyMosaic(input, effect.param1);
-            break;
-        case VideoEffectType::RadialBlur:
-            gpu = gpupipe::tryGpuApplyRadialBlur(input, effect.param1, static_cast<int>(effect.param2));
-            break;
-        case VideoEffectType::Sharpen:
-            gpu = gpupipe::tryGpuApplySharpen(input, effect.param1);
-            break;
-        case VideoEffectType::Vignette:
-            gpu = gpupipe::tryGpuApplyVignette(input, effect.param1, effect.param2);
-            break;
-        default:
-            return VideoEffectProcessor::applyEffect(input, effect);
+        const auto op = gpuEffectOp(effect);
+        if (gpupipe::canGpuApplyEffect(input.size(), op)) {
+            const QImage gpu = gpupipe::tryGpuApplyEffectChain(input, {op});
+            if (!gpu.isNull())
+                return gpu;
+            recordTransientGpuFallback();
         }
-        if (!gpu.isNull())
-            return gpu;
-        recordTransientGpuFallback();
     }
     return VideoEffectProcessor::applyEffect(input, effect);
 }
@@ -780,49 +766,79 @@ QImage applyClipFxPack(const QImage &graded, const ClipInfo &clip,
                              || e.type == VideoEffectType::LumaKey
                              || e.type == VideoEffectType::ColorKey);
     });
-    // i 番目より後ろに有効なエフェクトがあるか (applyClipEffect の GPU 判定用)。
-    const auto laterEffectEnabled = [&effects](int i) {
-        return std::any_of(effects.begin() + i + 1, effects.end(),
-                           [](const VideoEffect &e) { return e.enabled; });
-    };
-    if (hasKeyer || roto::hasTranslucentPixel(graded) || transparentEdge) {
+    const bool carry = hasKeyer || roto::hasTranslucentPixel(graded) || transparentEdge;
+    if (carry)
         alphaCarryLoopEntries.fetch_add(1, std::memory_order_relaxed);
-        QImage result = graded;
-        QImage alphaCarrier = graded;
-        for (int i = 0; i < effects.size(); ++i) {
-            const VideoEffect &effect = effects[i];
-            const bool moves = effect.enabled && effect.type != VideoEffectType::None
-                && roto::effectMovesPixels(effect.type);
-            // US-1301: DisplacementMap / LensDistortion move the alpha carried so
-            // far, not the opaque output of an alpha-dropping effect before it
-            // (Blur -> DisplacementMap). Other pixel-moving effects keep the base
-            // behaviour. clampAlphaToInput returns `result` unchanged when the
-            // carrier is opaque.
-            const bool restoreCarried = moves
-                && (effect.type == VideoEffectType::DisplacementMap
-                    || effect.type == VideoEffectType::LensDistortion);
-            const QImage in = restoreCarried ? roto::clampAlphaToInput(alphaCarrier, result) : result;
-            result = applyClipEffect(in, effect, laterEffectEnabled(i));
-            alphaCarrier = moves ? result : roto::clampAlphaToInput(alphaCarrier, result);
+
+    int last = int(effects.size()) - 1;
+    while (last >= 0 && !effects[last].enabled)
+        --last;
+    int first = last;
+    std::vector<gpupipe::GpuEffectOp> tail;
+    if (last > 0 && !gpuDownstreamPending && gpupipe::gpuShaderPipeEnabled()
+        && !gpupipe::isGpuCircuitBroken()) {
+        bool thresholdPending = false;
+        for (int i = last; i >= 0; --i) {
+            const auto &effect = effects[i];
+            if (!effect.enabled)
+                continue;
+            auto op = gpuEffectOp(effect);
+            if (effect.hasActiveEffectMask() || !gpupipe::canGpuApplyEffect(graded.size(), op))
+                break;
+            // G6: only byte-exact passes may precede a bright extraction.
+            // A one-byte error can put a pixel on the other side of its threshold.
+            if (thresholdPending && effect.type != VideoEffectType::RGBSplit
+                && effect.type != VideoEffectType::Blur && effect.type != VideoEffectType::Mosaic)
+                break;
+            if ((effect.type == VideoEffectType::Bloom || effect.type == VideoEffectType::Glow)
+                && op.param3 > 0)
+                thresholdPending = true;
+            op.carryAlpha = carry;
+            tail.push_back(op);
+            first = i;
         }
-        return alphaCarrier.convertToFormat(QImage::Format_RGBA8888);
+        std::reverse(tail.begin(), tail.end());
     }
 
-    // Genuine FX SSOT. Default ColorCorrection -> applyEffectStack's internal
-    // applyColorCorrection is a strict no-op (VideoEffect.cpp:158), so this is
-    // purely the effect stack applied in ClipInfo order — identical to the
-    // Exporter call at Exporter.cpp:494 minus the (already-done) CC.
-    // applyEffectStack(graded, ColorCorrection(), effects) is exactly this loop
-    // over applyEffect (default CC returns its input); the loop lets
-    // the last eligible effect take the GPU path (applyClipEffect).
-    QImage out = graded;
-    for (int i = 0; i < effects.size(); ++i)
-        out = applyClipEffect(out, effects[i], laterEffectEnabled(i));
-
-    // applyEffectStack emits Format_RGB888; restore the decoder's RGBA8888 so
-    // downstream scale/composite is unchanged (same contract gradeClipNativeFrame
-    // preserves for S2/S3/S4).
-    return out.convertToFormat(QImage::Format_RGBA8888);
+    QImage result = graded;
+    QImage alphaCarrier = graded;
+    for (int i = 0; i <= last; ++i) {
+        const auto &effect = effects[i];
+        if (!effect.enabled)
+            continue;
+        const bool moves = carry && roto::effectMovesPixels(effect.type);
+        const bool restoreCarried = moves && (effect.type == VideoEffectType::DisplacementMap
+                                               || effect.type == VideoEffectType::LensDistortion);
+        const QImage in = restoreCarried ? roto::clampAlphaToInput(alphaCarrier, result) : result;
+        if (i == first && tail.size() >= 2) {
+            const auto firstMove = std::find_if(tail.begin(), tail.end(), [](const auto &op) {
+                return roto::effectMovesPixels(op.type);
+            });
+            // A CPU prefix can leave two different alpha planes. A later lens
+            // needs both unless the suffix begins by restoring or resetting alpha.
+            const bool separate = carry && in.cacheKey() != alphaCarrier.cacheKey();
+            if (!separate || restoreCarried || firstMove == tail.end()
+                || firstMove->type == VideoEffectType::RGBSplit) {
+                QImage gpu = gpupipe::tryGpuApplyEffectChain(in, tail);
+                if (!gpu.isNull()) {
+                    if (separate && firstMove == tail.end())
+                        gpu = roto::clampAlphaToInput(alphaCarrier, gpu);
+                    return gpu.convertToFormat(QImage::Format_RGBA8888);
+                }
+                recordTransientGpuFallback();
+            } else {
+                // Run the prefix on CPU until the first moving op can start a one-input chain.
+                const VideoEffectType moveType = firstMove->type;
+                tail.erase(tail.begin(), firstMove);
+                while (first <= last && (effects[first].type != moveType || !effects[first].enabled))
+                    ++first;
+            }
+        }
+        result = applyClipEffect(in, effect, i < last);
+        if (carry)
+            alphaCarrier = moves ? result : roto::clampAlphaToInput(alphaCarrier, result);
+    }
+    return (carry ? alphaCarrier : result).convertToFormat(QImage::Format_RGBA8888);
 }
 
 // Phase 3: renderClipLayerSource のクリップ段 (applyClipFxStackFromSource = VFX -> グレード ->

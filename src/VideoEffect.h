@@ -361,6 +361,9 @@ public:
     static QImage applyRgbLumaCurves(const QImage &input, const QVector<QVector<int>> &curves);
     // Thread-local hooks for proving the new branch is inactive by default.
     static void setLensDistortionEnabledForTesting(bool enabled);
+    static bool isLensDistortionEnabledForTesting();
+    static bool isTransparentEdgeFillActive();
+    static void recordLensDistortionInvocation();
     static void resetLensDistortionInvocationCount();
     static int lensDistortionInvocationCount();
     // US-1301: calling-thread fill for pixels LensDistortion maps outside the

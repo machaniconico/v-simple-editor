@@ -2611,6 +2611,8 @@ static void sharpenRows(const QImage &source, QImage &img, double amount)
 
 QImage VideoEffectProcessor::applySharpen(const QImage &input, double amount)
 {
+    if (!std::isfinite(amount))
+        return input;
     const bool rgba = input.format() == QImage::Format_RGBA8888;
     // 近傍は元画素を参照するので、入力は読み取り専用にして別の出力へ書く。
     const QImage source = rgba ? input : input.convertToFormat(QImage::Format_RGB888);
@@ -4357,6 +4359,21 @@ void VideoEffectProcessor::setLensDistortionEnabledForTesting(bool enabled)
     lensDistortionEnabled = enabled;
 }
 
+bool VideoEffectProcessor::isLensDistortionEnabledForTesting()
+{
+    return lensDistortionEnabled;
+}
+
+bool VideoEffectProcessor::isTransparentEdgeFillActive()
+{
+    return transparentEdgeFill;
+}
+
+void VideoEffectProcessor::recordLensDistortionInvocation()
+{
+    ++lensDistortionCalls;
+}
+
 void VideoEffectProcessor::resetLensDistortionInvocationCount()
 {
     lensDistortionCalls = 0;
@@ -4384,7 +4401,7 @@ QImage VideoEffectProcessor::applyLensDistortion(const QImage &input,
         || (k1 == 0.0 && k2 == 0.0 && scale == 1.0
             && centerX == 0.0 && centerY == 0.0))
         return input;
-    ++lensDistortionCalls;
+    recordLensDistortionInvocation();
     // US-1301: ARGB32 so the source alpha is resampled with RGB (same bilinear
     // weights). Outside the source: opaque black, or transparent for alpha media.
     // RGBA8888 は直接読み、出力の ARGB32 (little-endian で B,G,R,A) に合わせて byte を選ぶ。

@@ -5,11 +5,23 @@
 #include <QImage>
 #include <QString>
 #include <array>
-#include <functional>
 #include <memory>
 #include <vector>
 
+enum class VideoEffectType;
+
 namespace gpupipe {
+
+// Parameters follow VideoEffect. LensDistortion uses k1, k2, scale, centerX, centerY.
+struct GpuEffectOp {
+    VideoEffectType type{};
+    double param1 = 0, param2 = 0, param3 = 0;
+    double centerX = 0, centerY = 0;
+    bool transparentEdge = false;
+    bool carryAlpha = false; // Timeline only: maintain a separate alpha carrier.
+};
+
+bool canGpuApplyEffect(const QSize &size, const GpuEffectOp &op);
 
 enum class GpuBlendMode : int {
     Normal   = 0,
@@ -97,7 +109,7 @@ public:
                             double *gpuMsOut = nullptr, QString *errorOut = nullptr);
 
     // CPU の VideoEffectProcessor::applyGaussianBlur / applyBloom / applyGlow と同じ式の GPU 版 (8bit 出力の差は 2 以内)。
-    // 入力は RGBA8888 / ARGB32 / RGB32 / RGBX8888、最大 8192px。出力は CPU と同じ Format_ARGB32
+    // 入力は RGBA8888 / ARGB32 / RGB888 / RGB32 / RGBX8888、最大 8192px。出力は CPU と同じ Format_ARGB32
     // (非前乗算)。半径 / 強度が 0 以下の no-op は CPU と同じく入力をそのまま返す。
     // 不適格な入力・非有限のパラメータ・失敗時は null を返す。
     QImage applyGaussianBlur(const QImage &src, double radius,
@@ -122,19 +134,24 @@ public:
     QImage applyVignette(const QImage &src, double intensity, double radius,
                         double *gpuMsOut = nullptr, QString *errorOut = nullptr);
 
+    // ARGB32 effects. A chain returns the last active effect's format.
+    QImage applyRGBSplit(const QImage &src, double offsetX, double offsetY, double *gpuMsOut = nullptr,
+                         QString *errorOut = nullptr);
+    QImage applyFindEdges(const QImage &src, double intensity, double *gpuMsOut = nullptr,
+                          QString *errorOut = nullptr);
+    QImage applyLensDistortion(const QImage &src, double k1, double k2, double scale, double centerX,
+                               double centerY, bool transparentEdge = false, double *gpuMsOut = nullptr,
+                               QString *errorOut = nullptr);
+    QImage applyEffectChain(const QImage &src, const std::vector<GpuEffectOp> &ops,
+                            double *gpuMsOut = nullptr, QString *errorOut = nullptr);
+
 private:
     friend QImage tryGpuRunFullClipChain(const QImage &, const GpuClipChainParams &, double *);
-    friend QImage tryGpuApplyGaussianBlur(const QImage &, double, double *);
-    friend QImage tryGpuApplyBloom(const QImage &, double, double, double, double *);
-    friend QImage tryGpuApplyGlow(const QImage &, double, double, double, double *);
-    friend QImage tryGpuApplyBoxBlur(const QImage &, double, double *);
-    friend QImage tryGpuApplyMosaic(const QImage &, double, double *);
-    friend QImage tryGpuApplyRadialBlur(const QImage &, double, int, double *);
-    friend QImage tryGpuApplySharpen(const QImage &, double, double *);
-    friend QImage tryGpuApplyVignette(const QImage &, double, double, double *);
-    // 共有パイプラインで run を実行する (g_gpuMutex・遮断器・device removed の扱いは
+    friend QImage tryGpuApplyEffectChain(const QImage &, const std::vector<GpuEffectOp> &, double *);
+    // 共有パイプラインでエフェクトを実行する (g_gpuMutex・遮断器・device removed の扱いは
     // tryGpuRunFullClipChain と同じ)。入力の適格性は呼び出し側が先に確かめる。
-    static QImage runSharedEffect(const std::function<QImage(GpuShaderPipeline &)> &run);
+    static QImage runSharedEffect(const QImage &src, const std::vector<GpuEffectOp> &ops,
+                                  double *gpuMsOut);
     struct Impl;
     std::unique_ptr<Impl> m_impl;
     // Transient の失敗では m_impl を作り直すので、理由は Impl の外に持つ。
@@ -169,6 +186,12 @@ QImage tryGpuApplyMosaic(const QImage &src, double blockSize, double *gpuMsOut =
 QImage tryGpuApplyRadialBlur(const QImage &src, double amount, int mode, double *gpuMsOut = nullptr);
 QImage tryGpuApplySharpen(const QImage &src, double amount, double *gpuMsOut = nullptr);
 QImage tryGpuApplyVignette(const QImage &src, double intensity, double radius, double *gpuMsOut = nullptr);
+QImage tryGpuApplyRGBSplit(const QImage &src, double offsetX, double offsetY, double *gpuMsOut = nullptr);
+QImage tryGpuApplyFindEdges(const QImage &src, double intensity, double *gpuMsOut = nullptr);
+QImage tryGpuApplyLensDistortion(const QImage &src, double k1, double k2, double scale, double centerX,
+                                 double centerY, bool transparentEdge = false, double *gpuMsOut = nullptr);
+QImage tryGpuApplyEffectChain(const QImage &src, const std::vector<GpuEffectOp> &ops,
+                              double *gpuMsOut = nullptr);
 bool isGpuCircuitBroken();
 int gpuConsecutiveFailureCount();
 bool lastGpuCallHadTransientFailure();
