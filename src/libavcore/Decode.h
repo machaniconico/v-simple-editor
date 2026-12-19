@@ -7,8 +7,8 @@
 // header mirrors Probe.h/Concat.h style: pure C++/libav, ZERO Qt dependencies,
 // std::optional<std::string> errors, and internal RAII cleanup.
 //
-// MediaDecoder demuxes one input, opens the first video stream (required) and
-// optionally the first audio stream. nextVideoFrame()/nextAudioFrame() return
+// MediaDecoder demuxes one input and opens the first video and/or audio stream
+// according to DecodeOptions. nextVideoFrame()/nextAudioFrame() return
 // borrowed AVFrame pointers valid until the next call for the same stream,
 // seek(), open(), or destruction.
 //
@@ -20,6 +20,7 @@
 
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <optional>
 #include <string>
 #include <utility>
@@ -35,14 +36,30 @@ extern "C" {
 
 namespace libavcore {
 
+struct DecodeOptions {
+    int threadCount = 1;
+    int threadType = 0;
+    bool decodeAudio = true;
+    std::function<bool()> shouldCancel;
+    int maxConsecutiveErrors = 0; // Zero preserves fail-fast decoding.
+    // With decodeAudio=false, consume borrowed audio packets synchronously
+    // during nextVideoFrame(). Returning false aborts the demux pass.
+    std::function<bool(const AVPacket*)> audioPacketCallback;
+    bool allowHwDecode = false;
+    bool injectHwDecodeInitFailureForTest = false;
+    bool audioOnly = false; // Require audio and discard other streams.
+};
+
 struct VideoStreamProps {
     int width = 0;
     int height = 0;
     AVRational frameRate = {0, 1};
     AVPixelFormat pixelFormat = AV_PIX_FMT_NONE;
     AVRational timeBase = {0, 1};
+    int64_t startTime = AV_NOPTS_VALUE; // In stream timeBase units.
     int64_t durationUs = 0;
     std::string codecName;
+    double expectedFrames = 0; // Video stream only. Zero if unknown.
 };
 
 struct AudioStreamProps {
@@ -75,6 +92,13 @@ public:
     std::optional<std::string> open(const std::string& path,
                                     bool wantAudio = true);
 
+    std::optional<std::string> open(const std::string& path,
+                                    const DecodeOptions& opts);
+
+    const AVStream* audioStream() const;
+    // Switch packet delivery to decoded frames before the first video pull.
+    std::optional<std::string> setAudioFrameCallback(std::function<bool(const AVFrame*)> callback);
+
     bool hasVideo() const { return m_videoCtx != nullptr; }
     bool hasAudio() const { return m_audioCtx != nullptr; }
 
@@ -97,15 +121,22 @@ public:
     // target timestamp.
     std::optional<std::string> seek(double seconds);
 
+    bool usedHwDecode() const { return m_usedHwDecode; }
+    bool hwDecodeFallbackTriggered() const { return m_hwDecodeFallbackTriggered; }
     bool videoEnded() const { return m_videoEnded; }
+    bool videoFailed() const { return m_videoFailed; }
+    // Recovered video decode errors and fatal input errors since open/seek.
+    int64_t corruptPacketCount() const { return m_corruptPacketCount; }
+    bool readFailed() const { return m_readFailed; }
     bool audioEnded() const { return m_audioEnded; }
+    bool audioFailed() const { return m_audioFailed; }
 
 private:
     std::optional<std::string> openDecoderForStream(int streamIndex,
                                                     AVCodecContext** outCtx,
                                                     const char* label);
+    std::optional<std::string> openAudioDecoder();
     AVFrame* nextFrame(bool video);
-    bool sendPacketToDecoder(AVCodecContext* ctx, AVPacket* pkt, bool video);
     bool queuePacket(std::deque<AVPacket*>& queue, const AVPacket* pkt);
     void dispatchPacketToQueue(const AVPacket* pkt);
     void clearPacketQueue(std::deque<AVPacket*>& queue);
@@ -113,6 +144,16 @@ private:
     void resetProps();
     void releaseAll();
 
+    bool deliverAudio(const AVPacket* packet);
+    std::function<bool(const AVFrame*)> m_audioFrameCallback;
+    DecodeOptions m_options;
+    bool m_usedHwDecode = false;
+    bool m_hwDecodeFallbackTriggered = false;
+    std::deque<AVPacket*> m_hwStartupPackets;
+    bool m_videoFailed = false;
+    bool m_audioFailed = false;
+    int64_t m_corruptPacketCount = 0;
+    bool m_readFailed = false;
     AVFormatContext* m_format = nullptr;
     AVCodecContext* m_videoCtx = nullptr;
     AVCodecContext* m_audioCtx = nullptr;

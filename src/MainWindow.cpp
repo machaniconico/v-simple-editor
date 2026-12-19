@@ -209,6 +209,9 @@ double exporter_loudnessGainDb();
 #include "OtioExport.h"
 #include "EdlImport.h"
 #include "FcpxmlImport.h"
+#include "PremiereXmlExporter.h"
+#include "XmemlImport.h"
+#include "NativeNleImport.h"
 #include "UncProbe.h"
 #if __has_include("SmartEditDialog.h")
   #include "SmartEditDialog.h"
@@ -297,6 +300,8 @@ double exporter_loudnessGainDb();
   #define HAVE_SPECTRAL_EDIT_DIALOG 1
 #endif
 #include <QApplication>
+#include <QGuiApplication>
+#include <QScreen>
 #include <QMessageBox>
 #include <QMenu>
 #include <QVBoxLayout>
@@ -343,6 +348,7 @@ double exporter_loudnessGainDb();
 #include <array>
 #include <limits>
 #include "AudioMeterWidget.h"
+#include <QScrollBar>
 #include "AudioMixerDock.h"
 #include "SpectrumAnalyzerDock.h"
 #include "GradientStopBar.h"
@@ -543,7 +549,7 @@ static void importEdlIntoTimeline(QWidget *parent, Timeline *timeline, const QSt
 static void importFcpxmlIntoTimeline(QWidget *parent, Timeline *timeline, const QString &path)
 {
     if (!timeline || path.isEmpty()) return;
-    auto result = fcpx::xml::readFcpxml(path);
+    auto result = nativenle::readFcpxmlOrBundle(path);
     if (!result.error.isEmpty()) {
         QMessageBox::warning(parent, QStringLiteral("FCPXML 読み込み"), result.error);
         return;
@@ -562,6 +568,54 @@ static void importFcpxmlIntoTimeline(QWidget *parent, Timeline *timeline, const 
             + (probedUnc ? QStringLiteral("\n再リンク: %1 件").arg(relinked) : QString()), QMessageBox::Ok, parent);
     if (!warnings.isEmpty()) report.setDetailedText(warnings.join(QLatin1Char('\n')));
     report.exec();
+}
+
+static void importXmemlResultIntoTimeline(QWidget *parent, Timeline *timeline,
+                                          xmeml::ImportResult result, const QString &dialogTitle)
+{
+    if (!timeline) return;
+    if (!result.error.isEmpty()) {
+        QMessageBox::warning(parent, dialogTitle, result.error);
+        return;
+    }
+    QStringList warnings;
+    if (!xmeml::applyImport(*timeline, result, &warnings)) {
+        QMessageBox::warning(parent, dialogTitle, QStringLiteral("シーケンスを作成できません。"));
+        return;
+    }
+    timeline->refreshPlaybackSequence();
+    QMessageBox report(QMessageBox::Information, dialogTitle,
+        QStringLiteral("新規シーケンス「%1」に読み込みました。\n解決済み: %2 ファイル\nオフライン: %3 ファイル\nマーカー: %4 件\n追加シーケンス: %5 件\n警告: %6 件")
+            .arg(result.title)
+            .arg(result.resolvedFiles)
+            .arg(result.unresolvedFiles)
+            .arg(result.markers.size())
+            .arg(result.sequences.size())
+            .arg(warnings.size()),
+        QMessageBox::Ok, parent);
+    if (!warnings.isEmpty()) report.setDetailedText(warnings.join(QLatin1Char('\n')));
+    report.exec();
+}
+
+static void importXmemlIntoTimeline(QWidget *parent, Timeline *timeline, const QString &path)
+{
+    if (!timeline || path.isEmpty()) return;
+    importXmemlResultIntoTimeline(parent, timeline, xmeml::readXmeml(path),
+                                  QStringLiteral("Premiere / DaVinci XML (FCP7) 読み込み"));
+}
+
+static void importPrprojIntoTimeline(QWidget *parent, Timeline *timeline, const QString &path)
+{
+    if (!timeline || path.isEmpty()) return;
+    importXmemlResultIntoTimeline(parent, timeline, nativenle::readPrproj(path),
+                                  QStringLiteral("Premiere Pro プロジェクト (.prproj) 読み込み"));
+}
+
+static void importDrpIntoTimeline(QWidget *parent, Timeline *timeline, const QString &path)
+{
+    if (!timeline || path.isEmpty()) return;
+    importXmemlResultIntoTimeline(parent, timeline, nativenle::readDrp(path),
+                                  QStringLiteral("DaVinci Resolve プロジェクト (.drp) 読み込み"));
 }
 
 bool exportaudio::failAfterWriteForTest = false;
@@ -4657,10 +4711,9 @@ void MainWindow::setupUI()
     auto *lKey = new QShortcut(QKeySequence(Qt::Key_L), this);
     connect(lKey, &QShortcut::activated, m_player, &VideoPlayer::speedUp);
 
-    // Ctrl+Wheel zoom
-    connect(m_player, &VideoPlayer::playbackSpeedChanged, this, [this](double speed) {
-        statusBar()->showMessage(QString("Speed: %1x").arg(speed, 0, 'f', 1));
-    });
+    // 再生速度は左下の常設ボタンへ反映する (J/K/L・メニュー共通の経路)。
+    connect(m_player, &VideoPlayer::playbackSpeedChanged,
+            this, &MainWindow::updatePlaybackSpeedIndicator);
 
     m_player->setMinimumHeight(280); // lowered so the timeline can grow taller
     m_mainSplitter->setSizes({680, 320});
@@ -6047,6 +6100,36 @@ void MainWindow::setupMenuBar()
         statusBar()->showMessage(QStringLiteral("AAF をインポートしました: %1").arg(parsed.projectName), 5000);
     });
 
+    auto *importXmemlAct = insertMenu->addAction(QStringLiteral("Premiere / DaVinci XML (FCP7) をインポート (.xml)…"));
+    connect(importXmemlAct, &QAction::triggered, this, [this]() {
+        if (!m_timeline) return;
+        const QString path = QFileDialog::getOpenFileName(
+            this, QStringLiteral("Premiere / DaVinci XML (FCP7) をインポート"),
+            QString(), QStringLiteral("FCP7 / Premiere / DaVinci XML (*.xml);;All Files (*)"));
+        if (path.isEmpty()) return;
+        importXmemlIntoTimeline(this, m_timeline, path);
+    });
+
+    auto *importPrprojAct = insertMenu->addAction(QStringLiteral("Premiere Pro プロジェクトをインポート (.prproj)…"));
+    connect(importPrprojAct, &QAction::triggered, this, [this]() {
+        if (!m_timeline) return;
+        const QString path = QFileDialog::getOpenFileName(
+            this, QStringLiteral("Premiere Pro プロジェクト (.prproj) をインポート"),
+            QString(), QStringLiteral("Premiere Pro プロジェクト (*.prproj);;All Files (*)"));
+        if (path.isEmpty()) return;
+        importPrprojIntoTimeline(this, m_timeline, path);
+    });
+
+    auto *importDrpAct = insertMenu->addAction(QStringLiteral("DaVinci Resolve プロジェクトをインポート (.drp)…"));
+    connect(importDrpAct, &QAction::triggered, this, [this]() {
+        if (!m_timeline) return;
+        const QString path = QFileDialog::getOpenFileName(
+            this, QStringLiteral("DaVinci Resolve プロジェクト (.drp) をインポート"),
+            QString(), QStringLiteral("DaVinci Resolve プロジェクト (*.drp);;All Files (*)"));
+        if (path.isEmpty()) return;
+        importDrpIntoTimeline(this, m_timeline, path);
+    });
+
     auto *dupCheckAct = insertMenu->addAction(QStringLiteral("重複フレームを検出…"));
     connect(dupCheckAct, &QAction::triggered, this, [this]() {
         if (!m_timeline) return;
@@ -7072,6 +7155,46 @@ void MainWindow::setupMenuBar()
             this, &MainWindow::openDavinciExportDialog);
     m_menuHelpEntries.append({davinciExportAction,
         QStringLiteral("Final Cut Pro 7 XML 互換の DaVinci Resolve XML を書き出します。")});
+
+    auto *premiereExportAction = toolsMenu->addAction(
+        QStringLiteral("Premiere Pro XML 書き出し (フルタイムライン)…"));
+    premiereExportAction->setObjectName("action_premiere_timeline_export");
+    connect(premiereExportAction, &QAction::triggered, this, [this]() {
+        if (!m_timeline) return;
+        const QString projectName = m_projectConfig.name.isEmpty()
+            ? QStringLiteral("Untitled") : m_projectConfig.name;
+        const QString outPath = QFileDialog::getSaveFileName(
+            this, QStringLiteral("Premiere Pro XML (FCP7) を書き出し"),
+            QDir::homePath() + QDir::separator() + projectName + QStringLiteral(".xml"),
+            QStringLiteral("Premiere / FCP7 XML (*.xml);;All Files (*)"));
+        if (outPath.isEmpty()) return;
+        PremiereVideoInfo info;
+        info.width = qMax(1, m_projectConfig.width);
+        info.height = qMax(1, m_projectConfig.height);
+        info.fps = m_projectConfig.fps > 0 ? static_cast<double>(m_projectConfig.fps) : 30.0;
+        // The exported tracks are the active sequence's; a per-sequence
+        // resolution / fps override wins over the project defaults.
+        {
+            const QString activeId = m_timeline->activeSequenceId();
+            for (const TimelineSequence &seq : m_timeline->sequences()) {
+                if (seq.id == activeId && seq.hasCustomSettings()) {
+                    info.width = seq.width;
+                    info.height = seq.height;
+                    info.fps = seq.fps;
+                    break;
+                }
+            }
+        }
+        if (!PremiereXmlExporter::exportTimeline(*m_timeline, info, outPath, projectName)) {
+            QMessageBox::warning(this, QStringLiteral("Premiere Pro XML 書き出し"),
+                QStringLiteral("XML ファイルの書き出しに失敗しました。"));
+            return;
+        }
+        if (statusBar())
+            statusBar()->showMessage(QStringLiteral("Premiere Pro XML を書き出しました: %1").arg(outPath), 5000);
+    });
+    m_menuHelpEntries.append({premiereExportAction,
+        QStringLiteral("全ビデオ/オーディオトラック・リンク・速度・音量・トランジション・マーカーを Premiere / DaVinci 互換 FCP7 XML で書き出します。")});
 
     auto *fcpxmlExportAction = toolsMenu->addAction(
         QStringLiteral("FCPXML 書き出し(&X)…"));
@@ -8883,14 +9006,81 @@ void MainWindow::setupMenuBar()
     m_menuHelpEntries.append({scopesAction,
         QStringLiteral("映像の明るさや色の分布をグラフで確認するパネルを出し入れします。色調整の目安に。")});
 
-    // Audio Meters dock
-    m_audioMetersDock = new QDockWidget("Audio Meters", this);
+    // Audio Meters dock (default hidden so it doesn't pop up uninvited on startup;
+    // custom titlebar with clear drag grip + one-click Dock/Float & Peak Reset buttons)
+    m_audioMetersDock = new QDockWidget(QStringLiteral("Audio Meters"), this);
     m_audioMetersDock->setObjectName("AudioMetersDock");
+    m_audioMetersDock->setAllowedAreas(Qt::LeftDockWidgetArea | Qt::RightDockWidgetArea | Qt::BottomDockWidgetArea);
+    m_audioMetersDock->setFeatures(QDockWidget::DockWidgetClosable
+                                   | QDockWidget::DockWidgetMovable
+                                   | QDockWidget::DockWidgetFloatable);
+    m_audioMetersDock->setMinimumSize(140, 180);
+    {
+        auto *titleBar = new QWidget(m_audioMetersDock);
+        titleBar->setObjectName(QStringLiteral("audioMetersTitleBar"));
+        titleBar->setFixedHeight(28);
+        titleBar->setCursor(Qt::OpenHandCursor);
+        titleBar->setStyleSheet(QStringLiteral(
+            "QWidget#audioMetersTitleBar {"
+            "  background-color: #23272e;"
+            "  border-bottom: 1px solid #353b45;"
+            "}"
+            "QLabel { color: #d8dee9; font-size: 11px; font-weight: 600; background: transparent; }"
+            "QToolButton {"
+            "  background: transparent; color: #aeb7c4; border: none; border-radius: 3px;"
+            "  padding: 2px 5px; font-size: 12px;"
+            "}"
+            "QToolButton:hover { background-color: #343a46; color: #ffffff; }"));
+        auto *tbLayout = new QHBoxLayout(titleBar);
+        tbLayout->setContentsMargins(8, 0, 4, 0);
+        tbLayout->setSpacing(4);
+
+        auto *gripLabel = new QLabel(QStringLiteral("⋮⋮"), titleBar);
+        gripLabel->setToolTip(QStringLiteral("ドラッグして移動・ドッキング / ダブルクリックで切り離し切替"));
+        gripLabel->setStyleSheet(QStringLiteral("color: #7c8594; font-size: 12px; font-weight: 700;"));
+        tbLayout->addWidget(gripLabel);
+
+        auto *titleLabel = new QLabel(QStringLiteral("Audio Meters"), titleBar);
+        titleLabel->setToolTip(QStringLiteral("ドラッグして移動・ドッキング / ダブルクリックで切り離し切替"));
+        tbLayout->addWidget(titleLabel, 1);
+
+        auto *resetBtn = new QToolButton(titleBar);
+        resetBtn->setText(QStringLiteral("↺"));
+        resetBtn->setToolTip(QStringLiteral("全メーターのピークホールドをリセット"));
+        resetBtn->setCursor(Qt::ArrowCursor);
+        connect(resetBtn, &QToolButton::clicked, this, &MainWindow::onMeterRequestResetAllMeters);
+        tbLayout->addWidget(resetBtn);
+
+        auto *floatBtn = new QToolButton(titleBar);
+        floatBtn->setText(QStringLiteral("⧉"));
+        floatBtn->setToolTip(QStringLiteral("ウィンドウを切り離す / ドッキングする"));
+        floatBtn->setCursor(Qt::ArrowCursor);
+        connect(floatBtn, &QToolButton::clicked, this, [this]() {
+            if (m_audioMetersDock)
+                m_audioMetersDock->setFloating(!m_audioMetersDock->isFloating());
+        });
+        connect(m_audioMetersDock, &QDockWidget::topLevelChanged, floatBtn, [floatBtn](bool floating) {
+            floatBtn->setText(floating ? QStringLiteral("⤓") : QStringLiteral("⧉"));
+            floatBtn->setToolTip(floating
+                ? QStringLiteral("メイン画面へドッキングする")
+                : QStringLiteral("独立ウィンドウに切り離す"));
+        });
+        tbLayout->addWidget(floatBtn);
+
+        auto *closeBtn = new QToolButton(titleBar);
+        closeBtn->setText(QStringLiteral("×"));
+        closeBtn->setToolTip(QStringLiteral("Audio Meters を閉じる"));
+        closeBtn->setCursor(Qt::ArrowCursor);
+        connect(closeBtn, &QToolButton::clicked, m_audioMetersDock, &QDockWidget::close);
+        tbLayout->addWidget(closeBtn);
+
+        m_audioMetersDock->setTitleBarWidget(titleBar);
+    }
     addDockWidget(Qt::RightDockWidgetArea, m_audioMetersDock);
-    m_audioMetersDock->setVisible(true);
+    m_audioMetersDock->setVisible(false);
     auto *audioMetersAction = viewMenu->addAction("Audio Meters");
     audioMetersAction->setCheckable(true);
-    audioMetersAction->setChecked(true);
+    audioMetersAction->setChecked(false);
     connect(audioMetersAction, &QAction::toggled, m_audioMetersDock, &QDockWidget::setVisible);
     connect(m_audioMetersDock, &QDockWidget::visibilityChanged, audioMetersAction, &QAction::setChecked);
     m_menuHelpEntries.append({audioMetersAction,
@@ -11713,7 +11903,7 @@ void MainWindow::collectAudioState(ProjectData &data)
         data.autoDuck.attackMs = adParams.attackMs;
         data.autoDuck.releaseMs = adParams.releaseMs;
     }
-    data.audioMetersDockVisible = m_audioMetersDock ? m_audioMetersDock->isVisible() : true;
+    data.audioMetersDockVisible = m_audioMetersDock ? m_audioMetersDock->isVisible() : false;
 }
 
 void MainWindow::applyAudioState(const ProjectData &data)
@@ -14620,6 +14810,8 @@ void MainWindow::changeTheme()
     else if (selected == "Ocean")    type = ThemeType::Ocean;
 
     ThemeManager::instance().applyTheme(type, this);
+    if (m_player)
+        updatePlaybackSpeedIndicator(m_player->playbackSpeed());
     statusBar()->showMessage(QString("Theme: %1").arg(selected));
 }
 
@@ -19651,6 +19843,21 @@ void MainWindow::onImportHub()
                     importFcpxmlIntoTimeline(this, m_timeline, path);
                 });
 
+        connect(m_importHubDialog, &ImportHubDialog::xmemlImportRequested,
+                this, [this](const QString &path) {
+                    importXmemlIntoTimeline(this, m_timeline, path);
+                });
+
+        connect(m_importHubDialog, &ImportHubDialog::prprojImportRequested,
+                this, [this](const QString &path) {
+                    importPrprojIntoTimeline(this, m_timeline, path);
+                });
+
+        connect(m_importHubDialog, &ImportHubDialog::drpImportRequested,
+                this, [this](const QString &path) {
+                    importDrpIntoTimeline(this, m_timeline, path);
+                });
+
         connect(m_importHubDialog, &ImportHubDialog::edlImportRequested,
                 this, [this](const QString &path) {
                     importEdlIntoTimeline(this, m_timeline, path);
@@ -21457,8 +21664,65 @@ void MainWindow::exportToRemotion()
 
 // --- UI/UX improvements ---
 
+namespace {
+
+// 0.25x / 0.75x / 1.25x は 2 桁で正確に、1.0x / 2.0x は 1 桁で表示する。
+QString formatPlaybackSpeed(double speed)
+{
+    const int decimals = std::abs(speed * 10.0 - std::round(speed * 10.0)) > 1e-3 ? 2 : 1;
+    return QString::number(speed, 'f', decimals) + QLatin1Char('x');
+}
+
+// QMenu 内の QDoubleSpinBox は Enter がメニュー側へ抜けるため、ここで確定する。
+class PlaybackSpeedSpinBox : public QDoubleSpinBox
+{
+public:
+    using QDoubleSpinBox::QDoubleSpinBox;
+    std::function<void()> onCommit;
+
+protected:
+    void keyPressEvent(QKeyEvent *event) override
+    {
+        if (event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter) {
+            event->accept();
+            if (onCommit)
+                onCommit();
+            return;
+        }
+        QDoubleSpinBox::keyPressEvent(event);
+    }
+};
+
+} // namespace
+
 void MainWindow::setupStatusBarWidgets()
 {
+    // 左下の再生速度ボタン。QStatusBar の通常ウィジェット (insertWidget) は
+    // showMessage の表示中に隠されるため、先頭の permanent として置き、
+    // メッセージは伸縮ラベルへ写して左寄せを保つ。
+    m_statusSpeedButton = new QToolButton(this);
+    m_statusSpeedButton->setObjectName(QStringLiteral("StatusPlaybackSpeedButton"));
+    m_statusSpeedButton->setCursor(Qt::PointingHandCursor);
+    m_statusSpeedButton->setToolTip(QStringLiteral(
+        "再生速度をクリックして変更（J: 逆再生, K: 再生/一時停止, L: 再生/加速）\n"
+        "K や再生ボタンで再開すると 1.0x に戻ります"));
+    connect(m_statusSpeedButton, &QToolButton::clicked,
+            this, &MainWindow::showPlaybackSpeedMenu);
+    statusBar()->insertPermanentWidget(0, m_statusSpeedButton);
+    updatePlaybackSpeedIndicator(m_player ? m_player->playbackSpeed() : 1.0);
+
+    auto *message = new QLabel(this);
+    message->setObjectName(QStringLiteral("StatusMessageLabel"));
+    message->setTextFormat(Qt::PlainText);
+    // 長いメッセージでウィンドウの最小幅が広がらないようにする。
+    message->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    statusBar()->insertPermanentWidget(1, message, 1);
+    const auto mirrorMessage = [message](const QString &text) {
+        message->setText(QString(text).replace(QLatin1Char('\n'), QLatin1Char(' ')));
+    };
+    mirrorMessage(statusBar()->currentMessage());
+    connect(statusBar(), &QStatusBar::messageChanged, message, mirrorMessage);
+
     auto makeLabel = [this](const QString &text) {
         auto *label = new QLabel(text, this);
         label->setStyleSheet("QLabel { color: #888; padding: 0 8px; font-size: 11px; }");
@@ -21493,6 +21757,176 @@ void MainWindow::setupStatusBarWidgets()
         m_llmAssistantButton->setVisible(
             settings.value(QStringLiteral("llmAssistantButtonVisible"), true).toBool());
     }
+}
+
+void MainWindow::updatePlaybackSpeedIndicator(double speed)
+{
+    if (!m_statusSpeedButton)
+        return;
+
+    const bool reverse = speed < 0.0;
+    const bool normal = !reverse && qFuzzyCompare(speed, 1.0);
+    const bool light = ThemeManager::instance().currentTheme() == ThemeType::Light;
+
+    // 背景 / 文字 / 枠 / hover / pressed
+    QStringList colors;
+    if (reverse) {
+        colors = light
+            ? QStringList{"rgba(217,119,6,0.16)", "#8a4b00", "#c26a00",
+                          "rgba(217,119,6,0.28)", "rgba(217,119,6,0.40)"}
+            : QStringList{"rgba(245,158,11,0.22)", "#ffcf7a", "#d9870b",
+                          "rgba(245,158,11,0.34)", "rgba(245,158,11,0.46)"};
+    } else if (!normal) {
+        colors = light
+            ? QStringList{"rgba(47,111,235,0.14)", "#1c4fae", "#2f6feb",
+                          "rgba(47,111,235,0.24)", "rgba(47,111,235,0.36)"}
+            : QStringList{"rgba(47,111,235,0.30)", "#b3ceff", "#2f6feb",
+                          "rgba(47,111,235,0.44)", "rgba(47,111,235,0.58)"};
+    } else {
+        colors = light
+            ? QStringList{"rgba(0,0,0,0.05)", "#3a3a52", "transparent",
+                          "rgba(0,0,0,0.10)", "rgba(0,0,0,0.16)"}
+            : QStringList{"rgba(255,255,255,0.06)", "#c8d0dc", "transparent",
+                          "rgba(255,255,255,0.14)", "rgba(255,255,255,0.20)"};
+    }
+
+    const QString text = formatPlaybackSpeed(speed);
+    m_statusSpeedButton->setText(QStringLiteral("Speed: %1").arg(text));
+    m_statusSpeedButton->setAccessibleName(QStringLiteral("再生速度 %1").arg(text));
+    m_statusSpeedButton->setProperty("speedState",
+        reverse ? QStringLiteral("reverse")
+                : normal ? QStringLiteral("normal") : QStringLiteral("forward"));
+    // min-width で 1.0x と -16.0x の幅を揃え、レイアウトの揺れを防ぐ。
+    m_statusSpeedButton->setStyleSheet(QStringLiteral(
+        "QToolButton { background: %1; color: %2; border: 1px solid %3; border-radius: 4px;"
+        " padding: 1px 8px; margin: 0 6px; min-width: 82px; font-size: 11px; }"
+        "QToolButton:hover { background: %4; }"
+        "QToolButton:pressed { background: %5; }"
+        "QToolButton:focus { border-color: %6; }")
+        .arg(colors[0], colors[1], colors[2], colors[3], colors[4],
+             light ? QStringLiteral("#1c4fae") : QStringLiteral("#8ab4ff")));
+}
+
+void MainWindow::showPlaybackSpeedMenu()
+{
+    if (!m_player || !m_statusSpeedButton)
+        return;
+
+    // 閉じたメニューは次に開く時に破棄する (同時に存在するのは 1 つだけ)。
+    delete findChild<QMenu *>(QStringLiteral("PlaybackSpeedMenu"), Qt::FindDirectChildrenOnly);
+    auto *menu = new QMenu(this);
+    menu->setObjectName(QStringLiteral("PlaybackSpeedMenu"));
+
+    auto *group = new QActionGroup(menu);
+    QVector<QPair<QAction *, double>> presets;
+    const auto addPreset = [this, group, &presets](QMenu *target, double speed,
+                                                   const QString &suffix) {
+        const QString text = formatPlaybackSpeed(speed);
+        QAction *action = target->addAction(text + suffix);
+        action->setObjectName(QStringLiteral("PlaybackSpeedPreset_") + text);
+        action->setCheckable(true);
+        group->addAction(action);
+        connect(action, &QAction::triggered, this,
+                [this, speed]() {
+                    if (!m_player)
+                        return;
+                    m_player->setPlaybackSpeed(speed);
+                });
+        presets.append({action, speed});
+    };
+    for (double speed : {0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 4.0, 8.0, 16.0})
+        addPreset(menu, speed, speed == 1.0 ? QStringLiteral("（標準）") : QString());
+
+    menu->addSeparator();
+    QMenu *reverseMenu = menu->addMenu(QStringLiteral("逆再生"));
+    for (double speed : {-0.5, -1.0, -2.0, -4.0})
+        addPreset(reverseMenu, speed, QString());
+
+    menu->addSeparator();
+    auto *row = new QWidget(menu);
+    auto *layout = new QHBoxLayout(row);
+    layout->setContentsMargins(12, 4, 12, 6);
+    layout->setSpacing(8);
+    auto *label = new QLabel(row);
+    auto *spin = new PlaybackSpeedSpinBox(row);
+    spin->setObjectName(QStringLiteral("PlaybackSpeedCustomSpin"));
+    spin->setRange(0.25, 16.0);
+    spin->setSingleStep(0.25);
+    spin->setDecimals(2);
+    spin->setSuffix(QStringLiteral("x"));
+    spin->setAccessibleName(QStringLiteral("カスタム再生速度"));
+    spin->setToolTip(QStringLiteral("0.25x〜16.0x。Enter で適用"));
+    label->setBuddy(spin);
+    auto *apply = new QPushButton(QStringLiteral("適用"), row);
+    apply->setObjectName(QStringLiteral("PlaybackSpeedApplyButton"));
+    apply->setAutoDefault(false);
+    auto *reset = new QPushButton(QStringLiteral("1.0x"), row);
+    reset->setObjectName(QStringLiteral("PlaybackSpeedResetButton"));
+    reset->setToolTip(QStringLiteral("標準の速度 (1.0x) に戻す"));
+    reset->setAutoDefault(false);
+    layout->addWidget(label);
+    layout->addWidget(spin);
+    layout->addWidget(apply);
+    layout->addWidget(reset);
+    row->setFocusPolicy(Qt::StrongFocus);
+    row->setFocusProxy(spin);
+    auto *custom = new QWidgetAction(menu);
+    custom->setDefaultWidget(row);
+    menu->addAction(custom);
+
+    // 逆再生中のカスタム値は逆方向のまま適用する。
+    const auto applyCustom = [this, menu, spin]() {
+        if (!m_player)
+            return;
+        spin->interpretText();
+        const double sign = m_player->playbackSpeed() < 0.0 ? -1.0 : 1.0;
+        m_player->setPlaybackSpeed(sign * spin->value());
+        menu->close();
+    };
+    spin->onCommit = applyCustom;
+    connect(apply, &QPushButton::clicked, menu, applyCustom);
+    connect(reset, &QPushButton::clicked, menu, [this, menu]() {
+        if (!m_player)
+            return;
+        m_player->setPlaybackSpeed(1.0);
+        menu->close();
+    });
+
+    // 開いている間に速度が変わってもチェックと入力値を追従させる。
+    const auto sync = [presets, label, spin](double current) {
+        for (const auto &preset : presets)
+            preset.first->setChecked(std::abs(current - preset.second) < 1e-6);
+        label->setText(current < 0.0 ? QStringLiteral("カスタム（逆再生）:")
+                                     : QStringLiteral("カスタム:"));
+        spin->setValue(std::abs(current));
+    };
+    sync(m_player->playbackSpeed());
+    connect(m_player, &VideoPlayer::playbackSpeedChanged, menu, sync);
+
+    // ボタンはウィンドウ下端にあるので上向きに開く。
+    menu->ensurePolished();
+    const QPoint btnTopLeft = m_statusSpeedButton->mapToGlobal(QPoint(0, 0));
+    const QPoint btnBottomLeft =
+        m_statusSpeedButton->mapToGlobal(QPoint(0, m_statusSpeedButton->height()));
+    const QSize menuSize = menu->sizeHint();
+    int x = btnTopLeft.x();
+    int y = btnTopLeft.y() - menuSize.height();
+    // 縦積みモニタでも隣の画面へはみ出さないよう、ボタンのある画面内に収める。
+    // ウィンドウが画面をまたぐと screen() はウィンドウ側の画面を返すため、
+    // ボタン中心のある画面を優先し、取れない時だけ screen() に戻す。
+    const QPoint btnCenter =
+        m_statusSpeedButton->mapToGlobal(m_statusSpeedButton->rect().center());
+    const QScreen *scr = QGuiApplication::screenAt(btnCenter);
+    if (!scr)
+        scr = m_statusSpeedButton->screen();
+    if (scr) {
+        const QRect avail = scr->availableGeometry();
+        if (y < avail.top())
+            y = qMin(avail.bottom() - menuSize.height(), btnBottomLeft.y());
+        y = qMax(avail.top(), qMin(y, avail.bottom() - menuSize.height()));
+        x = qMax(avail.left(), qMin(x, avail.right() - menuSize.width()));
+    }
+    menu->popup(QPoint(x, y));
 }
 
 void MainWindow::openLlmAssistant()
@@ -21664,6 +22098,8 @@ void MainWindow::restoreWindowState()
     if (settings.contains("theme")) {
         auto themeType = (ThemeType)settings.value("theme").toInt();
         ThemeManager::instance().applyTheme(themeType, this);
+        if (m_player)
+            updatePlaybackSpeedIndicator(m_player->playbackSpeed());
     }
     if (m_historyDock) {
         QSettings uiSettings("VSimpleEditor", "UI");
@@ -21887,71 +22323,169 @@ void MainWindow::rebuildAudioMeters()
     const int n = m_timeline ? m_timeline->audioTrackCount() : 0;
 
     QWidget *container = new QWidget();
-    QHBoxLayout *layout = new QHBoxLayout(container);
-    layout->setContentsMargins(4, 4, 4, 4);
-    layout->setSpacing(4);
+    container->setStyleSheet(QStringLiteral(
+        "QWidget { background-color: #181b20; color: #c8d0dc; }"
+        "QFrame#meterStripCard {"
+        "  background-color: #1f232a; border: 1px solid #2d333d; border-radius: 4px;"
+        "}"
+        "QFrame#masterStripCard {"
+        "  background-color: #222630; border: 1px solid #3c4658; border-radius: 4px;"
+        "}"
+        "QScrollArea { background: transparent; border: none; }"));
+    QHBoxLayout *rootLayout = new QHBoxLayout(container);
+    rootLayout->setContentsMargins(6, 6, 6, 6);
+    rootLayout->setSpacing(6);
 
-    for (int i = 0; i < n; ++i) {
-        QVBoxLayout *trackLayout = new QVBoxLayout();
-        trackLayout->setSpacing(2);
+    // Reference dB scale column on the left. Labels are painted at the adjacent
+    // meter's own dB -> y positions (set below once the meters exist), so the
+    // scale matches the meters exactly, including the horizontal-scrollbar case.
+    auto *dbScale = new AudioMeterScaleWidget(container);
+    dbScale->setObjectName(QStringLiteral("audioMeterDbScale"));
+    rootLayout->addWidget(dbScale);
 
-        QLabel *label = new QLabel(QString("T%1").arg(i + 1));
-        label->setAlignment(Qt::AlignCenter);
-
-        AudioMeterWidget *meter = new AudioMeterWidget();
-        meter->setFixedWidth(20);
-        meter->setTrackIndex(i);
-
-        trackLayout->addWidget(label);
-        trackLayout->addWidget(meter);
-        layout->addLayout(trackLayout);
-
-        m_audioMeterWidgets.append(meter);
-
-        if (auto *mixer = m_player->audioMixer()) {
-            auto conn = connect(mixer, &AudioMixer::levelChanged, meter,
-                    [meter, i](int trackIdx, float pkL, float pkR, float rmsL, float rmsR) {
-                        if (trackIdx == i)
-                            meter->setLevels(pkL, pkR, rmsL, rmsR);
-                    });
-            m_meterConnections.append(conn);
+    auto formatPeakLabel = [](QLabel *lbl, float pkL, float pkR) {
+        if (!lbl) return;
+        const float pk = qMax(pkL, pkR);
+        if (pk <= 1e-4f) {
+            lbl->setText(QStringLiteral("-∞"));
+            lbl->setStyleSheet(QStringLiteral("font-size: 9px; color: #6e7685; background: transparent;"));
+            return;
         }
+        const float db = 20.0f * std::log10(pk);
+        if (db >= -0.5f) {
+            lbl->setText(QStringLiteral("CLIP"));
+            lbl->setStyleSheet(QStringLiteral("font-size: 9px; font-weight: 700; color: #ff5555; background: transparent;"));
+        } else {
+            lbl->setText(QString::number(db, 'f', 1));
+            lbl->setStyleSheet(db > -6.0f
+                ? QStringLiteral("font-size: 9px; font-weight: 600; color: #f2c94c; background: transparent;")
+                : QStringLiteral("font-size: 9px; color: #9aa4b2; background: transparent;"));
+        }
+    };
 
-        connect(meter, &AudioMeterWidget::requestEqPresetMenu,
-                this, &MainWindow::onMeterRequestEqPresetMenu);
-        connect(meter, &AudioMeterWidget::requestCompressorDialog,
-                this, &MainWindow::onMeterRequestCompressorDialog);
-        connect(meter, &AudioMeterWidget::requestAutoDuckDialog,
-                this, &MainWindow::onMeterRequestAutoDuckDialog);
-        connect(meter, &AudioMeterWidget::requestNormalize,
-                this, &MainWindow::onMeterRequestNormalize);
-    }
-
+    // Scrollable area for per-track meters so many tracks never blow up dock width
+    QScrollArea *meterScroll = nullptr;
     if (n > 0) {
-        QFrame *sep = new QFrame();
-        sep->setFrameShape(QFrame::VLine);
-        layout->addWidget(sep);
+        auto *scroll = new QScrollArea(container);
+        meterScroll = scroll;
+        // No frame (the style sheet already draws none), so the viewport starts at
+        // the scroll area's top and only the horizontal scrollbar trims its height.
+        scroll->setFrameShape(QFrame::NoFrame);
+        scroll->setWidgetResizable(true);
+        scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+        scroll->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        auto *tracksHolder = new QWidget();
+        auto *tracksLayout = new QHBoxLayout(tracksHolder);
+        tracksLayout->setContentsMargins(0, 0, 0, 0);
+        tracksLayout->setSpacing(4);
+
+        for (int i = 0; i < n; ++i) {
+            auto *card = new QFrame(tracksHolder);
+            card->setObjectName(QStringLiteral("meterStripCard"));
+            auto *trackLayout = new QVBoxLayout(card);
+            trackLayout->setContentsMargins(4, 4, 4, 4);
+            trackLayout->setSpacing(3);
+
+            QLabel *label = new QLabel(QStringLiteral("A%1").arg(i + 1), card);
+            label->setAlignment(Qt::AlignCenter);
+            label->setStyleSheet(QStringLiteral("font-size: 10px; font-weight: 600; color: #b8c2d0; background: transparent;"));
+
+            AudioMeterWidget *meter = new AudioMeterWidget(card);
+            meter->setFixedWidth(24);
+            meter->setTrackIndex(i);
+
+            QLabel *peakLbl = new QLabel(QStringLiteral("-∞"), card);
+            peakLbl->setAlignment(Qt::AlignCenter);
+            peakLbl->setStyleSheet(QStringLiteral("font-size: 9px; color: #6e7685; background: transparent;"));
+
+            trackLayout->addWidget(label);
+            trackLayout->addWidget(meter, 1, Qt::AlignHCenter);
+            trackLayout->addWidget(peakLbl);
+            tracksLayout->addWidget(card);
+
+            m_audioMeterWidgets.append(meter);
+
+            if (auto *mixer = m_player->audioMixer()) {
+                auto conn = connect(mixer, &AudioMixer::levelChanged, meter,
+                        [meter, peakLbl, i, formatPeakLabel](int trackIdx, float pkL, float pkR, float rmsL, float rmsR) {
+                            if (trackIdx == i) {
+                                meter->setLevels(pkL, pkR, rmsL, rmsR);
+                                formatPeakLabel(peakLbl, pkL, pkR);
+                            }
+                        });
+                m_meterConnections.append(conn);
+            }
+
+            connect(meter, &AudioMeterWidget::requestEqPresetMenu,
+                    this, &MainWindow::onMeterRequestEqPresetMenu);
+            connect(meter, &AudioMeterWidget::requestCompressorDialog,
+                    this, &MainWindow::onMeterRequestCompressorDialog);
+            connect(meter, &AudioMeterWidget::requestAutoDuckDialog,
+                    this, &MainWindow::onMeterRequestAutoDuckDialog);
+            connect(meter, &AudioMeterWidget::requestNormalize,
+                    this, &MainWindow::onMeterRequestNormalize);
+        }
+        tracksLayout->addStretch(1);
+        scroll->setWidget(tracksHolder);
+        rootLayout->addWidget(scroll, 1);
     }
 
-    // Master meter
-    QVBoxLayout *masterLayout = new QVBoxLayout();
-    masterLayout->setSpacing(2);
+    // Master meter card (always pinned on the right)
+    auto *masterCard = new QFrame(container);
+    masterCard->setObjectName(QStringLiteral("masterStripCard"));
+    QVBoxLayout *masterLayout = new QVBoxLayout(masterCard);
+    masterLayout->setContentsMargins(6, 4, 6, 4);
+    masterLayout->setSpacing(3);
 
-    QLabel *masterLabel = new QLabel("Master");
+    QLabel *masterLabel = new QLabel(QStringLiteral("MST"), masterCard);
     masterLabel->setAlignment(Qt::AlignCenter);
+    masterLabel->setStyleSheet(QStringLiteral("font-size: 10px; font-weight: 700; color: #6ec1ff; background: transparent;"));
 
-    AudioMeterWidget *masterMeter = new AudioMeterWidget();
-    masterMeter->setFixedWidth(20);
+    AudioMeterWidget *masterMeter = new AudioMeterWidget(masterCard);
+    masterMeter->setFixedWidth(28);
+
+    QLabel *masterPeakLbl = new QLabel(QStringLiteral("-∞"), masterCard);
+    masterPeakLbl->setAlignment(Qt::AlignCenter);
+    masterPeakLbl->setStyleSheet(QStringLiteral("font-size: 9px; color: #6e7685; background: transparent;"));
 
     masterLayout->addWidget(masterLabel);
-    masterLayout->addWidget(masterMeter);
-    layout->addLayout(masterLayout);
+    masterLayout->addWidget(masterMeter, 1, Qt::AlignHCenter);
+    masterLayout->addWidget(masterPeakLbl);
+
+    // Keep the master strip on the same vertical pixel range as the track
+    // strips: when the track area's horizontal scrollbar appears it takes that
+    // height from the viewport, so reserve the same height under the master.
+    auto *masterCol = new QVBoxLayout();
+    masterCol->setContentsMargins(0, 0, 0, 0);
+    masterCol->setSpacing(0);
+    masterCol->addWidget(masterCard, 1);
+    auto *masterScrollbarPad = new QWidget(container);
+    masterScrollbarPad->setObjectName(QStringLiteral("masterMeterScrollbarPad"));
+    masterScrollbarPad->setFixedHeight(0);
+    masterCol->addWidget(masterScrollbarPad);
+    rootLayout->addLayout(masterCol);
+    if (meterScroll) {
+        QScrollBar *hbar = meterScroll->horizontalScrollBar();
+        // With ScrollBarAsNeeded, QAbstractScrollArea shows the bar exactly when its
+        // range is non-empty and lays it out at its sizeHint height.
+        auto syncPad = [masterScrollbarPad, hbar](int min, int max) {
+            masterScrollbarPad->setFixedHeight(max > min ? hbar->sizeHint().height() : 0);
+        };
+        connect(hbar, &QScrollBar::rangeChanged, masterScrollbarPad, syncPad);
+        syncPad(hbar->minimum(), hbar->maximum());
+    }
 
     m_masterMeter = masterMeter;
+    // The scale sits beside the track strips; with no tracks the master is its neighbour.
+    dbScale->setReferenceMeter(m_audioMeterWidgets.isEmpty()
+        ? masterMeter : m_audioMeterWidgets.first());
 
     if (auto *mixer = m_player->audioMixer()) {
         auto conn = connect(mixer, &AudioMixer::masterLevelChanged, masterMeter,
-                &AudioMeterWidget::setLevels);
+                [masterMeter, masterPeakLbl, formatPeakLabel](float pkL, float pkR, float rmsL, float rmsR) {
+                    masterMeter->setLevels(pkL, pkR, rmsL, rmsR);
+                    formatPeakLabel(masterPeakLbl, pkL, pkR);
+                });
         m_meterConnections.append(conn);
     }
 
@@ -21961,8 +22495,6 @@ void MainWindow::rebuildAudioMeters()
             this, &MainWindow::onMeterRequestNormalizeAll);
     connect(masterMeter, &AudioMeterWidget::requestResetAllMeters,
             this, &MainWindow::onMeterRequestResetAllMeters);
-
-    layout->addStretch();
 
     QWidget *oldWidget = m_audioMetersDock->widget();
     m_audioMetersDock->setWidget(container);

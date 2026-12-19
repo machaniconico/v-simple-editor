@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QHash>
 #include <QImage>
 #include <QMutex>
 #include <QString>
@@ -113,6 +114,9 @@ private:
         qint64 bytes = 0;
     };
 
+    using FrameIter = std::list<FrameEntry>::iterator;
+    using FrameIndexList = std::list<FrameIter>;
+
     struct DecoderSession;
 
     static FileFingerprint probeFingerprint(const QString &filePath);
@@ -128,6 +132,11 @@ private:
                           QImage &outImage);
     void insertFrameCache(FrameEntry entry);
     void evictFramesToFitLocked(qint64 neededBytes);
+    // Removes the frame at indexIt from m_lruFrames and from indexList (which must be
+    // m_framesByFile[that frame's filePath]) and subtracts its bytes. Does not drop an
+    // emptied hash key. Caller must hold m_cacheMutex. Returns the next index iterator.
+    FrameIndexList::iterator eraseFrameLocked(FrameIndexList &indexList,
+                                              FrameIndexList::iterator indexIt);
 
     std::unique_ptr<DecoderSession> checkoutSession(const QString &filePath,
                                                     const FileFingerprint &fp,
@@ -157,6 +166,10 @@ private:
     qint64 m_currentBytes = 0;
     // LRU order: front = least-recently-used, back = most-recently-used.
     std::list<FrameEntry> m_lruFrames;
+    // P1-7: filePath 別インデックス。各リストは m_lruFrames のうち同じ filePath の
+    // 要素を指すイテレータを、m_lruFrames と同じ相対順 (front = LRU) で保持する。
+    // m_cacheMutex で保護し、挿入・昇格・eviction・clear の全経路で整合させる。
+    QHash<QString, FrameIndexList> m_framesByFile;
 
     mutable QMutex m_poolMutex;
     int m_maxPooledSessions = kDefaultMaxPooledSessions;

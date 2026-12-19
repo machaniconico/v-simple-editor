@@ -1,7 +1,11 @@
 #include "GpuShaderPipeline.h"
 #include "../LutImporter.h"
 
+#include <QCache>
+#include <QDateTime>
+#include <QDir>
 #include <QElapsedTimer>
+#include <QFile>
 #include <QFileInfo>
 #include <QMutex>
 #include <QSettings>
@@ -10,6 +14,8 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
+#include <new>
 
 #ifdef Q_OS_WIN
 #ifndef NOMINMAX
@@ -18,6 +24,7 @@
 #include <d3d11.h>
 #include <d3dcompiler.h>
 #include <dxgi.h>
+#include <windows.h>
 #include <wrl/client.h>
 using Microsoft::WRL::ComPtr;
 #endif
@@ -202,7 +209,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
     rgb = pow(max(rgb, 0.0), 1.0 / gammaV);
 
     // 3D LUT hardware trilinear interpolation
-    if (lutEnabled != 0 && lutIntensity > 1e-6 && lutGridSize >= 2.0) {
+    if (lutEnabled != 0 && lutIntensity > 0.0 && lutGridSize >= 2.0) {
         float scale = (lutGridSize - 1.0) / lutGridSize;
         float offset = 0.5 / lutGridSize;
         float3 uvw = saturate(rgb) * scale + offset;
@@ -336,6 +343,221 @@ void main(uint3 tid : SV_DispatchThreadID) {
 }
 )";
 
+// ── GaussianBlur / Bloom (VideoEffectProcessor::applyGaussianBlur / applyBloom の GPU 版) ──
+// 値の尺度は CPU と同じ 0..255 (前乗算 RGB と alpha)。中間は R32G32B32A32_FLOAT の 2 枚を往復する。
+// RGBA16F (仮数 10bit) だと横パスの前乗算和が相対 2^-11 で丸まり、縦パス後の unpremultiply
+// (rgb * 255 / a) で分子・分母の誤差が重なって 255 付近で約 0.25 LSB ずれる。CPU 側は誤差拡散で
+// 最大 1 LSB 動くので、合計で maxDiff <= 2 の余裕が無くなる。fp32 なら誤差は 1e-3 LSB 未満。
+constexpr int kMaxGaussTaps = 304; // sigma <= 50 -> kernelRadius <= 150 -> 301 タップ (4 の倍数に切り上げ)
+
+struct alignas(16) GaussCB {
+    uint32_t width;
+    uint32_t height;
+    int32_t kernelRadius;
+    uint32_t pad0;
+    float weights[kMaxGaussTaps]; // HLSL 側は float4 weights[kMaxGaussTaps / 4]
+};
+static_assert(sizeof(GaussCB) % 16 == 0, "GaussCB must be 16-byte aligned");
+static_assert(kMaxGaussTaps % 4 == 0 && kMaxGaussTaps >= 2 * 150 + 1, "GaussCB tap capacity");
+
+struct alignas(16) BloomCB {
+    uint32_t width;
+    uint32_t height;
+    uint32_t tieK;       // round(threshold * 10000)
+    uint32_t horizontal; // 箱ぼかしの向き
+    int32_t radius;
+    float intensity;
+    float pad[2];
+};
+static_assert(sizeof(BloomCB) % 16 == 0, "BloomCB must be 16-byte aligned");
+
+// K = 2126 r + 7152 g + 722 b が tieK と等しい画素の判定表。(r, g) を決めると b は 1 つに決まるので
+// 65536 bit (index = r * 256 + g) で足りる。
+struct alignas(16) BloomTieCB {
+    uint32_t bits[2048];
+};
+static_assert(sizeof(BloomTieCB) % 16 == 0, "BloomTieCB must be 16-byte aligned");
+
+// 横パス: RGBA8 を 0..255 の整数に戻して前乗算 (r * a / 255, a) し、端クランプで畳み込む。
+constexpr const char *kGaussHComputeHlsl = R"(
+cbuffer GaussCB : register(b0) {
+    uint width;
+    uint height;
+    int kernelRadius;
+    uint pad0;
+    float4 weights[76];
+};
+
+Texture2D<float4> srcTex : register(t0);
+RWTexture2D<float4> dstTex : register(u0);
+
+float tapWeight(int k) {
+    float4 w4 = weights[k >> 2];
+    int j = k & 3;
+    return j == 0 ? w4.x : (j == 1 ? w4.y : (j == 2 ? w4.z : w4.w));
+}
+
+[numthreads(16, 16, 1)]
+void main(uint3 tid : SV_DispatchThreadID) {
+    if (tid.x >= width || tid.y >= height)
+        return;
+    int taps = kernelRadius * 2 + 1;
+    float4 acc = float4(0.0, 0.0, 0.0, 0.0);
+    for (int k = 0; k < taps; ++k) {
+        int sx = clamp(int(tid.x) - kernelRadius + k, 0, int(width) - 1);
+        float4 c = round(srcTex.Load(int3(sx, tid.y, 0)) * 255.0);
+        float4 prem = float4(c.rgb * (c.a / 255.0), c.a);
+        acc += prem * tapWeight(k);
+    }
+    dstTex[tid.xy] = acc;
+}
+)";
+
+// 縦パス: 端クランプで畳み込み、a <= 0 は (0,0,0,0)、それ以外は rgb * 255 / a と a を四捨五入する。
+// CPU は誤差拡散で量子化するが、各画素の差は 1 LSB 以内に収まる。
+constexpr const char *kGaussVComputeHlsl = R"(
+cbuffer GaussCB : register(b0) {
+    uint width;
+    uint height;
+    int kernelRadius;
+    uint pad0;
+    float4 weights[76];
+};
+
+Texture2D<float4> srcTex : register(t0);
+RWTexture2D<unorm float4> dstTex : register(u0);
+
+float tapWeight(int k) {
+    float4 w4 = weights[k >> 2];
+    int j = k & 3;
+    return j == 0 ? w4.x : (j == 1 ? w4.y : (j == 2 ? w4.z : w4.w));
+}
+
+[numthreads(16, 16, 1)]
+void main(uint3 tid : SV_DispatchThreadID) {
+    if (tid.x >= width || tid.y >= height)
+        return;
+    int taps = kernelRadius * 2 + 1;
+    float4 acc = float4(0.0, 0.0, 0.0, 0.0);
+    for (int k = 0; k < taps; ++k) {
+        int sy = clamp(int(tid.y) - kernelRadius + k, 0, int(height) - 1);
+        acc += srcTex.Load(int3(tid.x, sy, 0)) * tapWeight(k);
+    }
+    float4 o = float4(0.0, 0.0, 0.0, 0.0);
+    if (acc.a > 0.0) {
+        float inv = 255.0 / acc.a;
+        float3 rgb = clamp(floor(acc.rgb * inv + 0.5), 0.0, 255.0);
+        float a = clamp(floor(acc.a + 0.5), 0.0, 255.0);
+        o = float4(rgb, a) / 255.0;
+    }
+    dstTex[tid.xy] = o;
+}
+)";
+
+// 明部抽出: a > 0 かつ luma709 > threshold の画素だけ (r, g, b) * a / 255 を残す (alpha は使わない)。
+// luma709 > t は整数 K = 2126 r + 7152 g + 722 b と tieK = round(t * 10000) で判定する
+// (K != tieK なら |K - t * 10000| >= 0.5 なので double の丸めで向きが変わらない)。
+// K == tieK の画素だけは CPU の double 計算の結果をホストで表にしたものを引く。
+constexpr const char *kBloomBrightComputeHlsl = R"(
+cbuffer BloomCB : register(b0) {
+    uint width;
+    uint height;
+    uint tieK;
+    uint horizontal;
+    int radius;
+    float intensity;
+    float2 pad;
+};
+cbuffer BloomTieCB : register(b1) {
+    uint4 tieBits[512];
+};
+
+Texture2D<float4> srcTex : register(t0);
+RWTexture2D<float4> dstTex : register(u0);
+
+[numthreads(16, 16, 1)]
+void main(uint3 tid : SV_DispatchThreadID) {
+    if (tid.x >= width || tid.y >= height)
+        return;
+    uint4 c = uint4(round(srcTex.Load(int3(tid.xy, 0)) * 255.0));
+    float4 o = float4(0.0, 0.0, 0.0, 0.0);
+    if (c.a > 0u) {
+        uint K = 2126u * c.r + 7152u * c.g + 722u * c.b;
+        bool bright = K > tieK;
+        if (K == tieK) {
+            uint idx = c.r * 256u + c.g;
+            uint word = idx >> 5;
+            uint4 w4 = tieBits[word >> 2];
+            uint j = word & 3u;
+            uint bits = j == 0u ? w4.x : (j == 1u ? w4.y : (j == 2u ? w4.z : w4.w));
+            bright = ((bits >> (idx & 31u)) & 1u) != 0u;
+        }
+        if (bright) {
+            float aw = float(c.a) / 255.0;
+            o = float4(float3(c.rgb) * aw, 0.0);
+        }
+    }
+    dstTex[tid.xy] = o;
+}
+)";
+
+// 箱ぼかし 1 方向 (boxBlurRgbBufferInPlace と同じく端クランプ・和 / (2r+1))。
+constexpr const char *kBoxBlurComputeHlsl = R"(
+cbuffer BloomCB : register(b0) {
+    uint width;
+    uint height;
+    uint tieK;
+    uint horizontal;
+    int radius;
+    float intensity;
+    float2 pad;
+};
+
+Texture2D<float4> srcTex : register(t0);
+RWTexture2D<float4> dstTex : register(u0);
+
+[numthreads(16, 16, 1)]
+void main(uint3 tid : SV_DispatchThreadID) {
+    if (tid.x >= width || tid.y >= height)
+        return;
+    float3 acc = float3(0.0, 0.0, 0.0);
+    for (int k = -radius; k <= radius; ++k) {
+        int sx = horizontal != 0u ? clamp(int(tid.x) + k, 0, int(width) - 1) : int(tid.x);
+        int sy = horizontal != 0u ? int(tid.y) : clamp(int(tid.y) + k, 0, int(height) - 1);
+        acc += srcTex.Load(int3(sx, sy, 0)).rgb;
+    }
+    dstTex[tid.xy] = float4(acc / float(radius * 2 + 1), 0.0);
+}
+)";
+
+// screen 合成: out = 255 - (255 - src) * (255 - clamp(bloom * intensity, 0, 255)) / 255、alpha は src。
+constexpr const char *kBloomCompositeComputeHlsl = R"(
+cbuffer BloomCB : register(b0) {
+    uint width;
+    uint height;
+    uint tieK;
+    uint horizontal;
+    int radius;
+    float intensity;
+    float2 pad;
+};
+
+Texture2D<float4> srcTex : register(t0);
+Texture2D<float4> bloomTex : register(t1);
+RWTexture2D<unorm float4> dstTex : register(u0);
+
+[numthreads(16, 16, 1)]
+void main(uint3 tid : SV_DispatchThreadID) {
+    if (tid.x >= width || tid.y >= height)
+        return;
+    float4 s = round(srcTex.Load(int3(tid.xy, 0)) * 255.0);
+    float3 b = clamp(bloomTex.Load(int3(tid.xy, 0)).rgb * intensity, 0.0, 255.0);
+    float3 v = 255.0 - (255.0 - s.rgb) * (255.0 - b) / 255.0;
+    float3 q = clamp(floor(v + 0.5), 0.0, 255.0);
+    dstTex[tid.xy] = float4(q, s.a) / 255.0;
+}
+)";
+
 void computeWbMultipliers(double tempK, double tint, float &wbR, float &wbG, float &wbB)
 {
     const double clampedK = std::clamp(tempK, 2000.0, 12000.0);
@@ -385,7 +607,78 @@ bool compileComputeShader(ID3D11Device *dev, const char *hlsl, ComPtr<ID3D11Comp
 } // namespace
 #endif
 
+namespace {
+bool supportedImageSize(const QImage &src)
+{
+    return !src.isNull() && src.width() > 0 && src.height() > 0
+        && src.width() <= 8192 && src.height() <= 8192;
+}
+
+bool supportedImage(const QImage &src)
+{
+    return supportedImageSize(src) && src.depth() <= 32;
+}
+
+// The explicit grade APIs produce RGBA8888, including for 16-bit PNG/DNG inputs.
+bool supportedGradeImage(const QImage &src)
+{
+    return supportedImageSize(src) && (src.depth() <= 32
+        || src.format() == QImage::Format_RGBX64
+        || src.format() == QImage::Format_RGBA64
+        || src.format() == QImage::Format_RGBA64_Premultiplied);
+}
+
+// GaussianBlur / Bloom は 8bit 4ch (非前乗算) だけを受ける。前乗算・16bit・パレット等は CPU に任せる。
+bool supportedEffectImage(const QImage &src)
+{
+    if (!supportedImage(src))
+        return false;
+    switch (src.format()) {
+    case QImage::Format_RGBA8888:
+    case QImage::Format_ARGB32:
+    case QImage::Format_RGB32:
+    case QImage::Format_RGBX8888:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// GPU GaussianBlur の下限 sigma。これ未満は float32 のカーネル重みがアンダーフローして 0 になり、
+// 不透明画素の隣の透明画素で CPU (double) が残す rgb が GPU では (0,0,0,0) に落ちる。
+// 決定的な辞退として CPU に任せる (遮断器には数えない)。
+constexpr double kMinGpuGaussSigma = 0.5;
+
+bool bloomParamsFinite(double threshold, double radius, double intensity)
+{
+    return std::isfinite(threshold) && std::isfinite(radius) && std::isfinite(intensity);
+}
+
+struct PreparedLut {
+    QString key;
+    int gridSize = 0;
+    QVector<float> rgba;
+};
+
+struct PreparedClip {
+    QImage rgba;
+    GpuGradeParams grade;
+    GpuFxParams fx;
+    bool gradeActive = false;
+    bool fxActive = false;
+    PreparedLut lut;
+
+    bool identity() const { return !gradeActive && !fxActive; }
+};
+} // namespace
+
 struct GpuShaderPipeline::Impl {
+    QImage runPrepared(const PreparedClip &clip, double *gpuMsOut, QString *errorOut);
+    // rgba は Format_RGBA8888。sigma は (0, 50]、blurRadius は 0..80、intensity は (0, 2]。
+    QImage runGaussianBlur(const QImage &rgba, double sigma, double *gpuMsOut, QString *errorOut);
+    QImage runBloom(const QImage &rgba, double threshold, int blurRadius, double intensity,
+                    double *gpuMsOut, QString *errorOut);
+
     bool initialized = false;
     bool isWarp = false;
     QString adapterName;
@@ -403,7 +696,7 @@ struct GpuShaderPipeline::Impl {
     ComPtr<ID3D11Buffer> blur1DCB;
     ComPtr<ID3D11Buffer> fxPostCB;
     ComPtr<ID3D11SamplerState> lutSampler;
-    ComPtr<ID3D11Texture3D> lutTex;
+    QCache<QString, ComPtr<ID3D11ShaderResourceView>> uploadedLuts{8};
     ComPtr<ID3D11ShaderResourceView> lutSrv;
 
     // Reusable staging & scratch textures to prevent per-frame D3D11 deferred-free spikes
@@ -417,6 +710,7 @@ struct GpuShaderPipeline::Impl {
     mutable QSize cachedAuxSize;
     mutable ComPtr<ID3D11Texture2D> cachedTopTex;
     mutable ComPtr<ID3D11ShaderResourceView> cachedTopSrv;
+    mutable ComPtr<ID3D11UnorderedAccessView> cachedTopUav;
     mutable ComPtr<ID3D11Texture2D> cachedMidHTex;
     mutable ComPtr<ID3D11ShaderResourceView> cachedMidHSrv;
     mutable ComPtr<ID3D11UnorderedAccessView> cachedMidHUav;
@@ -424,10 +718,101 @@ struct GpuShaderPipeline::Impl {
     mutable ComPtr<ID3D11ShaderResourceView> cachedBlurSrv;
     mutable ComPtr<ID3D11UnorderedAccessView> cachedBlurUav;
 
+    ComPtr<ID3D11ComputeShader> gaussHCS;
+    ComPtr<ID3D11ComputeShader> gaussVCS;
+    ComPtr<ID3D11ComputeShader> bloomBrightCS;
+    ComPtr<ID3D11ComputeShader> boxBlurCS;
+    ComPtr<ID3D11ComputeShader> bloomCompositeCS;
+    ComPtr<ID3D11Buffer> gaussCB;
+    ComPtr<ID3D11Buffer> bloomCB;
+    ComPtr<ID3D11Buffer> bloomTieCB;
+    // GaussianBlur / Bloom の中間ピンポン (R32G32B32A32_FLOAT、サイズ別に遅延確保)。
+    // 他のキャッシュと同じく、サイズ変更時に作り直し、パイプライン破棄 (discardPipeline) で解放する。
+    mutable QSize cachedFloatSize;
+    mutable ComPtr<ID3D11Texture2D> cachedFloatATex;
+    mutable ComPtr<ID3D11ShaderResourceView> cachedFloatASrv;
+    mutable ComPtr<ID3D11UnorderedAccessView> cachedFloatAUav;
+    mutable ComPtr<ID3D11Texture2D> cachedFloatBTex;
+    mutable ComPtr<ID3D11ShaderResourceView> cachedFloatBSrv;
+    mutable ComPtr<ID3D11UnorderedAccessView> cachedFloatBUav;
+
+    bool createEffectShaders()
+    {
+        if (!compileComputeShader(device.Get(), kGaussHComputeHlsl, gaussHCS, nullptr)
+            || !compileComputeShader(device.Get(), kGaussVComputeHlsl, gaussVCS, nullptr)
+            || !compileComputeShader(device.Get(), kBloomBrightComputeHlsl, bloomBrightCS, nullptr)
+            || !compileComputeShader(device.Get(), kBoxBlurComputeHlsl, boxBlurCS, nullptr)
+            || !compileComputeShader(device.Get(), kBloomCompositeComputeHlsl, bloomCompositeCS, nullptr))
+            return false;
+        D3D11_BUFFER_DESC cbDesc{};
+        cbDesc.Usage = D3D11_USAGE_DEFAULT;
+        cbDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        cbDesc.ByteWidth = sizeof(GaussCB);
+        if (FAILED(device->CreateBuffer(&cbDesc, nullptr, gaussCB.GetAddressOf())))
+            return false;
+        cbDesc.ByteWidth = sizeof(BloomCB);
+        if (FAILED(device->CreateBuffer(&cbDesc, nullptr, bloomCB.GetAddressOf())))
+            return false;
+        cbDesc.ByteWidth = sizeof(BloomTieCB);
+        return SUCCEEDED(device->CreateBuffer(&cbDesc, nullptr, bloomTieCB.GetAddressOf()));
+    }
+
+    bool createFloatTexture2D(int w, int h, ComPtr<ID3D11Texture2D> &tex,
+                              ComPtr<ID3D11ShaderResourceView> &srv,
+                              ComPtr<ID3D11UnorderedAccessView> &uav) const
+    {
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = static_cast<UINT>(w);
+        desc.Height = static_cast<UINT>(h);
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
+        return SUCCEEDED(device->CreateTexture2D(&desc, nullptr, tex.GetAddressOf()))
+            && SUCCEEDED(device->CreateShaderResourceView(tex.Get(), nullptr, srv.GetAddressOf()))
+            && SUCCEEDED(device->CreateUnorderedAccessView(tex.Get(), nullptr, uav.GetAddressOf()));
+    }
+
+    bool ensureFloatTextures(const QSize &sz) const
+    {
+        if (cachedFloatSize != sz || !cachedFloatASrv || !cachedFloatAUav
+            || !cachedFloatBSrv || !cachedFloatBUav) {
+            cachedFloatSize = QSize();
+            cachedFloatATex.Reset(); cachedFloatASrv.Reset(); cachedFloatAUav.Reset();
+            cachedFloatBTex.Reset(); cachedFloatBSrv.Reset(); cachedFloatBUav.Reset();
+            if (!createFloatTexture2D(sz.width(), sz.height(), cachedFloatATex, cachedFloatASrv, cachedFloatAUav)
+                || !createFloatTexture2D(sz.width(), sz.height(), cachedFloatBTex, cachedFloatBSrv, cachedFloatBUav))
+                return false;
+            cachedFloatSize = sz;
+        }
+        return true;
+    }
+
+    // 1 回の Dispatch。終わったら SRV / UAV スロットを外す (次のパスで同じテクスチャを逆向きに使う)。
+    void dispatchEffectPass(ID3D11ComputeShader *cs, ID3D11Buffer *const *cbs, UINT cbCount,
+                            ID3D11ShaderResourceView *const *srvs, UINT srvCount,
+                            ID3D11UnorderedAccessView *uav, int w, int h) const
+    {
+        context->CSSetShader(cs, nullptr, 0);
+        context->CSSetConstantBuffers(0, cbCount, cbs);
+        context->CSSetShaderResources(0, srvCount, srvs);
+        context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
+        context->Dispatch(static_cast<UINT>((w + 15) / 16), static_cast<UINT>((h + 15) / 16), 1);
+        ID3D11ShaderResourceView *nullSrvs[2] = {nullptr, nullptr};
+        ID3D11UnorderedAccessView *nullUav = nullptr;
+        context->CSSetShaderResources(0, srvCount, nullSrvs);
+        context->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
+    }
+
+    bool uploadRgbaLut(int gridSize, const float *rgba, QString *errorOut);
+    void dispatchFxPasses(ID3D11ShaderResourceView *input, int w, int h, const GpuFxParams &fx);
+
     bool ensureGradeTextures(const QImage &rgba) const
     {
         const QSize sz = rgba.size();
-        if (cachedGradeSize != sz || !cachedSrcTex || !cachedDstTex) {
+        if (cachedGradeSize != sz || !cachedSrcSrv || !cachedDstUav) {
             cachedSrcTex.Reset(); cachedSrcSrv.Reset();
             cachedDstTex.Reset(); cachedDstUav.Reset();
             D3D11_TEXTURE2D_DESC sDesc{};
@@ -452,23 +837,13 @@ struct GpuShaderPipeline::Impl {
 
     bool ensureAuxTextures(const QSize &sz, const QImage *topRgba = nullptr) const
     {
-        if (cachedAuxSize != sz || !cachedTopTex || !cachedMidHTex || !cachedBlurTex) {
-            cachedTopTex.Reset(); cachedTopSrv.Reset();
+        if (cachedAuxSize != sz || !cachedTopSrv || !cachedMidHSrv || !cachedBlurSrv) {
+            cachedTopTex.Reset(); cachedTopSrv.Reset(); cachedTopUav.Reset();
             cachedMidHTex.Reset(); cachedMidHSrv.Reset(); cachedMidHUav.Reset();
             cachedBlurTex.Reset(); cachedBlurSrv.Reset(); cachedBlurUav.Reset();
-            D3D11_TEXTURE2D_DESC sDesc{};
-            sDesc.Width = static_cast<UINT>(sz.width());
-            sDesc.Height = static_cast<UINT>(sz.height());
-            sDesc.MipLevels = 1; sDesc.ArraySize = 1;
-            sDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-            sDesc.SampleDesc.Count = 1;
-            sDesc.Usage = D3D11_USAGE_DEFAULT;
-            sDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-            if (FAILED(device->CreateTexture2D(&sDesc, nullptr, cachedTopTex.GetAddressOf()))
-                || FAILED(device->CreateShaderResourceView(cachedTopTex.Get(), nullptr, cachedTopSrv.GetAddressOf())))
-                return false;
-            if (!createOutputTexture2D(sz.width(), sz.height(), cachedMidHTex, cachedMidHUav, &cachedMidHSrv)
-                || !createOutputTexture2D(sz.width(), sz.height(), cachedBlurTex, cachedBlurUav, &cachedBlurSrv))
+            if (!createOutputTexture2D(sz.width(), sz.height(), cachedTopTex, cachedTopUav, std::addressof(cachedTopSrv))
+                || !createOutputTexture2D(sz.width(), sz.height(), cachedMidHTex, cachedMidHUav, std::addressof(cachedMidHSrv))
+                || !createOutputTexture2D(sz.width(), sz.height(), cachedBlurTex, cachedBlurUav, std::addressof(cachedBlurSrv)))
                 return false;
             cachedAuxSize = sz;
         }
@@ -551,6 +926,10 @@ struct GpuShaderPipeline::Impl {
             return {};
 
         QImage out(w, h, QImage::Format_RGBA8888);
+        if (out.isNull()) {
+            context->Unmap(cachedStagingTex.Get(), 0);
+            return {};
+        }
         const int rowBytes = w * 4;
         for (int y = 0; y < h; ++y) {
             std::memcpy(out.scanLine(y),
@@ -569,7 +948,7 @@ struct GpuShaderPipeline::Impl {
         cb.width = static_cast<uint32_t>(w);
         cb.height = static_cast<uint32_t>(h);
         cb.rawEnabled = (params.raw.enabled && !params.raw.isDefault()) ? 1u : 0u;
-        cb.lutEnabled = (lutSrv && lutGridSize >= 2 && params.lutIntensity > 1e-6f) ? 1u : 0u;
+        cb.lutEnabled = (lutSrv && lutGridSize >= 2 && params.lutIntensity > 0.0f) ? 1u : 0u;
         const double isoRatio = static_cast<double>(std::max(1, params.raw.iso))
                               / static_cast<double>(std::max(1, params.raw.baseIso));
         cb.evGain = static_cast<float>(std::pow(2.0, std::clamp(params.raw.exposureEv, -5.0, 5.0)) * isoRatio);
@@ -650,6 +1029,7 @@ bool GpuShaderPipeline::initialize(bool allowWarpFallback, QString *errorOut)
 #ifdef Q_OS_WIN
     if (m_impl->initialized)
         return true;
+    m_initFailure = InitFailure::None;
 
     const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
     D3D_FEATURE_LEVEL createdLevel = D3D_FEATURE_LEVEL_11_0;
@@ -666,9 +1046,23 @@ bool GpuShaderPipeline::initialize(bool allowWarpFallback, QString *errorOut)
         m_impl->isWarp = SUCCEEDED(hr);
     }
     if (FAILED(hr) || !m_impl->device || !m_impl->context) {
+        m_impl->device.Reset();
+        m_impl->context.Reset();
+        m_impl->isWarp = false;
+        m_initFailure = InitFailure::NoDevice;
         if (errorOut) *errorOut = QStringLiteral("D3D11CreateDevice failed");
         return false;
     }
+
+    // デバイス作成後の失敗は一過性 (OOM・device removed など) として扱う。作りかけの COM を
+    // Impl ごと解放して未初期化に戻し、次の initialize() で最初から作り直せるようにする。
+    const auto failTransient = [this, errorOut]() {
+        m_impl = std::make_unique<Impl>();
+        m_initFailure = InitFailure::Transient;
+        if (errorOut && errorOut->isEmpty())
+            *errorOut = QStringLiteral("D3D11 resource creation failed");
+        return false;
+    };
 
     ComPtr<IDXGIDevice> dxgiDev;
     if (SUCCEEDED(m_impl->device.As(&dxgiDev))) {
@@ -681,32 +1075,32 @@ bool GpuShaderPipeline::initialize(bool allowWarpFallback, QString *errorOut)
     }
 
     if (!compileComputeShader(m_impl->device.Get(), kGradeComputeHlsl, m_impl->gradeCS, errorOut))
-        return false;
+        return failTransient();
     if (!compileComputeShader(m_impl->device.Get(), kBlendComputeHlsl, m_impl->blendCS, errorOut))
-        return false;
+        return failTransient();
     if (!compileComputeShader(m_impl->device.Get(), kBlur1DComputeHlsl, m_impl->blur1DCS, errorOut))
-        return false;
+        return failTransient();
     if (!compileComputeShader(m_impl->device.Get(), kFxPostComputeHlsl, m_impl->fxPostCS, errorOut))
-        return false;
+        return failTransient();
 
     D3D11_BUFFER_DESC cbDesc{};
     cbDesc.ByteWidth = sizeof(GradeCB);
     cbDesc.Usage = D3D11_USAGE_DEFAULT;
     cbDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
     if (FAILED(m_impl->device->CreateBuffer(&cbDesc, nullptr, m_impl->gradeCB.GetAddressOf())))
-        return false;
+        return failTransient();
 
     cbDesc.ByteWidth = sizeof(BlendCB);
     if (FAILED(m_impl->device->CreateBuffer(&cbDesc, nullptr, m_impl->blendCB.GetAddressOf())))
-        return false;
+        return failTransient();
 
     cbDesc.ByteWidth = sizeof(Blur1DCB);
     if (FAILED(m_impl->device->CreateBuffer(&cbDesc, nullptr, m_impl->blur1DCB.GetAddressOf())))
-        return false;
+        return failTransient();
 
     cbDesc.ByteWidth = sizeof(FxPostCB);
     if (FAILED(m_impl->device->CreateBuffer(&cbDesc, nullptr, m_impl->fxPostCB.GetAddressOf())))
-        return false;
+        return failTransient();
 
     D3D11_SAMPLER_DESC sampDesc{};
     sampDesc.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
@@ -714,17 +1108,24 @@ bool GpuShaderPipeline::initialize(bool allowWarpFallback, QString *errorOut)
     sampDesc.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
     sampDesc.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
     if (FAILED(m_impl->device->CreateSamplerState(&sampDesc, m_impl->lutSampler.GetAddressOf())))
-        return false;
+        return failTransient();
+
+    // GaussianBlur / Bloom のシェーダと定数バッファも同じ扱い。失敗を「使えない」とキャッシュすると
+    // 一時的な OOM でも以後ずっと CPU に落ちるので、初期化全体を一過性の失敗にする。
+    if (!m_impl->createEffectShaders())
+        return failTransient();
 
     m_impl->initialized = true;
     return true;
 #else
     Q_UNUSED(allowWarpFallback);
+    m_initFailure = InitFailure::NoDevice;
     if (errorOut) *errorOut = QStringLiteral("D3D11 GPU shader pipeline is only available on Windows");
     return false;
 #endif
 }
 
+GpuShaderPipeline::InitFailure GpuShaderPipeline::initFailure() const { return m_initFailure; }
 bool GpuShaderPipeline::isInitialized() const { return m_impl->initialized; }
 QString GpuShaderPipeline::adapterName() const { return m_impl->adapterName; }
 bool GpuShaderPipeline::isWarp() const { return m_impl->isWarp; }
@@ -750,31 +1151,7 @@ bool GpuShaderPipeline::uploadLut3D(int gridSize, const std::vector<float> &rgbT
         rgba[i * 4 + 2] = rgbTable[i * 3 + 2];
     }
 
-    D3D11_TEXTURE3D_DESC desc{};
-    desc.Width = static_cast<UINT>(gridSize);
-    desc.Height = static_cast<UINT>(gridSize);
-    desc.Depth = static_cast<UINT>(gridSize);
-    desc.MipLevels = 1;
-    desc.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
-    desc.Usage = D3D11_USAGE_IMMUTABLE;
-    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-
-    D3D11_SUBRESOURCE_DATA init{};
-    init.pSysMem = rgba.data();
-    init.SysMemPitch = static_cast<UINT>(gridSize * 4 * sizeof(float));
-    init.SysMemSlicePitch = static_cast<UINT>(gridSize * gridSize * 4 * sizeof(float));
-
-    ComPtr<ID3D11Texture3D> tex;
-    ComPtr<ID3D11ShaderResourceView> srv;
-    if (FAILED(m_impl->device->CreateTexture3D(&desc, &init, tex.GetAddressOf()))
-        || FAILED(m_impl->device->CreateShaderResourceView(tex.Get(), nullptr, srv.GetAddressOf()))) {
-        if (errorOut) *errorOut = QStringLiteral("Failed to create 3D LUT GPU texture");
-        return false;
-    }
-    m_impl->lutTex = tex;
-    m_impl->lutSrv = srv;
-    m_impl->lutGridSize = gridSize;
-    return true;
+    return m_impl->uploadRgbaLut(gridSize, rgba.data(), errorOut);
 #else
     return false;
 #endif
@@ -784,7 +1161,7 @@ void GpuShaderPipeline::clearLut3D()
 {
 #ifdef Q_OS_WIN
     m_impl->lutSrv.Reset();
-    m_impl->lutTex.Reset();
+    m_impl->uploadedLuts.clear();
 #endif
     m_impl->lutGridSize = 0;
 }
@@ -792,41 +1169,27 @@ void GpuShaderPipeline::clearLut3D()
 QImage GpuShaderPipeline::processGrade(const QImage &src, const GpuGradeParams &params,
                                        double *gpuMsOut, QString *errorOut)
 {
-    if (src.isNull())
+    if (!supportedGradeImage(src))
         return {};
-    if (!m_impl->initialized) {
+    if (!isInitialized()) {
         if (errorOut) *errorOut = QStringLiteral("GpuShaderPipeline not initialized");
         return {};
     }
-#ifdef Q_OS_WIN
-    const QImage rgba = (src.format() == QImage::Format_RGBA8888)
-        ? src : src.convertToFormat(QImage::Format_RGBA8888);
-
-    QElapsedTimer timer;
-    timer.start();
-
-    if (!m_impl->ensureGradeTextures(rgba)) {
-        if (errorOut) *errorOut = QStringLiteral("Failed to allocate GPU textures");
+    // This entry point uses the LUT explicitly bound by uploadLut3D.
+    PreparedClip clip;
+    clip.rgba = src.convertToFormat(QImage::Format_RGBA8888);
+    if (clip.rgba.isNull())
         return {};
-    }
-
-    m_impl->dispatchGradePass(m_impl->cachedSrcSrv.Get(), m_impl->cachedDstUav.Get(),
-                              rgba.width(), rgba.height(), params);
-    QImage out = m_impl->readbackTexture2D(m_impl->cachedDstTex.Get(), rgba.width(), rgba.height());
-    if (gpuMsOut)
-        *gpuMsOut = static_cast<double>(timer.nsecsElapsed()) / 1e6;
-    return out;
-#else
-    Q_UNUSED(params); Q_UNUSED(gpuMsOut); Q_UNUSED(errorOut);
-    return {};
-#endif
+    clip.grade = params;
+    clip.gradeActive = true;
+    return m_impl->runPrepared(clip, gpuMsOut, errorOut);
 }
 
 QImage GpuShaderPipeline::compositeLayers(const QImage &base, const QImage &top,
                                           GpuBlendMode mode, float opacity,
                                           double *gpuMsOut, QString *errorOut)
 {
-    if (base.isNull() || top.isNull() || base.size() != top.size()) {
+    if (!supportedImage(base) || !supportedImage(top) || base.size() != top.size()) {
         if (errorOut) *errorOut = QStringLiteral("Invalid or mismatched layer sizes");
         return {};
     }
@@ -843,7 +1206,7 @@ QImage GpuShaderPipeline::compositeLayers(const QImage &base, const QImage &top,
     QElapsedTimer timer;
     timer.start();
 
-    if (!m_impl->ensureGradeTextures(baseRgba)
+    if (baseRgba.isNull() || topRgba.isNull() || !m_impl->ensureGradeTextures(baseRgba)
         || !m_impl->ensureAuxTextures(baseRgba.size(), &topRgba)) {
         if (errorOut) *errorOut = QStringLiteral("Failed to allocate blend GPU textures");
         return {};
@@ -867,7 +1230,8 @@ QImage GpuShaderPipeline::runZeroCopyChain(const QImage &base, const QImage &top
                                            GpuBlendMode mode, float opacity,
                                            double *gpuMsOut, QString *errorOut)
 {
-    if (base.isNull() || top.isNull() || base.size() != top.size() || !m_impl->initialized) {
+    if (!supportedGradeImage(base) || !supportedGradeImage(top)
+        || base.size() != top.size() || !m_impl->initialized) {
         if (errorOut) *errorOut = QStringLiteral("Invalid zero-copy chain arguments");
         return {};
     }
@@ -880,7 +1244,7 @@ QImage GpuShaderPipeline::runZeroCopyChain(const QImage &base, const QImage &top
     QElapsedTimer timer;
     timer.start();
 
-    if (!m_impl->ensureGradeTextures(baseRgba)
+    if (baseRgba.isNull() || topRgba.isNull() || !m_impl->ensureGradeTextures(baseRgba)
         || !m_impl->ensureAuxTextures(baseRgba.size(), &topRgba)) {
         if (errorOut) *errorOut = QStringLiteral("Failed to allocate zero-copy GPU textures");
         return {};
@@ -907,37 +1271,60 @@ QImage GpuShaderPipeline::runZeroCopyChain(const QImage &base, const QImage &top
 QImage GpuShaderPipeline::processFx(const QImage &src, const GpuFxParams &fx,
                                     double *gpuMsOut, QString *errorOut)
 {
-    if (src.isNull())
+    if (!supportedImage(src))
         return {};
     if (fx.isDefault()) {
         if (gpuMsOut) *gpuMsOut = 0.0;
         return src;
     }
-    if (!m_impl->initialized) {
-        if (errorOut) *errorOut = QStringLiteral("GpuShaderPipeline not initialized");
-        return {};
-    }
+    GpuClipChainParams params;
+    params.fx = fx;
+    params.hasFx = true;
+    return runFullClipChain(src, params, gpuMsOut, errorOut);
+}
+
 #ifdef Q_OS_WIN
-    const QImage rgba = (src.format() == QImage::Format_RGBA8888)
-        ? src : src.convertToFormat(QImage::Format_RGBA8888);
-    const int w = rgba.width();
-    const int h = rgba.height();
+bool GpuShaderPipeline::Impl::uploadRgbaLut(int gridSize, const float *rgba, QString *errorOut)
+{
+    D3D11_TEXTURE3D_DESC desc{};
+    desc.Width = static_cast<UINT>(gridSize);
+    desc.Height = static_cast<UINT>(gridSize);
+    desc.Depth = static_cast<UINT>(gridSize);
+    desc.MipLevels = 1;
+    desc.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+    desc.Usage = D3D11_USAGE_IMMUTABLE;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
 
-    QElapsedTimer timer;
-    timer.start();
+    D3D11_SUBRESOURCE_DATA init{};
+    init.pSysMem = rgba;
+    init.SysMemPitch = static_cast<UINT>(gridSize * 4 * sizeof(float));
+    init.SysMemSlicePitch = static_cast<UINT>(gridSize * gridSize * 4 * sizeof(float));
 
-    if (!m_impl->ensureGradeTextures(rgba)
-        || !m_impl->ensureAuxTextures(rgba.size())) {
-        if (errorOut) *errorOut = QStringLiteral("Failed to allocate GPU FX textures");
-        return {};
+    ComPtr<ID3D11Texture3D> tex;
+    ComPtr<ID3D11ShaderResourceView> srv;
+    if (FAILED(device->CreateTexture3D(&desc, &init, tex.GetAddressOf()))
+        || FAILED(device->CreateShaderResourceView(tex.Get(), nullptr, srv.GetAddressOf()))) {
+        if (errorOut) *errorOut = QStringLiteral("Failed to create 3D LUT GPU texture");
+        return false;
     }
+    lutSrv = srv;
+    lutGridSize = gridSize;
+    return true;
+}
 
-    const bool wantBlur = (fx.blurRadius > 1e-4f);
+void GpuShaderPipeline::Impl::dispatchFxPasses(ID3D11ShaderResourceView *input, int w, int h,
+                                               const GpuFxParams &fx)
+{
+    // 巨大値 / inf を int にキャストすると UB なので、float のまま上限 20 (GpuFxParams の範囲、
+    // 従来の int 側の上限と同じ) に丸めてから ceil / キャストする。非有限はぼかしなし。
+    // sigma も同じ値から作り、半径と sigma の組を常に一致させる。
+    const float clampedBlur = std::isfinite(fx.blurRadius) ? std::clamp(fx.blurRadius, 0.0f, 20.0f) : 0.0f;
+    const bool wantBlur = (clampedBlur > 1e-4f);
     const bool wantSharpen = (!wantBlur && fx.sharpenAmount > 1e-4f);
     const int radius = wantBlur
-        ? std::clamp(static_cast<int>(std::ceil(fx.blurRadius)), 1, 20)
+        ? std::clamp(static_cast<int>(std::ceil(clampedBlur)), 1, 20)
         : (wantSharpen ? 2 : 0);
-    const float sigma = wantBlur ? std::max(0.5f, fx.blurRadius * 0.5f) : 1.0f;
+    const float sigma = wantBlur ? std::max(0.5f, clampedBlur * 0.5f) : 1.0f;
 
     auto dispatchBlur1D = [&](ID3D11ShaderResourceView *inSrv,
                               ID3D11UnorderedAccessView *outUav,
@@ -948,24 +1335,24 @@ QImage GpuShaderPipeline::processFx(const QImage &src, const GpuFxParams &fx,
         cb.horizontal = horiz ? 1u : 0u;
         cb.radius = radius;
         cb.sigma = sigma;
-        m_impl->context->UpdateSubresource(m_impl->blur1DCB.Get(), 0, nullptr, &cb, 0, 0);
-        ID3D11Buffer *cbs[1] = {m_impl->blur1DCB.Get()};
+        context->UpdateSubresource(blur1DCB.Get(), 0, nullptr, &cb, 0, 0);
+        ID3D11Buffer *cbs[1] = {blur1DCB.Get()};
         ID3D11ShaderResourceView *srvs[1] = {inSrv};
         ID3D11UnorderedAccessView *uavs[1] = {outUav};
-        m_impl->context->CSSetShader(m_impl->blur1DCS.Get(), nullptr, 0);
-        m_impl->context->CSSetConstantBuffers(0, 1, cbs);
-        m_impl->context->CSSetShaderResources(0, 1, srvs);
-        m_impl->context->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
-        m_impl->context->Dispatch(static_cast<UINT>((w + 15) / 16), static_cast<UINT>((h + 15) / 16), 1);
+        context->CSSetShader(blur1DCS.Get(), nullptr, 0);
+        context->CSSetConstantBuffers(0, 1, cbs);
+        context->CSSetShaderResources(0, 1, srvs);
+        context->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
+        context->Dispatch(static_cast<UINT>((w + 15) / 16), static_cast<UINT>((h + 15) / 16), 1);
         ID3D11ShaderResourceView *nullSrvs[1] = {nullptr};
         ID3D11UnorderedAccessView *nullUavs[1] = {nullptr};
-        m_impl->context->CSSetShaderResources(0, 1, nullSrvs);
-        m_impl->context->CSSetUnorderedAccessViews(0, 1, nullUavs, nullptr);
+        context->CSSetShaderResources(0, 1, nullSrvs);
+        context->CSSetUnorderedAccessViews(0, 1, nullUavs, nullptr);
     };
 
     if (radius > 0) {
-        dispatchBlur1D(m_impl->cachedSrcSrv.Get(), m_impl->cachedMidHUav.Get(), true);
-        dispatchBlur1D(m_impl->cachedMidHSrv.Get(), m_impl->cachedBlurUav.Get(), false);
+        dispatchBlur1D(input, cachedMidHUav.Get(), true);
+        dispatchBlur1D(cachedMidHSrv.Get(), cachedBlurUav.Get(), false);
     }
 
     FxPostCB postCb{};
@@ -976,33 +1363,25 @@ QImage GpuShaderPipeline::processFx(const QImage &src, const GpuFxParams &fx,
     postCb.vignetteRadius = std::clamp(fx.vignetteRadius, 0.2f, 1.5f);
     postCb.useBlurAsBase = wantBlur ? 1u : 0u;
 
-    m_impl->context->UpdateSubresource(m_impl->fxPostCB.Get(), 0, nullptr, &postCb, 0, 0);
-    ID3D11Buffer *cbs[1] = {m_impl->fxPostCB.Get()};
+    context->UpdateSubresource(fxPostCB.Get(), 0, nullptr, &postCb, 0, 0);
+    ID3D11Buffer *cbs[1] = {fxPostCB.Get()};
     ID3D11ShaderResourceView *srvs[2] = {
-        m_impl->cachedSrcSrv.Get(),
-        (radius > 0) ? m_impl->cachedBlurSrv.Get() : m_impl->cachedSrcSrv.Get()
+        input,
+        (radius > 0) ? cachedBlurSrv.Get() : input
     };
-    ID3D11UnorderedAccessView *uavs[1] = {m_impl->cachedDstUav.Get()};
-    m_impl->context->CSSetShader(m_impl->fxPostCS.Get(), nullptr, 0);
-    m_impl->context->CSSetConstantBuffers(0, 1, cbs);
-    m_impl->context->CSSetShaderResources(0, 2, srvs);
-    m_impl->context->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
-    m_impl->context->Dispatch(static_cast<UINT>((w + 15) / 16), static_cast<UINT>((h + 15) / 16), 1);
+    ID3D11UnorderedAccessView *uavs[1] = {cachedDstUav.Get()};
+    context->CSSetShader(fxPostCS.Get(), nullptr, 0);
+    context->CSSetConstantBuffers(0, 1, cbs);
+    context->CSSetShaderResources(0, 2, srvs);
+    context->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
+    context->Dispatch(static_cast<UINT>((w + 15) / 16), static_cast<UINT>((h + 15) / 16), 1);
 
     ID3D11ShaderResourceView *nullSrvs[2] = {nullptr, nullptr};
     ID3D11UnorderedAccessView *nullUavs[1] = {nullptr};
-    m_impl->context->CSSetShaderResources(0, 2, nullSrvs);
-    m_impl->context->CSSetUnorderedAccessViews(0, 1, nullUavs, nullptr);
-
-    QImage out = m_impl->readbackTexture2D(m_impl->cachedDstTex.Get(), w, h);
-    if (gpuMsOut)
-        *gpuMsOut = static_cast<double>(timer.nsecsElapsed()) / 1e6;
-    return out;
-#else
-    Q_UNUSED(gpuMsOut); Q_UNUSED(errorOut);
-    return src;
-#endif
+    context->CSSetShaderResources(0, 2, nullSrvs);
+    context->CSSetUnorderedAccessViews(0, 1, nullUavs, nullptr);
 }
+#endif
 
 namespace {
 std::atomic<int> g_cachedShaderPipeSetting{-1}; // -1 = uninitialized, 0 = false, 1 = true
@@ -1050,141 +1429,604 @@ bool canGpuAccelerateCameraRaw(const cameraraw::CameraRawParams &params)
 }
 
 namespace {
-QMutex &sharedGpuMutex()
+QMutex g_lutMutex;
+QCache<QString, PreparedLut> g_preparedLuts{8};
+
+QString lutMtimeKey(const QString &absolute, const QFileInfo &file)
 {
-    static QMutex m;
-    return m;
+#ifdef _WIN32
+    const auto nativePath = QDir::toNativeSeparators(absolute).toStdWString();
+    WIN32_FILE_ATTRIBUTE_DATA attributes{};
+    if (GetFileAttributesExW(nativePath.c_str(), GetFileExInfoStandard, &attributes)
+        && !(attributes.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        const auto &mtime = attributes.ftLastWriteTime;
+        const quint64 ticks = (static_cast<quint64>(mtime.dwHighDateTime) << 32)
+                            | mtime.dwLowDateTime;
+        return QString::number(ticks);
+    }
+    const std::filesystem::path fsPath(nativePath);
+#else
+    const std::filesystem::path fsPath(QFile::encodeName(absolute).toStdString());
+#endif
+    std::error_code ec;
+    const auto writeTime = std::filesystem::last_write_time(fsPath, ec);
+    if (!ec)
+        return QString::number(static_cast<qint64>(writeTime.time_since_epoch().count()));
+    return QString::number(file.lastModified().toMSecsSinceEpoch());
 }
-GpuShaderPipeline &sharedGpuPipeline()
+
+PreparedLut prepareLut(const QString &path)
 {
-    static GpuShaderPipeline p;
-    return p;
+    const QFileInfo file(path);
+    if (!file.isFile())
+        return {};
+    const QString absolute = QDir::cleanPath(file.absoluteFilePath());
+    const qint64 size = file.size();
+    QString key = absolute + QLatin1Char('|') + lutMtimeKey(absolute, file)
+                + QLatin1Char('|') + QString::number(size);
+    // Small LUTs can be rewritten without changing size or mtime. Both caches use this key.
+    if (size <= 4096) {
+        QFile cube(absolute);
+        if (!cube.open(QIODevice::ReadOnly))
+            return {};
+        const QByteArray bytes = cube.read(size + 1);
+        if (bytes.size() != size || cube.error() != QFileDevice::NoError)
+            return {};
+        quint64 hash = 14695981039346656037ULL; // FNV-1a
+        for (const char c : bytes) {
+            hash ^= static_cast<quint8>(c);
+            hash *= 1099511628211ULL;
+        }
+        key += QLatin1Char('|') + QString::number(hash, 16);
+    }
+    {
+        QMutexLocker lock(&g_lutMutex);
+        if (const auto *hit = g_preparedLuts.object(key))
+            return *hit; // QVector shares the immutable payload across eviction.
+    }
+
+    const LutData lut = LutImporter::loadCubeFile(absolute);
+    if (!lut.isValid() || lut.type != LutType::Cube3D || lut.size > 65
+        || lut.table.size() != lut.size * lut.size * lut.size)
+        return {};
+    for (int c = 0; c < 3; ++c) {
+        if (!(std::abs(lut.domainMin[c]) < 1e-4f && std::abs(lut.domainMax[c] - 1.0f) < 1e-4f))
+            return {};
+    }
+    PreparedLut result{key, lut.size, {}};
+    result.rgba.reserve(lut.table.size() * 4);
+    for (const QVector3D &v : lut.table)
+        result.rgba << v.x() << v.y() << v.z() << 1.0f;
+
+    QMutexLocker lock(&g_lutMutex);
+    g_preparedLuts.insert(key, new PreparedLut(result));
+    return result;
 }
-struct CachedLutKey {
-    QString path;
-    qint64 mtimeMs = 0;
-    qint64 fileSize = 0;
-    bool valid = false;
-};
-CachedLutKey &sharedLutKey()
+
+PreparedClip prepareClip(const QImage &src, const GpuClipChainParams &params, QString *errorOut)
 {
-    static CachedLutKey k;
-    return k;
+    PreparedClip clip;
+    if (params.hasGrade) {
+        clip.grade = params.grade;
+        if (clip.grade.lutIntensity > 0.0f && !params.lutCubePath.isEmpty()) {
+            clip.lut = prepareLut(params.lutCubePath);
+            if (clip.lut.rgba.isEmpty()) {
+                if (errorOut) *errorOut = QStringLiteral("Missing or unsupported 3D LUT");
+                return {};
+            }
+        } else {
+            clip.grade.lutIntensity = 0.0f; // Never inherit a previous clip's LUT.
+        }
+        clip.gradeActive = !clip.grade.isDefault() || clip.lut.gridSize > 0;
+    }
+    if (params.hasFx && !params.fx.isDefault()) {
+        clip.fxActive = true;
+        clip.fx = params.fx;
+    }
+    clip.rgba = src.convertToFormat(QImage::Format_RGBA8888);
+    // 呼び出し側は有効な src だけを渡すので、null は確保失敗。QImage は投げないのでここで投げる。
+    if (clip.rgba.isNull())
+        throw std::bad_alloc();
+    return clip;
+}
+
+QMutex g_gpuMutex;
+std::unique_ptr<GpuShaderPipeline> g_pipeline;
+QString g_lastLutPath;
+std::atomic<int> g_consecutiveFailures{0};
+std::atomic<bool> g_circuitBroken{false};
+std::atomic<bool> g_allowWarp{false};
+bool g_injectRemoved = false;
+// Set only when the calling thread's last tryGpuRunFullClipChain counted a
+// transient failure; deterministic declines leave it false.
+thread_local bool g_lastCallTransientFailure = false;
+
+void discardPipeline()
+{
+    g_pipeline.reset();
+    g_lastLutPath.clear();
+}
+
+enum class AcquireResult { Ready, Declined, Transient };
+
+// 共有パイプラインを用意する (g_gpuMutex を保持して呼ぶ)。初期化に成功したものだけを g_pipeline に置く。
+// Declined: D3D11 デバイスなし (WARP 不許可でハードウェアなしを含む) の決定的な辞退。遮断器に数えない。
+// Transient: デバイス作成後の初期化失敗か std::bad_alloc。作りかけはキャッシュせず (次の呼び出しで
+// 作り直す)、呼び出し側が null 出力として遮断器に数え、一過性フラグを立てる。
+AcquireResult acquireSharedPipelineLocked()
+{
+    if (g_pipeline)
+        return AcquireResult::Ready;
+    try {
+        auto pipe = std::make_unique<GpuShaderPipeline>();
+        if (pipe->initialize(g_allowWarp.load())) {
+            g_pipeline = std::move(pipe);
+            return AcquireResult::Ready;
+        }
+        return pipe->initFailure() == GpuShaderPipeline::InitFailure::NoDevice
+            ? AcquireResult::Declined : AcquireResult::Transient;
+    } catch (const std::bad_alloc &) {
+        return AcquireResult::Transient;
+    }
 }
 } // namespace
 
+QImage GpuShaderPipeline::Impl::runPrepared(const PreparedClip &clip, double *gpuMsOut, QString *errorOut)
+{
+#ifdef Q_OS_WIN
+    if (clip.lut.gridSize) {
+        // A view owns its texture and may only be reused on this device.
+        if (auto *view = uploadedLuts.object(clip.lut.key)) {
+            lutSrv = *view;
+            lutGridSize = clip.lut.gridSize;
+        } else {
+            if (!uploadRgbaLut(clip.lut.gridSize, clip.lut.rgba.constData(), errorOut))
+                return {};
+            uploadedLuts.insert(clip.lut.key, new ComPtr<ID3D11ShaderResourceView>(lutSrv));
+        }
+    }
+
+    QElapsedTimer timer;
+    timer.start();
+    if (!ensureGradeTextures(clip.rgba) || (clip.fxActive && !ensureAuxTextures(clip.rgba.size()))) {
+        if (errorOut) *errorOut = QStringLiteral("Failed to allocate GPU clip textures");
+        return {};
+    }
+    const int w = clip.rgba.width();
+    const int h = clip.rgba.height();
+    auto *input = cachedSrcSrv.Get();
+    if (clip.gradeActive) {
+        // The unused blend input doubles as an RGBA8 UNORM grade target. Its
+        // store/load rounds exactly as the sequential readback and re-upload.
+        dispatchGradePass(input, clip.fxActive ? cachedTopUav.Get() : cachedDstUav.Get(),
+                          w, h, clip.grade);
+        if (clip.fxActive)
+            input = cachedTopSrv.Get();
+    }
+    if (clip.fxActive)
+        dispatchFxPasses(input, w, h, clip.fx);
+
+    QImage out = readbackTexture2D(cachedDstTex.Get(), w, h);
+    if (out.isNull() && errorOut) *errorOut = QStringLiteral("GPU clip readback failed");
+    if (gpuMsOut) *gpuMsOut = static_cast<double>(timer.nsecsElapsed()) / 1e6;
+    return out;
+#else
+    Q_UNUSED(clip); Q_UNUSED(gpuMsOut); Q_UNUSED(errorOut);
+    return {};
+#endif
+}
+
+QImage GpuShaderPipeline::runFullClipChain(const QImage &src, const GpuClipChainParams &params,
+                                            double *gpuMsOut, QString *errorOut)
+{
+    if (gpuMsOut) *gpuMsOut = 0.0;
+    if (!supportedImage(src))
+        return {};
+    PreparedClip clip;
+    try {
+        clip = prepareClip(src, params, errorOut);
+    } catch (const std::bad_alloc &) {
+        if (errorOut) *errorOut = QStringLiteral("GPU clip preparation allocation failed");
+        return {};
+    }
+    if (clip.rgba.isNull() || clip.identity())
+        return clip.rgba;
+    if (!isInitialized()) {
+        if (errorOut) *errorOut = QStringLiteral("GpuShaderPipeline not initialized");
+        return {};
+    }
+    return m_impl->runPrepared(clip, gpuMsOut, errorOut);
+}
+
+QImage GpuShaderPipeline::Impl::runGaussianBlur(const QImage &rgba, double sigma,
+                                                double *gpuMsOut, QString *errorOut)
+{
+#ifdef Q_OS_WIN
+    // カーネルは CPU (applyGaussianBlur) と同じ double 計算で正規化してから float にする。
+    const int kr = std::max(1, static_cast<int>(std::ceil(sigma * 3.0)));
+    const int taps = kr * 2 + 1;
+    if (taps > kMaxGaussTaps) {
+        if (errorOut) *errorOut = QStringLiteral("GaussianBlur kernel too large");
+        return {};
+    }
+    GaussCB cb{};
+    cb.width = static_cast<uint32_t>(rgba.width());
+    cb.height = static_cast<uint32_t>(rgba.height());
+    cb.kernelRadius = kr;
+    // ホストの確保失敗 (std::bad_alloc) は外に出さず null を返す。共有パイプ経由なら
+    // runSharedEffect が一過性の失敗として遮断器に数え、呼び出し側は CPU に落ちる。
+    try {
+        std::vector<double> kernel(static_cast<std::size_t>(taps));
+        double kernelSum = 0.0;
+        const double denom = 2.0 * sigma * sigma;
+        for (int i = -kr; i <= kr; ++i) {
+            const double weight = std::exp(-(i * i) / denom);
+            kernel[static_cast<std::size_t>(i + kr)] = weight;
+            kernelSum += weight;
+        }
+        for (int k = 0; k < taps; ++k)
+            cb.weights[k] = static_cast<float>(kernel[static_cast<std::size_t>(k)] / kernelSum);
+    } catch (const std::bad_alloc &) {
+        if (errorOut) *errorOut = QStringLiteral("GaussianBlur kernel allocation failed");
+        return {};
+    }
+
+    QElapsedTimer timer;
+    timer.start();
+    if (!ensureGradeTextures(rgba) || !ensureFloatTextures(rgba.size())) {
+        if (errorOut) *errorOut = QStringLiteral("Failed to allocate GPU GaussianBlur textures");
+        return {};
+    }
+    const int w = rgba.width();
+    const int h = rgba.height();
+    context->UpdateSubresource(gaussCB.Get(), 0, nullptr, &cb, 0, 0);
+    ID3D11Buffer *cbs[1] = {gaussCB.Get()};
+    ID3D11ShaderResourceView *hSrvs[1] = {cachedSrcSrv.Get()};
+    dispatchEffectPass(gaussHCS.Get(), cbs, 1, hSrvs, 1, cachedFloatAUav.Get(), w, h);
+    ID3D11ShaderResourceView *vSrvs[1] = {cachedFloatASrv.Get()};
+    dispatchEffectPass(gaussVCS.Get(), cbs, 1, vSrvs, 1, cachedDstUav.Get(), w, h);
+
+    QImage out = readbackTexture2D(cachedDstTex.Get(), w, h);
+    if (!out.isNull())
+        out = out.convertToFormat(QImage::Format_ARGB32); // CPU の出力形式 (非前乗算) に合わせる
+    if (out.isNull() && errorOut) *errorOut = QStringLiteral("GPU GaussianBlur readback failed");
+    if (gpuMsOut) *gpuMsOut = static_cast<double>(timer.nsecsElapsed()) / 1e6;
+    return out;
+#else
+    Q_UNUSED(rgba); Q_UNUSED(sigma); Q_UNUSED(gpuMsOut); Q_UNUSED(errorOut);
+    return {};
+#endif
+}
+
+QImage GpuShaderPipeline::Impl::runBloom(const QImage &rgba, double threshold, int blurRadius,
+                                         double intensity, double *gpuMsOut, QString *errorOut)
+{
+#ifdef Q_OS_WIN
+    BloomCB cb{};
+    cb.width = static_cast<uint32_t>(rgba.width());
+    cb.height = static_cast<uint32_t>(rgba.height());
+    cb.radius = blurRadius;
+    cb.intensity = static_cast<float>(intensity);
+    // luma709 (VideoEffect.cpp) > t の判定。K = 2126 r + 7152 g + 722 b (= luma * 10000、厳密な整数) が
+    // tieK と異なる画素はシェーダが K と tieK の大小で決める。K == tieK の画素は CPU と同じ double 式で
+    // ここで判定して表にする。
+    const long long tieK = std::llround(threshold * 10000.0);
+    cb.tieK = static_cast<uint32_t>(tieK);
+    BloomTieCB tie{};
+    for (int r = 0; r < 256; ++r) {
+        for (int g = 0; g < 256; ++g) {
+            const long long rem = tieK - 2126LL * r - 7152LL * g;
+            if (rem < 0)
+                break;
+            if (rem % 722 != 0 || rem / 722 > 255)
+                continue;
+            const int b = static_cast<int>(rem / 722);
+            if (0.2126 * r + 0.7152 * g + 0.0722 * b > threshold) {
+                const int idx = r * 256 + g;
+                tie.bits[idx >> 5] |= 1u << (idx & 31);
+            }
+        }
+    }
+
+    QElapsedTimer timer;
+    timer.start();
+    if (!ensureGradeTextures(rgba) || !ensureFloatTextures(rgba.size())) {
+        if (errorOut) *errorOut = QStringLiteral("Failed to allocate GPU Bloom textures");
+        return {};
+    }
+    const int w = rgba.width();
+    const int h = rgba.height();
+    context->UpdateSubresource(bloomCB.Get(), 0, nullptr, &cb, 0, 0);
+    context->UpdateSubresource(bloomTieCB.Get(), 0, nullptr, &tie, 0, 0);
+
+    ID3D11Buffer *brightCbs[2] = {bloomCB.Get(), bloomTieCB.Get()};
+    ID3D11ShaderResourceView *brightSrvs[1] = {cachedSrcSrv.Get()};
+    dispatchEffectPass(bloomBrightCS.Get(), brightCbs, 2, brightSrvs, 1, cachedFloatAUav.Get(), w, h);
+
+    ID3D11Buffer *cbs[1] = {bloomCB.Get()};
+    if (blurRadius > 0) {
+        // CPU と同じく 3 回の分離箱ぼかし (横 A->B、縦 B->A)。
+        ID3D11ShaderResourceView *aSrvs[1] = {cachedFloatASrv.Get()};
+        ID3D11ShaderResourceView *bSrvs[1] = {cachedFloatBSrv.Get()};
+        for (int pass = 0; pass < 3; ++pass) {
+            cb.horizontal = 1u;
+            context->UpdateSubresource(bloomCB.Get(), 0, nullptr, &cb, 0, 0);
+            dispatchEffectPass(boxBlurCS.Get(), cbs, 1, aSrvs, 1, cachedFloatBUav.Get(), w, h);
+            cb.horizontal = 0u;
+            context->UpdateSubresource(bloomCB.Get(), 0, nullptr, &cb, 0, 0);
+            dispatchEffectPass(boxBlurCS.Get(), cbs, 1, bSrvs, 1, cachedFloatAUav.Get(), w, h);
+        }
+    }
+
+    ID3D11ShaderResourceView *compSrvs[2] = {cachedSrcSrv.Get(), cachedFloatASrv.Get()};
+    dispatchEffectPass(bloomCompositeCS.Get(), cbs, 1, compSrvs, 2, cachedDstUav.Get(), w, h);
+
+    QImage out = readbackTexture2D(cachedDstTex.Get(), w, h);
+    if (!out.isNull())
+        out = out.convertToFormat(QImage::Format_ARGB32); // CPU の出力形式 (非前乗算) に合わせる
+    if (out.isNull() && errorOut) *errorOut = QStringLiteral("GPU Bloom readback failed");
+    if (gpuMsOut) *gpuMsOut = static_cast<double>(timer.nsecsElapsed()) / 1e6;
+    return out;
+#else
+    Q_UNUSED(rgba); Q_UNUSED(threshold); Q_UNUSED(blurRadius); Q_UNUSED(intensity);
+    Q_UNUSED(gpuMsOut); Q_UNUSED(errorOut);
+    return {};
+#endif
+}
+
+QImage GpuShaderPipeline::applyGaussianBlur(const QImage &src, double radius,
+                                            double *gpuMsOut, QString *errorOut)
+{
+    if (gpuMsOut) *gpuMsOut = 0.0;
+    if (!supportedEffectImage(src) || !std::isfinite(radius)) {
+        if (errorOut) *errorOut = QStringLiteral("Unsupported input for GPU GaussianBlur");
+        return {};
+    }
+    // VideoEffectProcessor::applyGaussianBlur: sigma = clamp(radius, 0, 50)、0 以下は入力をそのまま返す。
+    const double sigma = std::clamp(radius, 0.0, 50.0);
+    if (sigma <= 0.0)
+        return src;
+    if (sigma < kMinGpuGaussSigma) {
+        if (errorOut) *errorOut = QStringLiteral("GaussianBlur sigma below GPU minimum");
+        return {};
+    }
+    if (!isInitialized()) {
+        if (errorOut) *errorOut = QStringLiteral("GpuShaderPipeline not initialized");
+        return {};
+    }
+    return m_impl->runGaussianBlur(src.convertToFormat(QImage::Format_RGBA8888), sigma, gpuMsOut, errorOut);
+}
+
+QImage GpuShaderPipeline::applyBloom(const QImage &src, double threshold, double radius, double intensity,
+                                     double *gpuMsOut, QString *errorOut)
+{
+    if (gpuMsOut) *gpuMsOut = 0.0;
+    if (!supportedEffectImage(src) || !bloomParamsFinite(threshold, radius, intensity)) {
+        if (errorOut) *errorOut = QStringLiteral("Unsupported input for GPU Bloom");
+        return {};
+    }
+    // VideoEffectProcessor::applyBloom: intensity = clamp(0, 2) (0 以下は入力をそのまま返す)、
+    // threshold = clamp(0, 255)、blurRadius = radius > 0 ? round(clamp(radius, 0, 80)) : 0。
+    const double bloomIntensity = std::clamp(intensity, 0.0, 2.0);
+    if (bloomIntensity <= 0.0)
+        return src;
+    if (!isInitialized()) {
+        if (errorOut) *errorOut = QStringLiteral("GpuShaderPipeline not initialized");
+        return {};
+    }
+    const double t = std::clamp(threshold, 0.0, 255.0);
+    const int blurRadius = radius > 0.0 ? static_cast<int>(std::round(std::clamp(radius, 0.0, 80.0))) : 0;
+    return m_impl->runBloom(src.convertToFormat(QImage::Format_RGBA8888), t, blurRadius,
+                            bloomIntensity, gpuMsOut, errorOut);
+}
+
+bool isGpuCircuitBroken() { return g_circuitBroken.load(); }
+int gpuConsecutiveFailureCount() { return g_consecutiveFailures.load(); }
+bool lastGpuCallHadTransientFailure() { return g_lastCallTransientFailure; }
+bool allowWarpInProductionForTest() { return g_allowWarp.load(); }
+
+void resetGpuCircuitBreakerForTest()
+{
+    QMutexLocker lock(&g_gpuMutex);
+    g_consecutiveFailures = 0;
+    g_circuitBroken = false;
+}
+
+void injectGpuDeviceRemovedForTest(bool inject)
+{
+    QMutexLocker lock(&g_gpuMutex);
+    g_injectRemoved = inject;
+}
+
+void setAllowWarpInProductionForTest(bool allow)
+{
+    QMutexLocker lock(&g_gpuMutex);
+    g_allowWarp = allow;
+    if (!allow && g_pipeline && g_pipeline->isWarp())
+        discardPipeline();
+}
+
+QImage tryGpuRunFullClipChain(const QImage &src, const GpuClipChainParams &params, double *gpuMsOut)
+{
+    g_lastCallTransientFailure = false;
+    if (gpuMsOut) *gpuMsOut = 0.0;
+    if (!supportedImage(src) || isGpuCircuitBroken())
+        return {};
+    if (params.hasGrade && !params.grade.raw.isDefault() && !canGpuAccelerateCameraRaw(params.grade.raw))
+        return {};
+
+    // LUT の読込・キャッシュ登録・形式変換のホスト確保失敗 (std::bad_alloc) は外に出さず、
+    // 一過性の失敗として遮断器に数える。
+    PreparedClip clip;
+    try {
+        clip = prepareClip(src, params, nullptr);
+    } catch (const std::bad_alloc &) {
+        g_lastCallTransientFailure = true;
+        QMutexLocker lock(&g_gpuMutex);
+        if (++g_consecutiveFailures >= 3)
+            g_circuitBroken = true;
+        return {};
+    }
+    if (clip.rgba.isNull())
+        return {};
+
+    QMutexLocker lock(&g_gpuMutex);
+    if (isGpuCircuitBroken())
+        return {};
+    if (clip.identity()) {
+        g_consecutiveFailures = 0;
+        return clip.rgba;
+    }
+
+    QImage out;
+    if (!g_injectRemoved) {
+        // No hardware with WARP disabled is an ordinary CPU fallback.
+        if (acquireSharedPipelineLocked() == AcquireResult::Declined)
+            return {};
+        if (g_pipeline) {
+            try {
+                out = g_pipeline->m_impl->runPrepared(clip, gpuMsOut, nullptr);
+            } catch (const std::bad_alloc &) {
+                out = {};
+            }
+        }
+    }
+#ifdef Q_OS_WIN
+    // Dispatch has no HRESULT. Check after the synchronizing staging Map,
+    // including failed allocations, readbacks and partial initialization.
+    if (g_pipeline && g_pipeline->m_impl->device
+        && FAILED(g_pipeline->m_impl->device->GetDeviceRemovedReason()))
+        out = {};
+#endif
+    if (out.isNull()) {
+        discardPipeline();
+        g_lastCallTransientFailure = true;
+        if (++g_consecutiveFailures >= 3)
+            g_circuitBroken = true;
+        return {};
+    }
+    g_consecutiveFailures = 0;
+    if (clip.lut.gridSize)
+        g_lastLutPath = params.lutCubePath;
+    return out;
+}
+
 QImage tryGpuDevelopCameraRaw(const QImage &src, const cameraraw::CameraRawParams &params)
 {
-    if (src.isNull() || params.isDefault())
-        return src;
-    if (!canGpuAccelerateCameraRaw(params))
-        return {};
-    // Preserve 16-bit RGBA64 precision on CPU path; GPU path accelerates 8-bit SDR frames.
-    if (src.format() == QImage::Format_RGBA64 || src.format() == QImage::Format_RGBA64_Premultiplied)
-        return {};
-    QMutexLocker lock(&sharedGpuMutex());
-    auto &gpu = sharedGpuPipeline();
-    if (!gpu.isInitialized() && !gpu.initialize(true))
-        return {};
-    GpuGradeParams gp;
-    gp.raw = params;
-    return gpu.processGrade(src, gp);
+    return tryGpuDevelopAndLut3D(src, params, {}, 0.0f);
 }
 
 QImage tryGpuApplyLut3D(const QImage &src, const QString &cubeFilePath, float intensity)
 {
-    if (src.isNull() || cubeFilePath.isEmpty() || intensity <= 1e-4f)
-        return src;
-    return tryGpuDevelopAndLut3D(src, cameraraw::CameraRawParams{}, cubeFilePath, intensity, nullptr);
+    return tryGpuDevelopAndLut3D(src, {}, cubeFilePath, intensity);
 }
 
 QImage tryGpuDevelopAndLut3D(const QImage &src, const cameraraw::CameraRawParams &params,
-                             const QString &cubeFilePath, float intensity,
-                             double *gpuMsOut)
+                             const QString &cubeFilePath, float intensity, double *gpuMsOut)
 {
-    if (src.isNull())
-        return src;
-    const bool wantRaw = !params.isDefault();
-    const bool wantLut = !cubeFilePath.isEmpty() && intensity > 1e-4f;
-    if (!wantRaw && !wantLut)
-        return src;
-    if (wantRaw && !canGpuAccelerateCameraRaw(params))
-        return {};
-    if (src.format() == QImage::Format_RGBA64 || src.format() == QImage::Format_RGBA64_Premultiplied)
-        return {};
-
-    QMutexLocker lock(&sharedGpuMutex());
-    auto &gpu = sharedGpuPipeline();
-    if (!gpu.isInitialized() && !gpu.initialize(true))
-        return {};
-
-    if (wantLut) {
-        const QFileInfo fi(cubeFilePath);
-        if (!fi.exists())
-            return {};
-        const qint64 mtimeMs = fi.lastModified().toMSecsSinceEpoch();
-        const qint64 fsize = fi.size();
-        auto &key = sharedLutKey();
-        const bool cacheHit = key.valid && key.path == cubeFilePath
-                           && key.mtimeMs == mtimeMs && key.fileSize == fsize
-                           && gpu.lutGridSize() >= 2;
-        if (!cacheHit) {
-            const LutData lut = LutImporter::loadCubeFile(cubeFilePath);
-            constexpr float kEps = 1e-4f;
-            const bool standardDomain =
-                std::abs(lut.domainMin.x()) < kEps && std::abs(lut.domainMin.y()) < kEps && std::abs(lut.domainMin.z()) < kEps
-                && std::abs(lut.domainMax.x() - 1.0f) < kEps && std::abs(lut.domainMax.y() - 1.0f) < kEps && std::abs(lut.domainMax.z() - 1.0f) < kEps;
-            if (!lut.isValid() || lut.type != LutType::Cube3D || lut.size < 2 || lut.size > 65 || !standardDomain)
-                return {};
-
-            std::vector<float> rgb;
-            rgb.reserve(static_cast<size_t>(lut.table.size()) * 3);
-            for (const QVector3D &v : lut.table) {
-                rgb.push_back(v.x());
-                rgb.push_back(v.y());
-                rgb.push_back(v.z());
-            }
-            if (!gpu.uploadLut3D(lut.size, rgb))
-                return {};
-            key.path = cubeFilePath;
-            key.mtimeMs = mtimeMs;
-            key.fileSize = fsize;
-            key.valid = true;
-        }
+    GpuClipChainParams chain;
+    chain.hasGrade = true;
+    chain.grade.raw = params;
+    if (intensity > 1e-4f) {
+        chain.grade.lutIntensity = std::clamp(intensity, 0.0f, 1.0f);
+        chain.lutCubePath = cubeFilePath;
     }
-
-    GpuGradeParams gp;
-    gp.raw = params;
-    gp.lutIntensity = wantLut ? std::clamp(intensity, 0.0f, 1.0f) : 0.0f;
-    return gpu.processGrade(src, gp, gpuMsOut);
+    return tryGpuRunFullClipChain(src, chain, gpuMsOut);
 }
 
 QImage tryGpuApplyFx(const QImage &src, const GpuFxParams &fx)
 {
-    if (src.isNull() || fx.isDefault())
-        return src;
-    if (src.format() == QImage::Format_RGBA64 || src.format() == QImage::Format_RGBA64_Premultiplied)
+    GpuClipChainParams chain;
+    chain.hasFx = true;
+    chain.fx = fx;
+    return tryGpuRunFullClipChain(src, chain);
+}
+
+QImage GpuShaderPipeline::runSharedEffect(const std::function<QImage(GpuShaderPipeline &)> &run)
+{
+    QMutexLocker lock(&g_gpuMutex);
+    if (isGpuCircuitBroken())
         return {};
-    QMutexLocker lock(&sharedGpuMutex());
-    auto &gpu = sharedGpuPipeline();
-    if (!gpu.isInitialized() && !gpu.initialize(true))
+
+    QImage out;
+    if (!g_injectRemoved) {
+        // No hardware with WARP disabled is an ordinary CPU fallback.
+        if (acquireSharedPipelineLocked() == AcquireResult::Declined)
+            return {};
+        if (g_pipeline) {
+            try {
+                out = run(*g_pipeline);
+            } catch (const std::bad_alloc &) {
+                out = {}; // ホストの確保失敗も一過性の失敗として下で数える
+            }
+        }
+    }
+#ifdef Q_OS_WIN
+    // Dispatch has no HRESULT. Check after the synchronizing staging Map.
+    if (g_pipeline && g_pipeline->m_impl->device
+        && FAILED(g_pipeline->m_impl->device->GetDeviceRemovedReason()))
+        out = {};
+#endif
+    if (out.isNull()) {
+        discardPipeline();
+        g_lastCallTransientFailure = true;
+        if (++g_consecutiveFailures >= 3)
+            g_circuitBroken = true;
         return {};
-    return gpu.processFx(src, fx);
+    }
+    g_consecutiveFailures = 0;
+    return out;
+}
+
+QImage tryGpuApplyGaussianBlur(const QImage &src, double radius, double *gpuMsOut)
+{
+    g_lastCallTransientFailure = false;
+    if (gpuMsOut) *gpuMsOut = 0.0;
+    if (!supportedEffectImage(src) || !std::isfinite(radius)
+        || !gpuShaderPipeEnabled() || isGpuCircuitBroken())
+        return {};
+    const double sigma = std::clamp(radius, 0.0, 50.0);
+    if (!(sigma > 0.0))
+        return src; // CPU の no-op と同じく入力をそのまま返す
+    if (sigma < kMinGpuGaussSigma)
+        return {}; // 決定的な辞退 (kMinGpuGaussSigma 参照)。遮断器・一過性フラグは触らない
+    return GpuShaderPipeline::runSharedEffect([&](GpuShaderPipeline &pipe) {
+        return pipe.applyGaussianBlur(src, radius, gpuMsOut, nullptr);
+    });
+}
+
+QImage tryGpuApplyBloom(const QImage &src, double threshold, double radius, double intensity,
+                        double *gpuMsOut)
+{
+    g_lastCallTransientFailure = false;
+    if (gpuMsOut) *gpuMsOut = 0.0;
+    if (!supportedEffectImage(src) || !bloomParamsFinite(threshold, radius, intensity)
+        || !gpuShaderPipeEnabled() || isGpuCircuitBroken())
+        return {};
+    if (!(std::clamp(intensity, 0.0, 2.0) > 0.0))
+        return src; // CPU の no-op と同じく入力をそのまま返す
+    return GpuShaderPipeline::runSharedEffect([&](GpuShaderPipeline &pipe) {
+        return pipe.applyBloom(src, threshold, radius, intensity, gpuMsOut, nullptr);
+    });
 }
 
 void clearGpuLutCache()
 {
     g_cachedShaderPipeSetting.store(-1, std::memory_order_release);
-    QMutexLocker lock(&sharedGpuMutex());
-    sharedLutKey() = CachedLutKey{};
-    if (sharedGpuPipeline().isInitialized())
-        sharedGpuPipeline().clearLut3D();
+    {
+        QMutexLocker lock(&g_lutMutex);
+        g_preparedLuts.clear();
+    }
+    QMutexLocker lock(&g_gpuMutex);
+    g_lastLutPath.clear();
+    if (g_pipeline)
+        g_pipeline->clearLut3D();
 }
 
 QString cachedGpuLutPath()
 {
-    QMutexLocker lock(&sharedGpuMutex());
-    return sharedLutKey().valid ? sharedLutKey().path : QString();
+    QMutexLocker lock(&g_gpuMutex);
+    return g_lastLutPath;
 }
 
 } // namespace gpupipe

@@ -22,6 +22,9 @@ public:
 
 signals:
     void fcpxmlImportRequested(const QString& filePath);
+    void xmemlImportRequested(const QString& filePath);
+    void prprojImportRequested(const QString& filePath);
+    void drpImportRequested(const QString& filePath);
     void edlImportRequested(const QString& filePath);
     void timelineImportRequested(const QList<obs::layout::TimelineClipPlacement>& placements);
     void imageImportRequested(const QImage& image, const QString& name);
@@ -30,6 +33,9 @@ signals:
 
 private slots:
     void onFcpxmlBrowseClicked();
+    void onXmemlBrowseClicked();
+    void onPrprojBrowseClicked();
+    void onDrpBrowseClicked();
     void onEdlBrowseClicked();
     // OBS tab
     void onObsBrowseFolderClicked();

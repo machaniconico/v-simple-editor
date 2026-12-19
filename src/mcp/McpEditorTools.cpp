@@ -8,6 +8,8 @@
 #include "../EdlImport.h"
 #include "../ExtrudedMesh.h"
 #include "../FcpxmlImport.h"
+#include "../XmemlImport.h"
+#include "../NativeNleImport.h"
 #include "../ExportUserPresets.h"
 #include "McpToolRegistry.h"
 #include "../BrushAnimation.h"
@@ -2336,7 +2338,7 @@ void McpEditorTools::registerWriteTools()
                 if (!requiredString(args, QStringLiteral("filePath"), &path, err)) return {};
                 auto *current = timeline();
                 if (!current) return setError(err, QStringLiteral("エディターを利用できません")), QJsonObject{};
-                auto result = fcpx::xml::readFcpxml(path);
+                auto result = nativenle::readFcpxmlOrBundle(path);
                 if (!result.error.isEmpty()) return setError(err, result.error), QJsonObject{};
                 QStringList warnings;
                 if (!fcpx::xml::applyImport(*current, result, &warnings))
@@ -2354,6 +2356,56 @@ void McpEditorTools::registerWriteTools()
         {"sequences", QJsonObject{{"type", "array"}, {"items", QJsonObject{{"type", "string"}}}}},
         {"warnings", QJsonObject{{"type", "array"}, {"items", QJsonObject{{"type", "string"}}}}}},
         {"ok", "activeId", "resolvedFiles", "unresolvedFiles", "sequences", "warnings"})));
+
+    auto registerXmemlStyleTool = [&](const QString &toolName, const QString &desc,
+                                      std::function<xmeml::ImportResult(const QString &)> loader) {
+        m_registry->registerTool(withOutputSchema({
+            toolName,
+            desc,
+            schemaWithRequired(QJsonObject{{"filePath", QJsonObject{{"type", "string"}}}}, {"filePath"}),
+            guardedWrite(toolName,
+                [this, loader = std::move(loader)](const QJsonObject &args, QString *err) -> QJsonObject {
+                    if (!rejectUnknownArguments(args, {QStringLiteral("filePath")}, err)) return {};
+                    QString path;
+                    if (!requiredString(args, QStringLiteral("filePath"), &path, err)) return {};
+                    auto *current = timeline();
+                    if (!current) return setError(err, QStringLiteral("エディターを利用できません")), QJsonObject{};
+                    auto result = loader(path);
+                    if (!result.error.isEmpty()) return setError(err, result.error), QJsonObject{};
+                    QStringList warnings;
+                    if (!xmeml::applyImport(*current, result, &warnings))
+                        return setError(err, QStringLiteral("シーケンスを作成できません")), QJsonObject{};
+                    QJsonArray sequences;
+                    for (const auto &sequence : result.sequences) sequences.append(sequence.id);
+                    return {{"ok", true}, {"activeId", current->activeSequenceId()},
+                        {"resolvedFiles", result.resolvedFiles}, {"unresolvedFiles", result.unresolvedFiles},
+                        {"markers", static_cast<int>(result.markers.size())},
+                        {"sequences", sequences}, {"warnings", QJsonArray::fromStringList(warnings)}};
+                })
+        }, outputSchemaOf(QJsonObject{{"ok", QJsonObject{{"type", "boolean"}}},
+            {"activeId", QJsonObject{{"type", "string"}}},
+            {"resolvedFiles", QJsonObject{{"type", "integer"}}},
+            {"unresolvedFiles", QJsonObject{{"type", "integer"}}},
+            {"markers", QJsonObject{{"type", "integer"}}},
+            {"sequences", QJsonObject{{"type", "array"}, {"items", QJsonObject{{"type", "string"}}}}},
+            {"warnings", QJsonObject{{"type", "array"}, {"items", QJsonObject{{"type", "string"}}}}}},
+            {"ok", "activeId", "resolvedFiles", "unresolvedFiles", "markers", "sequences", "warnings"})));
+    };
+
+    registerXmemlStyleTool(
+        QStringLiteral("import_xmeml"),
+        QStringLiteral("Premiere Pro / DaVinci Resolve の FCP7 XML (xmeml) を新規シーケンスへ読み込む。V/A トラック・リンク・速度・音量・不透明度・トランジション・マーカー・入れ子シーケンス対応。"),
+        [](const QString &p) { return xmeml::readXmeml(p); });
+
+    registerXmemlStyleTool(
+        QStringLiteral("import_prproj"),
+        QStringLiteral("Adobe Premiere Pro プロジェクト (.prproj) からタイムライン構成を抽出して新規シーケンスへ読み込む。"),
+        [](const QString &p) { return nativenle::readPrproj(p); });
+
+    registerXmemlStyleTool(
+        QStringLiteral("import_drp"),
+        QStringLiteral("DaVinci Resolve プロジェクト (.drp) からタイムライン構成を抽出して新規シーケンスへ読み込む。"),
+        [](const QString &p) { return nativenle::readDrp(p); });
 
     m_registry->registerTool(withOutputSchema({
         QStringLiteral("set_active_sequence"),

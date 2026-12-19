@@ -1,5 +1,7 @@
 #pragma once
 
+#define VEDITOR_FRAME_ENCODER_ABORT_READY 1
+
 // ===========================================================================
 // libavcore::Encode — Qt-friendly libav encoder helper.
 //
@@ -30,6 +32,7 @@ extern "C" {
 #include <libavutil/pixfmt.h>
 #include <libavutil/rational.h>
 #include <libswscale/swscale.h>
+#include <libswresample/swresample.h>
 }
 
 #ifdef VEDITOR_LIBAVCORE_WITH_QIMAGE
@@ -113,6 +116,10 @@ struct EncodeRequest {
     // refactor. Kept as std::function (not Qt callable) so the header stays
     // independent of Qt callbacks.
     std::function<bool(const std::string&)> encoderAvailableHook;
+    std::function<bool()> shouldCancel;
+    std::string outputFormat; // Explicit muxer for temporary paths without a media suffix.
+    bool singlePassAudio = false;
+    const AVStream* audioStream = nullptr; // Borrowed only during open().
 };
 
 // Resolved encoder options; bit_rate denotes AVCodecContext::bit_rate.
@@ -177,16 +184,26 @@ public:
     // FrameEncoder). pts is in audio encoder time_base units (1/sample_rate).
     bool pushAudioFrame(AVFrame* frame, int64_t pts);
 
+    static bool isAudioCodecMp4Compatible(AVCodecID codec);
+    bool pushAudioPacket(const AVPacket* packet);
+    // Frame timestamps are in EncodeRequest::audioStream's time base.
+    bool pushDecodedAudioFrame(const AVFrame* frame);
+
     // Flush remaining packets and write trailer. Safe to call once.
     // Returns std::nullopt on success or an error message on failure.
     std::optional<std::string> finalize();
 
-    // True if open() succeeded and finalize() hasn't been called yet.
+    // Close without flushing or writing a trailer. The caller owns file removal.
+    void abort();
+
+    // True while frames can still be submitted.
     bool isOpen() const { return m_opened && !m_finalized; }
 
     // Name of the encoder that ended up being used (may differ from the
     // requested name due to fallback).
     std::string activeEncoderName() const { return m_activeEncoderName; }
+
+    int audioReopenCount() const { return m_audioReopenCount; }
 
     // Pixel format chosen for the output stream.
     AVPixelFormat outputPixelFormat() const { return m_pixFmt; }
@@ -204,6 +221,9 @@ private:
     bool muxSubtitles();
     bool configureAudioPassthrough(const std::string& audioSourcePath);
     void muxAudioPassthroughPackets();
+    bool configureAudioCopy(const AVStream* stream);
+    bool convertAudio(const AVFrame* input);
+    bool pushAudioSilence(int nbSamples);
     bool configureAudioEncoder(const EncodeRequest& request);
     bool encodeAudioFifoSamples(int nbSamples);
     bool sendAudioEncoderFrame(AVFrame* frame);
@@ -214,6 +234,10 @@ private:
     // (no-op unless m_attachHdr10Metadata is set). Idempotent per frame.
     void attachHdr10SideData(AVFrame* frame);
 
+    // 共通のパック RGB 入力経路(RGB24 / RGBA / BGRA)。
+    bool pushFramePacked(const uint8_t* src, int stride, int srcPixFmt, int64_t pts);
+    bool ensureScratchFrame();
+
     AVFormatContext* m_outFmt = nullptr;
     AVFormatContext* m_audioInFmt = nullptr;
     AVCodecContext* m_encCtx = nullptr;
@@ -223,18 +247,30 @@ private:
     AVStream* m_outStream = nullptr;
     AVStream* m_audioInStream = nullptr;
     AVStream* m_audioOutStream = nullptr;
+    AVRational m_audioSourceTimeBase = {0, 1};
+    int64_t m_audioOrigin = AV_NOPTS_VALUE;
+    int64_t m_lastAudioPts = AV_NOPTS_VALUE;
+    SwrContext* m_resampler = nullptr;
+    // m_resampler の入力形式(途中で変わったら作り直す)。
+    AVChannelLayout m_resamplerInLayout = {};
+    int m_resamplerInFormat = -1;          // AVSampleFormat (AV_SAMPLE_FMT_NONE = 未作成)
+    int m_resamplerInRate = 0;
+    AVFrame* m_convertedAudio = nullptr;
     AVAudioFifo* m_audioFifo = nullptr;
     SwsContext* m_rgbaToYuvCtx = nullptr;
     bool m_keepAlpha = false;
     SwsContext* m_rgbToYuvCtx = nullptr;   // used by pushFrameRgb24
+    int m_rgbToYuvSrcFmt = -1;             // m_rgbToYuvCtx の入力形式 (AV_PIX_FMT_NONE = 未作成)
     AVFrame* m_scratchFrame = nullptr;     // pre-allocated YUV frame for RGB path
     AVFrame* m_audioScratchFrame = nullptr;
     AVPixelFormat m_pixFmt = AV_PIX_FMT_YUV420P;
     int m_audioInStreamIndex = -1;
+    int m_audioReopenCount = 0;
     int m_fpsNum = 30;                     // effective fps numerator captured in open()
     int m_fpsDen = 1;                      // effective fps denominator captured in open()
     int64_t m_audioStartUs = 0;
     int64_t m_audioNextPts = 0;
+    int64_t m_singlePassAudioPaddedSamples = 0;
     bool m_audioPtsInitialized = false;
     bool m_audioEncode = false;
 
@@ -251,6 +287,8 @@ private:
     int64_t m_videoFramesPushed = 0;       // [US-MF-8] count of frames successfully sent to the video encoder
     bool m_opened = false;
     bool m_finalized = false;
+    bool m_aborted = false;
+    std::function<bool()> m_shouldCancel;
     bool m_hwInUse = false;
     std::string m_activeEncoderName;
 };

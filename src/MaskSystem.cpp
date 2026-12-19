@@ -1,10 +1,204 @@
 #include "MaskSystem.h"
+#include "VideoEffect.h"    // videoeffect::parallelRows
 
 #include <QPainter>
 #include <QPainterPath>
 #include <QPolygonF>
 #include <algorithm>
+#include <atomic>
+#include <cfenv>
 #include <cmath>
+#include <cstdint>
+#include <limits>
+#include <new>
+
+// ============================================================
+//  Row-parallel helpers (file-local)
+// ============================================================
+
+namespace {
+
+// Gives the current thread the given rounding mode for one scope and puts its
+// own back afterwards. A negative mode leaves the thread untouched.
+class ScopedRoundingMode
+{
+public:
+    explicit ScopedRoundingMode(int mode)
+    {
+        if (mode < 0)
+            return;
+        const int current = std::fegetround();
+        if (current != mode) {
+            m_previous = current;
+            std::fesetround(mode);
+        }
+    }
+    ~ScopedRoundingMode()
+    {
+        if (m_previous >= 0)
+            std::fesetround(m_previous);
+    }
+    ScopedRoundingMode(const ScopedRoundingMode &) = delete;
+    ScopedRoundingMode &operator=(const ScopedRoundingMode &) = delete;
+
+private:
+    int m_previous = -1;
+};
+
+// Runs fn(start, end) over [0, count). Pool workers do not take over the
+// caller's rounding mode, so for floating-point work each chunk adopts it. If
+// it cannot be read, such work stays on the calling thread.
+template <typename Fn>
+void runRowsSafe(int count, int grain, bool usesFloat, const Fn &fn)
+{
+    if (count <= 0)
+        return;
+    const int callerRound = usesFloat ? std::fegetround() : -1;
+    if (usesFloat && callerRound < 0) {
+        fn(0, count);
+        return;
+    }
+
+    // parallelRows hands out contiguous chunks in order and, if handing one out
+    // fails, waits for those already started before rethrowing. So everything
+    // below doneEnd has run; only the remainder may be run again, because
+    // several of the passes work in place and must not be applied twice.
+    std::atomic<int> doneEnd{0};
+    try {
+        videoeffect::parallelRows(count, grain, [&fn, &doneEnd, callerRound](int start, int end) {
+            const ScopedRoundingMode rounding(callerRound);
+            fn(start, end);
+            int seen = doneEnd.load();
+            while (seen < end && !doneEnd.compare_exchange_weak(seen, end)) {
+            }
+        });
+    } catch (const std::bad_alloc &) {
+        const int done = doneEnd.load();
+        if (done < count)
+            fn(done, count);
+    }
+}
+
+// In-place per-byte pass over a Grayscale8 image.
+template <typename Op>
+void mapMaskBytes(QImage &img, bool usesFloat, Op op)
+{
+    const int w = img.width();
+    const int h = img.height();
+    if (w <= 0 || h <= 0)
+        return;
+    uchar *bits = img.bits();
+    if (!bits)
+        return;
+    const qsizetype stride = img.bytesPerLine();
+
+    runRowsSafe(h, 16, usesFloat, [=](int yStart, int yEnd) {
+        for (int y = yStart; y < yEnd; ++y) {
+            uchar *row = bits + static_cast<qsizetype>(y) * stride;
+            for (int x = 0; x < w; ++x)
+                row[x] = op(row[x]);
+        }
+    });
+}
+
+// One horizontal + vertical box pass on a Grayscale8 image. tmp must be a
+// Grayscale8 image of the same size; its contents are overwritten.
+void boxBlurWithTmp(QImage &img, QImage &tmp, int radius)
+{
+    const int w = img.width();
+    const int h = img.height();
+    if (img.isNull() || tmp.isNull() || w <= 0 || h <= 0 || radius <= 0)
+        return;
+
+    // Beyond the image size the window already covers everything, so clamping
+    // changes no sum or count.
+    const int r = std::min(radius, std::max(w, h));
+
+    uchar *imgBits = img.bits();
+    uchar *tmpBits = tmp.bits();
+    if (!imgBits || !tmpBits)
+        return;
+    const qsizetype imgStride = img.bytesPerLine();
+    const qsizetype tmpStride = tmp.bytesPerLine();
+
+    // Horizontal pass
+    runRowsSafe(h, 16, false, [=](int yStart, int yEnd) {
+        for (int y = yStart; y < yEnd; ++y) {
+            const uchar *srcRow = imgBits + static_cast<qsizetype>(y) * imgStride;
+            uchar *dstRow = tmpBits + static_cast<qsizetype>(y) * tmpStride;
+
+            // Running sum for the first pixel
+            std::int64_t sum = 0;
+            std::int64_t count = 0;
+            for (int kx = 0; kx <= r && kx < w; ++kx) {
+                sum += srcRow[kx];
+                ++count;
+            }
+            dstRow[0] = static_cast<uchar>(sum / count);
+
+            // Slide the window across the row
+            for (int x = 1; x < w; ++x) {
+                const std::int64_t addIdx = static_cast<std::int64_t>(x) + r;
+                const std::int64_t remIdx = static_cast<std::int64_t>(x) - r - 1;
+                if (addIdx < w) { sum += srcRow[addIdx]; ++count; }
+                if (remIdx >= 0) { sum -= srcRow[remIdx]; --count; }
+                dstRow[x] = static_cast<uchar>(count > 0 ? sum / count : 0);
+            }
+        }
+    });
+
+    // Vertical pass, a block of adjacent columns at a time so that memory is
+    // walked row by row. The window size depends only on y, so one count
+    // serves the whole block.
+    runRowsSafe(w, 32, false, [=](int xStart, int xEnd) {
+        constexpr int kBlock = 16;
+        for (int x0 = xStart; x0 < xEnd; x0 += kBlock) {
+            const int n = std::min(kBlock, xEnd - x0);
+            std::int64_t sum[kBlock] = {};
+            std::int64_t count = 0;
+            for (int ky = 0; ky <= r && ky < h; ++ky) {
+                const uchar *row = tmpBits + static_cast<qsizetype>(ky) * tmpStride + x0;
+                for (int i = 0; i < n; ++i)
+                    sum[i] += row[i];
+                ++count;
+            }
+            for (int i = 0; i < n; ++i)
+                imgBits[x0 + i] = static_cast<uchar>(sum[i] / count);
+
+            for (int y = 1; y < h; ++y) {
+                const std::int64_t addIdx = static_cast<std::int64_t>(y) + r;
+                const std::int64_t remIdx = static_cast<std::int64_t>(y) - r - 1;
+                if (addIdx < h) {
+                    const uchar *row = tmpBits + static_cast<qsizetype>(addIdx) * tmpStride + x0;
+                    for (int i = 0; i < n; ++i)
+                        sum[i] += row[i];
+                    ++count;
+                }
+                if (remIdx >= 0) {
+                    const uchar *row = tmpBits + static_cast<qsizetype>(remIdx) * tmpStride + x0;
+                    for (int i = 0; i < n; ++i)
+                        sum[i] -= row[i];
+                    --count;
+                }
+                uchar *dst = imgBits + static_cast<qsizetype>(y) * imgStride + x0;
+                for (int i = 0; i < n; ++i)
+                    dst[i] = static_cast<uchar>(count > 0 ? sum[i] / count : 0);
+            }
+        }
+    });
+}
+
+// Scales every channel of a premultiplied pixel by value / 255.
+inline QRgb scalePremultiplied(QRgb pixel, int value)
+{
+    const int a = qAlpha(pixel) * value / 255;
+    const int r = qRed(pixel)   * value / 255;
+    const int g = qGreen(pixel) * value / 255;
+    const int b = qBlue(pixel)  * value / 255;
+    return qRgba(r, g, b, a);
+}
+
+} // namespace
 
 // ============================================================
 //  Enum <-> String helpers (file-local)
@@ -267,74 +461,42 @@ QImage MaskSystem::renderPolygonMask(const QVector<QPointF> &points, const QSize
 
 void MaskSystem::boxBlur(QImage &img, int radius)
 {
-    if (radius <= 0)
-        return;
-
-    const int w = img.width();
-    const int h = img.height();
-    if (w == 0 || h == 0)
+    if (img.isNull() || img.width() <= 0 || img.height() <= 0 || radius <= 0)
         return;
 
     // Temporary buffer for the intermediate pass
-    QImage tmp(w, h, QImage::Format_Grayscale8);
+    QImage tmp(img.width(), img.height(), QImage::Format_Grayscale8);
+    if (tmp.isNull())
+        return;
 
-    // Horizontal pass
-    for (int y = 0; y < h; ++y) {
-        const uchar *srcRow = img.constScanLine(y);
-        uchar *dstRow = tmp.scanLine(y);
-
-        // Running sum for the first pixel
-        int sum = 0;
-        int count = 0;
-        for (int kx = 0; kx <= radius; ++kx) {
-            if (kx < w) { sum += srcRow[kx]; ++count; }
-        }
-        dstRow[0] = static_cast<uchar>(sum / count);
-
-        // Slide the window across the row
-        for (int x = 1; x < w; ++x) {
-            int addIdx = x + radius;
-            int remIdx = x - radius - 1;
-            if (addIdx < w) { sum += srcRow[addIdx]; ++count; }
-            if (remIdx >= 0) { sum -= srcRow[remIdx]; --count; }
-            dstRow[x] = static_cast<uchar>(count > 0 ? sum / count : 0);
-        }
-    }
-
-    // Vertical pass
-    for (int x = 0; x < w; ++x) {
-        int sum = 0;
-        int count = 0;
-        for (int ky = 0; ky <= radius; ++ky) {
-            if (ky < h) { sum += tmp.constScanLine(ky)[x]; ++count; }
-        }
-        img.scanLine(0)[x] = static_cast<uchar>(sum / count);
-
-        for (int y = 1; y < h; ++y) {
-            int addIdx = y + radius;
-            int remIdx = y - radius - 1;
-            if (addIdx < h) { sum += tmp.constScanLine(addIdx)[x]; ++count; }
-            if (remIdx >= 0) { sum -= tmp.constScanLine(remIdx)[x]; --count; }
-            img.scanLine(y)[x] = static_cast<uchar>(count > 0 ? sum / count : 0);
-        }
-    }
+    boxBlurWithTmp(img, tmp, radius);
 }
 
 QImage MaskSystem::featherMask(const QImage &mask, double amount)
 {
-    if (amount <= 0.0)
+    // Written this way round so that NaN is rejected too.
+    if (std::isnan(amount) || !(amount > 0.0))
         return mask;
 
     QImage result = mask;
     if (result.format() != QImage::Format_Grayscale8)
         result = result.convertToFormat(QImage::Format_Grayscale8);
+    if (result.isNull() || result.width() <= 0 || result.height() <= 0)
+        return result;
 
-    int radius = static_cast<int>(std::ceil(amount));
+    constexpr int kMaxRadius = std::numeric_limits<int>::max();
+    const double ceiled = std::ceil(amount);
+    const int radius = ceiled >= static_cast<double>(kMaxRadius)
+        ? kMaxRadius : static_cast<int>(ceiled);
+
+    QImage tmp(result.width(), result.height(), QImage::Format_Grayscale8);
+    if (tmp.isNull())
+        return result;
 
     // Three iterations of box blur approximate a Gaussian blur
-    boxBlur(result, radius);
-    boxBlur(result, radius);
-    boxBlur(result, radius);
+    boxBlurWithTmp(result, tmp, radius);
+    boxBlurWithTmp(result, tmp, radius);
+    boxBlurWithTmp(result, tmp, radius);
 
     return result;
 }
@@ -345,32 +507,45 @@ QImage MaskSystem::featherMask(const QImage &mask, double amount)
 
 void MaskSystem::combineMasks(QImage &base, const QImage &layer, MaskMode mode)
 {
-    const int w = base.width();
-    const int h = base.height();
+    if (base.isNull() || layer.isNull())
+        return;
 
-    for (int y = 0; y < h; ++y) {
-        uchar *baseRow  = base.scanLine(y);
-        const uchar *layerRow = layer.constScanLine(y);
+    const int w = std::min(base.width(), layer.width());
+    const int h = std::min(base.height(), layer.height());
+    if (w <= 0 || h <= 0)
+        return;
 
-        for (int x = 0; x < w; ++x) {
-            int b = baseRow[x];
-            int l = layerRow[x];
+    uchar *baseBits = base.bits();
+    const uchar *layerBits = layer.constBits();
+    if (!baseBits || !layerBits)
+        return;
+    const qsizetype baseStride = base.bytesPerLine();
+    const qsizetype layerStride = layer.bytesPerLine();
 
-            switch (mode) {
-            case MaskMode::Add:
-                baseRow[x] = static_cast<uchar>(std::min(255, std::max(b, l)));
-                break;
-            case MaskMode::Subtract:
-                baseRow[x] = static_cast<uchar>(std::max(0, b - l));
-                break;
-            case MaskMode::Intersect:
-                baseRow[x] = static_cast<uchar>(std::min(b, l));
-                break;
-            case MaskMode::Difference:
-                baseRow[x] = static_cast<uchar>(std::abs(b - l));
-                break;
+    const auto combine = [=](auto op) {
+        runRowsSafe(h, 16, false, [=](int yStart, int yEnd) {
+            for (int y = yStart; y < yEnd; ++y) {
+                uchar *baseRow = baseBits + static_cast<qsizetype>(y) * baseStride;
+                const uchar *layerRow = layerBits + static_cast<qsizetype>(y) * layerStride;
+                for (int x = 0; x < w; ++x)
+                    baseRow[x] = static_cast<uchar>(op(baseRow[x], layerRow[x]));
             }
-        }
+        });
+    };
+
+    switch (mode) {
+    case MaskMode::Add:
+        combine([](int b, int l) { return std::min(255, std::max(b, l)); });
+        break;
+    case MaskMode::Subtract:
+        combine([](int b, int l) { return std::max(0, b - l); });
+        break;
+    case MaskMode::Intersect:
+        combine([](int b, int l) { return std::min(b, l); });
+        break;
+    case MaskMode::Difference:
+        combine([](int b, int l) { return std::abs(b - l); });
+        break;
     }
 }
 
@@ -414,15 +589,13 @@ QImage MaskSystem::generateMaskImage(const QVector<Mask> &masks, const QSize &ca
             // Negative expansion = shrink mask (blur then threshold lower)
             double blurAmt = std::abs(mask.expansion);
             QImage expanded = featherMask(layer, blurAmt);
+            if (expanded.isNull())
+                continue;
 
-            int threshold = mask.expansion > 0.0 ? 64 : 192;
-            const int w = expanded.width();
-            const int h = expanded.height();
-            for (int y = 0; y < h; ++y) {
-                uchar *row = expanded.scanLine(y);
-                for (int x = 0; x < w; ++x)
-                    row[x] = row[x] >= threshold ? 255 : 0;
-            }
+            const int threshold = mask.expansion > 0.0 ? 64 : 192;
+            mapMaskBytes(expanded, false, [threshold](uchar v) {
+                return static_cast<uchar>(v >= threshold ? 255 : 0);
+            });
 
             // Re-apply feathering after expansion for smooth edges
             if (mask.feather.amount > 0.0)
@@ -433,25 +606,17 @@ QImage MaskSystem::generateMaskImage(const QVector<Mask> &masks, const QSize &ca
 
         // Apply opacity
         if (mask.opacity < 1.0) {
-            const int w = layer.width();
-            const int h = layer.height();
-            double op = qBound(0.0, mask.opacity, 1.0);
-            for (int y = 0; y < h; ++y) {
-                uchar *row = layer.scanLine(y);
-                for (int x = 0; x < w; ++x)
-                    row[x] = static_cast<uchar>(row[x] * op);
-            }
+            const double op = qBound(0.0, mask.opacity, 1.0);
+            mapMaskBytes(layer, true, [op](uchar v) {
+                return static_cast<uchar>(v * op);
+            });
         }
 
         // Invert if requested
         if (mask.inverted) {
-            const int w = layer.width();
-            const int h = layer.height();
-            for (int y = 0; y < h; ++y) {
-                uchar *row = layer.scanLine(y);
-                for (int x = 0; x < w; ++x)
-                    row[x] = 255 - row[x];
-            }
+            mapMaskBytes(layer, false, [](uchar v) {
+                return static_cast<uchar>(255 - v);
+            });
         }
 
         // Combine with result
@@ -473,6 +638,9 @@ QImage MaskSystem::generateMaskImage(const QVector<Mask> &masks, const QSize &ca
 
 QImage MaskSystem::applyMask(const QImage &sourceImage, const QImage &maskImage)
 {
+    if (sourceImage.isNull() || maskImage.isNull())
+        return sourceImage;
+
     QImage src = sourceImage;
     if (src.format() != QImage::Format_ARGB32_Premultiplied)
         src = src.convertToFormat(QImage::Format_ARGB32_Premultiplied);
@@ -485,25 +653,35 @@ QImage MaskSystem::applyMask(const QImage &sourceImage, const QImage &maskImage)
     if (mask.size() != src.size())
         mask = mask.scaled(src.size(), Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
 
+    if (src.isNull() || mask.isNull())
+        return QImage();
+
     const int w = src.width();
     const int h = src.height();
 
     QImage result(w, h, QImage::Format_ARGB32_Premultiplied);
+    if (result.isNull())
+        return result;
 
-    for (int y = 0; y < h; ++y) {
-        const QRgb *srcRow  = reinterpret_cast<const QRgb *>(src.constScanLine(y));
-        const uchar *maskRow = mask.constScanLine(y);
-        QRgb *dstRow = reinterpret_cast<QRgb *>(result.scanLine(y));
+    const uchar *srcBits = src.constBits();
+    const uchar *maskBits = mask.constBits();
+    uchar *dstBits = result.bits();
+    const qsizetype srcStride = src.bytesPerLine();
+    const qsizetype maskStride = mask.bytesPerLine();
+    const qsizetype dstStride = result.bytesPerLine();
 
-        for (int x = 0; x < w; ++x) {
-            int maskVal = maskRow[x];  // 0-255
-            int a = qAlpha(srcRow[x]) * maskVal / 255;
-            int r = qRed(srcRow[x])   * maskVal / 255;
-            int g = qGreen(srcRow[x]) * maskVal / 255;
-            int b = qBlue(srcRow[x])  * maskVal / 255;
-            dstRow[x] = qRgba(r, g, b, a);
+    runRowsSafe(h, 16, false, [=](int yStart, int yEnd) {
+        for (int y = yStart; y < yEnd; ++y) {
+            const QRgb *srcRow = reinterpret_cast<const QRgb *>(
+                srcBits + static_cast<qsizetype>(y) * srcStride);
+            const uchar *maskRow = maskBits + static_cast<qsizetype>(y) * maskStride;
+            QRgb *dstRow = reinterpret_cast<QRgb *>(
+                dstBits + static_cast<qsizetype>(y) * dstStride);
+
+            for (int x = 0; x < w; ++x)
+                dstRow[x] = scalePremultiplied(srcRow[x], maskRow[x]);
         }
-    }
+    });
 
     return result;
 }
@@ -544,45 +722,67 @@ QImage MaskSystem::applyTrackMatte(const QImage &sourceImage,
     if (useLuma)
         matteRgb = matte.convertToFormat(QImage::Format_ARGB32);
 
+    if (src.isNull() || matte.isNull() || (useLuma && matteRgb.isNull()))
+        return QImage();
+
     const int w = src.width();
     const int h = src.height();
 
-    // Extract matte channel into a grayscale image
-    QImage matteMask(w, h, QImage::Format_Grayscale8);
+    QImage result(w, h, QImage::Format_ARGB32_Premultiplied);
+    if (result.isNull())
+        return result;
 
-    for (int y = 0; y < h; ++y) {
-        const QRgb *matteRow = reinterpret_cast<const QRgb *>(matte.constScanLine(y));
-        const QRgb *matteRgbRow = useLuma
-            ? reinterpret_cast<const QRgb *>(matteRgb.constScanLine(y))
-            : nullptr;
-        uchar *maskRow = matteMask.scanLine(y);
+    // Luma mattes read the un-premultiplied copy, alpha mattes the matte itself.
+    const QImage &channelImage = useLuma ? matteRgb : matte;
 
-        for (int x = 0; x < w; ++x) {
-            int val = 0;
+    const uchar *srcBits = src.constBits();
+    const uchar *matteBits = channelImage.constBits();
+    uchar *dstBits = result.bits();
+    const qsizetype srcStride = src.bytesPerLine();
+    const qsizetype matteStride = channelImage.bytesPerLine();
+    const qsizetype dstStride = result.bytesPerLine();
 
-            switch (matteType) {
-            case TrackMatteType::AlphaMatte:
-                val = qAlpha(matteRow[x]);
-                break;
-            case TrackMatteType::AlphaInvertedMatte:
-                val = 255 - qAlpha(matteRow[x]);
-                break;
-            case TrackMatteType::LumaMatte:
-                val = trackMatteLumaRec601(matteRgbRow[x]);
-                break;
-            case TrackMatteType::LumaInvertedMatte:
-                val = 255 - trackMatteLumaRec601(matteRgbRow[x]);
-                break;
-            case TrackMatteType::None:
-                val = 255;
-                break;
+    // Extract the matte value and apply it to the source in a single pass.
+    const auto apply = [=](auto matteValue) {
+        runRowsSafe(h, 16, useLuma, [=](int yStart, int yEnd) {
+            for (int y = yStart; y < yEnd; ++y) {
+                const QRgb *srcRow = reinterpret_cast<const QRgb *>(
+                    srcBits + static_cast<qsizetype>(y) * srcStride);
+                const QRgb *matteRow = reinterpret_cast<const QRgb *>(
+                    matteBits + static_cast<qsizetype>(y) * matteStride);
+                QRgb *dstRow = reinterpret_cast<QRgb *>(
+                    dstBits + static_cast<qsizetype>(y) * dstStride);
+
+                for (int x = 0; x < w; ++x) {
+                    dstRow[x] = scalePremultiplied(
+                        srcRow[x], qBound(0, matteValue(matteRow[x]), 255));
+                }
             }
+        });
+    };
 
-            maskRow[x] = static_cast<uchar>(qBound(0, val, 255));
-        }
+    switch (matteType) {
+    case TrackMatteType::AlphaMatte:
+        apply([](QRgb p) { return qAlpha(p); });
+        break;
+    case TrackMatteType::AlphaInvertedMatte:
+        apply([](QRgb p) { return 255 - qAlpha(p); });
+        break;
+    case TrackMatteType::LumaMatte:
+        apply([](QRgb p) { return trackMatteLumaRec601(p); });
+        break;
+    case TrackMatteType::LumaInvertedMatte:
+        apply([](QRgb p) { return 255 - trackMatteLumaRec601(p); });
+        break;
+    case TrackMatteType::None:  // returned early above
+    default:
+        // An out-of-range type (possible from a loaded project) mattes
+        // everything out.
+        apply([](QRgb) { return 0; });
+        break;
     }
 
-    return applyMask(src, matteMask);
+    return result;
 }
 
 // ============================================================

@@ -27,6 +27,7 @@
 #include "color/ClipColorTransform.h"
 #include "color/ClipOdt.h"
 #include "gpucomposite_flag.h"
+#include "gpu/GpuSmartRenderCache.h" // P3-2: 再生 / スクラブの SSOT フレームを内容キーでキャッシュ
 #include <algorithm>           // std::stable_sort
 
 // Free comparator for the production layer sort. Extracted from the inline
@@ -250,6 +251,20 @@ QImage VideoPlayer::composeCpuPreviewForTest(
 }
 
 namespace {
+
+// P3-2: プレビュー表示用の tlrender::renderFrameAt をスマートキャッシュ経由にする。
+// 引数 (timeline, usec, size) はすべて computeFrameKey に入っている。内容から決められない
+// フレーム (空キー) は毎回描画する。同じキーの同時ミスは 1 回だけ描画される。
+// 描画に失敗した null フレームは ImageLru::insert が保存しない。オフライン素材を含む
+// タイムラインは、素材の層が落ちた絵を残さないようキャッシュを通さずに毎回描画する。
+QImage renderPreviewFrameCached(const Timeline *timeline, qint64 usec, const QSize &size)
+{
+    if (timeline && timeline->offlineClipCount() > 0)
+        return tlrender::renderFrameAt(timeline, usec, size);
+    return gpupipe::GpuSmartRenderCache::instance().renderOrFetchWithFn(
+        gpupipe::GpuSmartRenderCache::computeFrameKey(timeline, usec, size), usec,
+        [timeline, usec, size]() { return tlrender::renderFrameAt(timeline, usec, size); });
+}
 
 // Phase 1e — playback preview divisor for the playback decode path.
 // Default 2 (half-res preview) so playback at 1440p / 4K sources hits the
@@ -2616,7 +2631,9 @@ bool VideoPlayer::displayNestedSequenceFrameAt(const Timeline *timeline,
 
     const bool prevHint = extgen::previewModeHintForCurrentThread();
     extgen::setPreviewModeHintForCurrentThread(true);
-    const QImage ssotFrame = tlrender::renderFrameAt(
+    // 外部ジェネレータ (プレビューヒントが効く唯一の経路) を含むフレームは空キーになり、
+    // キャッシュされずにこのヒントのまま毎回描画される。
+    const QImage ssotFrame = renderPreviewFrameCached(
         timeline, timelineUs, renderSize);
     extgen::setPreviewModeHintForCurrentThread(prevHint);
     if (ssotFrame.isNull())
@@ -6474,7 +6491,7 @@ void VideoPlayer::refreshDisplayedFrame()
         if (renderSize.isEmpty())
             renderSize = m_lastSourceFrame.size();
         if (previewTimeline && !renderSize.isEmpty()) {
-            const QImage refreshed = tlrender::renderFrameAt(
+            const QImage refreshed = renderPreviewFrameCached(
                 previewTimeline, m_timelinePositionUs, renderSize);
             if (!refreshed.isNull()) {
                 m_lastFrameOdtApplied = false;
@@ -7087,9 +7104,9 @@ void VideoPlayer::handlePlaybackTick()
             renderSize = m_lastV1RawFrame.size();
         if (!renderSize.isEmpty()) {
             const QImage ssotFrame =
-                tlrender::renderFrameAt(previewTimeline,
-                                        m_timelinePositionUs,
-                                        renderSize);
+                renderPreviewFrameCached(previewTimeline,
+                                         m_timelinePositionUs,
+                                         renderSize);
             if (!ssotFrame.isNull()) {
                 if (m_glPreview)
                     setCompositeBakedModeForDisplay(true);

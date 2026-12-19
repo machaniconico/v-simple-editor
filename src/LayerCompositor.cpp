@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cfenv>
 #include <memory>
 
 // ===== CompositeLayer — name helpers =====
@@ -223,54 +224,68 @@ bool LayerCompositor::setLayerProperty(int index, const QString &property, const
 
 // ===== Blend math — single channel (normalised 0-1) =====
 
+namespace {
+
+// The formulas live here once. Instantiating on the mode lets the row loop
+// below carry no per-pixel switch; blendChannel() dispatches to the same code.
+template <BlendMode Mode>
+inline double blendChannelFor(double base, double top)
+{
+    if constexpr (Mode == BlendMode::Add) {
+        return qMin(base + top, 1.0);
+    } else if constexpr (Mode == BlendMode::Multiply) {
+        return base * top;
+    } else if constexpr (Mode == BlendMode::Screen) {
+        return 1.0 - (1.0 - base) * (1.0 - top);
+    } else if constexpr (Mode == BlendMode::Overlay) {
+        return base < 0.5
+            ? 2.0 * base * top
+            : 1.0 - 2.0 * (1.0 - base) * (1.0 - top);
+    } else if constexpr (Mode == BlendMode::SoftLight) {
+        // Pegtop formula
+        return (1.0 - 2.0 * top) * base * base + 2.0 * top * base;
+    } else if constexpr (Mode == BlendMode::HardLight) {
+        return top < 0.5
+            ? 2.0 * base * top
+            : 1.0 - 2.0 * (1.0 - base) * (1.0 - top);
+    } else if constexpr (Mode == BlendMode::Difference) {
+        return qAbs(base - top);
+    } else if constexpr (Mode == BlendMode::Exclusion) {
+        return base + top - 2.0 * base * top;
+    } else if constexpr (Mode == BlendMode::ColorDodge) {
+        if (top >= 1.0) return 1.0;
+        return qMin(base / (1.0 - top), 1.0);
+    } else if constexpr (Mode == BlendMode::ColorBurn) {
+        if (top <= 0.0) return 0.0;
+        return qMax(1.0 - (1.0 - base) / top, 0.0);
+    } else if constexpr (Mode == BlendMode::Darken) {
+        return qMin(base, top);
+    } else if constexpr (Mode == BlendMode::Lighten) {
+        return qMax(base, top);
+    } else {
+        static_assert(Mode == BlendMode::Normal, "unhandled BlendMode");
+        return top;
+    }
+}
+
+} // namespace
+
 double LayerCompositor::blendChannel(double base, double top, BlendMode mode)
 {
     switch (mode) {
-        case BlendMode::Normal:
-            return top;
-
-        case BlendMode::Add:
-            return qMin(base + top, 1.0);
-
-        case BlendMode::Multiply:
-            return base * top;
-
-        case BlendMode::Screen:
-            return 1.0 - (1.0 - base) * (1.0 - top);
-
-        case BlendMode::Overlay:
-            return base < 0.5
-                ? 2.0 * base * top
-                : 1.0 - 2.0 * (1.0 - base) * (1.0 - top);
-
-        case BlendMode::SoftLight:
-            // Pegtop formula
-            return (1.0 - 2.0 * top) * base * base + 2.0 * top * base;
-
-        case BlendMode::HardLight:
-            return top < 0.5
-                ? 2.0 * base * top
-                : 1.0 - 2.0 * (1.0 - base) * (1.0 - top);
-
-        case BlendMode::Difference:
-            return qAbs(base - top);
-
-        case BlendMode::Exclusion:
-            return base + top - 2.0 * base * top;
-
-        case BlendMode::ColorDodge:
-            if (top >= 1.0) return 1.0;
-            return qMin(base / (1.0 - top), 1.0);
-
-        case BlendMode::ColorBurn:
-            if (top <= 0.0) return 0.0;
-            return qMax(1.0 - (1.0 - base) / top, 0.0);
-
-        case BlendMode::Darken:
-            return qMin(base, top);
-
-        case BlendMode::Lighten:
-            return qMax(base, top);
+        case BlendMode::Normal:     return blendChannelFor<BlendMode::Normal>(base, top);
+        case BlendMode::Add:        return blendChannelFor<BlendMode::Add>(base, top);
+        case BlendMode::Multiply:   return blendChannelFor<BlendMode::Multiply>(base, top);
+        case BlendMode::Screen:     return blendChannelFor<BlendMode::Screen>(base, top);
+        case BlendMode::Overlay:    return blendChannelFor<BlendMode::Overlay>(base, top);
+        case BlendMode::SoftLight:  return blendChannelFor<BlendMode::SoftLight>(base, top);
+        case BlendMode::HardLight:  return blendChannelFor<BlendMode::HardLight>(base, top);
+        case BlendMode::Difference: return blendChannelFor<BlendMode::Difference>(base, top);
+        case BlendMode::Exclusion:  return blendChannelFor<BlendMode::Exclusion>(base, top);
+        case BlendMode::ColorDodge: return blendChannelFor<BlendMode::ColorDodge>(base, top);
+        case BlendMode::ColorBurn:  return blendChannelFor<BlendMode::ColorBurn>(base, top);
+        case BlendMode::Darken:     return blendChannelFor<BlendMode::Darken>(base, top);
+        case BlendMode::Lighten:    return blendChannelFor<BlendMode::Lighten>(base, top);
     }
     return top;
 }
@@ -313,13 +328,115 @@ QRgb LayerCompositor::blendPixel(QRgb base, QRgb top, BlendMode mode, double opa
         qBound(0, static_cast<int>(outA * 255.0 + 0.5), 255));
 }
 
+// ===== Row blending (mode resolved once per row) =====
+
+namespace {
+
+// Same arithmetic, in the same order, as LayerCompositor::blendPixel. The two
+// must stay in step: blendImagesSerial (blendPixel) is the reference that the
+// banded path (these rows) is compared against byte for byte.
+template <BlendMode Mode>
+void blendRowTemplated(QRgb *baseLine, const QRgb *topLine, int w, double opacity)
+{
+    for (int x = 0; x < w; ++x) {
+        const QRgb base = baseLine[x];
+        const QRgb top = topLine[x];
+
+        double topA = qAlpha(top) / 255.0 * opacity;
+        if (topA <= 0.0)
+            continue;
+
+        double baseR = qRed(base)   / 255.0;
+        double baseG = qGreen(base) / 255.0;
+        double baseB = qBlue(base)  / 255.0;
+        double baseA = qAlpha(base) / 255.0;
+
+        double topR = qRed(top)   / 255.0;
+        double topG = qGreen(top) / 255.0;
+        double topB = qBlue(top)  / 255.0;
+
+        double blendR = blendChannelFor<Mode>(baseR, topR);
+        double blendG = blendChannelFor<Mode>(baseG, topG);
+        double blendB = blendChannelFor<Mode>(baseB, topB);
+
+        double outA = topA + baseA * (1.0 - topA);
+        if (outA <= 0.0) {
+            baseLine[x] = qRgba(0, 0, 0, 0);
+            continue;
+        }
+
+        double outR = (topA * ((1.0 - baseA) * topR + baseA * blendR) + baseR * baseA * (1.0 - topA)) / outA;
+        double outG = (topA * ((1.0 - baseA) * topG + baseA * blendG) + baseG * baseA * (1.0 - topA)) / outA;
+        double outB = (topA * ((1.0 - baseA) * topB + baseA * blendB) + baseB * baseA * (1.0 - topA)) / outA;
+
+        baseLine[x] = qRgba(
+            qBound(0, static_cast<int>(outR * 255.0 + 0.5), 255),
+            qBound(0, static_cast<int>(outG * 255.0 + 0.5), 255),
+            qBound(0, static_cast<int>(outB * 255.0 + 0.5), 255),
+            qBound(0, static_cast<int>(outA * 255.0 + 0.5), 255));
+    }
+}
+
+void blendRow(QRgb *baseLine, const QRgb *topLine, int w, BlendMode mode, double opacity)
+{
+    switch (mode) {
+        case BlendMode::Normal:     break;
+        case BlendMode::Add:        return blendRowTemplated<BlendMode::Add>(baseLine, topLine, w, opacity);
+        case BlendMode::Multiply:   return blendRowTemplated<BlendMode::Multiply>(baseLine, topLine, w, opacity);
+        case BlendMode::Screen:     return blendRowTemplated<BlendMode::Screen>(baseLine, topLine, w, opacity);
+        case BlendMode::Overlay:    return blendRowTemplated<BlendMode::Overlay>(baseLine, topLine, w, opacity);
+        case BlendMode::SoftLight:  return blendRowTemplated<BlendMode::SoftLight>(baseLine, topLine, w, opacity);
+        case BlendMode::HardLight:  return blendRowTemplated<BlendMode::HardLight>(baseLine, topLine, w, opacity);
+        case BlendMode::Difference: return blendRowTemplated<BlendMode::Difference>(baseLine, topLine, w, opacity);
+        case BlendMode::Exclusion:  return blendRowTemplated<BlendMode::Exclusion>(baseLine, topLine, w, opacity);
+        case BlendMode::ColorDodge: return blendRowTemplated<BlendMode::ColorDodge>(baseLine, topLine, w, opacity);
+        case BlendMode::ColorBurn:  return blendRowTemplated<BlendMode::ColorBurn>(baseLine, topLine, w, opacity);
+        case BlendMode::Darken:     return blendRowTemplated<BlendMode::Darken>(baseLine, topLine, w, opacity);
+        case BlendMode::Lighten:    return blendRowTemplated<BlendMode::Lighten>(baseLine, topLine, w, opacity);
+    }
+    // Normal, and any out-of-range value (blendChannel returns top for those).
+    blendRowTemplated<BlendMode::Normal>(baseLine, topLine, w, opacity);
+}
+
+// Gives the current thread the given rounding mode for one scope and puts its
+// own back afterwards. A negative mode leaves the thread untouched.
+class ScopedRoundingMode
+{
+public:
+    explicit ScopedRoundingMode(int mode)
+    {
+        if (mode < 0)
+            return;
+        const int current = std::fegetround();
+        if (current != mode) {
+            m_previous = current;
+            std::fesetround(mode);
+        }
+    }
+    ~ScopedRoundingMode()
+    {
+        if (m_previous >= 0)
+            std::fesetround(m_previous);
+    }
+    ScopedRoundingMode(const ScopedRoundingMode &) = delete;
+    ScopedRoundingMode &operator=(const ScopedRoundingMode &) = delete;
+
+private:
+    int m_previous = -1;
+};
+
+} // namespace
+
 // ===== Image-level blending =====
 
 QImage LayerCompositor::blendImagesSerial(const QImage &base, const QImage &top,
                                           BlendMode mode, double opacity)
 {
     QImage result = base.convertToFormat(QImage::Format_ARGB32);
-    QImage topImg = top.convertToFormat(QImage::Format_ARGB32);
+    const QImage topImg = (top.format() == QImage::Format_ARGB32)
+        ? top : top.convertToFormat(QImage::Format_ARGB32);
+    if (result.isNull() || topImg.isNull())
+        return result;
 
     int w = qMin(result.width(),  topImg.width());
     int h = qMin(result.height(), topImg.height());
@@ -343,16 +460,25 @@ QImage LayerCompositor::blendImages(const QImage &base, const QImage &top,
     const int w = qMin(base.width(),  top.width());
     const int h = qMin(base.height(), top.height());
     const int bands = qMin(QThread::idealThreadCount(), h / 64);
-    if (bands <= 1 || static_cast<qint64>(w) * h < kMinBandedPixels)
+    // Pool workers do not take over the caller's rounding mode, so each one
+    // adopts it below. If it cannot be read, stay on the calling thread.
+    const int callerRound = std::fegetround();
+    if (bands <= 1 || static_cast<qint64>(w) * h < kMinBandedPixels
+        || callerRound < 0)
         return blendImagesSerial(base, top, mode, opacity);
 
     QImage result = base.convertToFormat(QImage::Format_ARGB32);
-    const QImage topImg = top.convertToFormat(QImage::Format_ARGB32);
+    const QImage topImg = (top.format() == QImage::Format_ARGB32)
+        ? top : top.convertToFormat(QImage::Format_ARGB32);
+    if (result.isNull() || topImg.isNull() || w <= 0 || h <= 0)
+        return result;
 
     // Take both pointers once before spawning so the detach happens here,
     // not concurrently in the workers.
     uchar *baseBits = result.bits();
     const uchar *topBits = topImg.constBits();
+    if (!baseBits || !topBits)
+        return result;
     const qsizetype baseStride = result.bytesPerLine();
     const qsizetype topStride = topImg.bytesPerLine();
 
@@ -368,6 +494,7 @@ QImage LayerCompositor::blendImages(const QImage &base, const QImage &top,
     auto bandState = std::make_shared<Bands>();
     const int rowsPerBand = h / qMax(bands, 1);
     auto runBands = [=]() {
+        const ScopedRoundingMode rounding(callerRound);
         for (;;) {
             const int i = bandState->next.fetch_add(1);
             if (i >= bands)
@@ -375,16 +502,23 @@ QImage LayerCompositor::blendImages(const QImage &base, const QImage &top,
             const int y0 = i * rowsPerBand;
             const int y1 = (i == bands - 1) ? h : y0 + rowsPerBand;
             for (int y = y0; y < y1; ++y) {
-                QRgb *baseLine = reinterpret_cast<QRgb *>(baseBits + y * baseStride);
-                const QRgb *topLine = reinterpret_cast<const QRgb *>(topBits + y * topStride);
-                for (int x = 0; x < w; ++x)
-                    baseLine[x] = blendPixel(baseLine[x], topLine[x], mode, opacity);
+                QRgb *baseLine = reinterpret_cast<QRgb *>(
+                    baseBits + static_cast<qsizetype>(y) * baseStride);
+                const QRgb *topLine = reinterpret_cast<const QRgb *>(
+                    topBits + static_cast<qsizetype>(y) * topStride);
+                blendRow(baseLine, topLine, w, mode, opacity);
             }
             bandState->done.release();
         }
     };
-    for (int i = 1; i < bands; ++i)
-        QThreadPool::globalInstance()->tryStart(runBands);
+    // Nothing may leave this scope while a started worker still writes into
+    // result. If spawning throws, stop spawning: runBands() below drains the
+    // remaining bands and acquire() waits for those the workers claimed.
+    try {
+        for (int i = 1; i < bands; ++i)
+            QThreadPool::globalInstance()->tryStart(runBands);
+    } catch (...) {
+    }
     runBands();
     bandState->done.acquire(bands);
 
@@ -453,7 +587,8 @@ QImage LayerCompositor::compositeFrame(const QVector<CompositeLayer> &layers,
             layerImage = QImage(layer.sourcePath);
             if (layerImage.isNull())
                 return QImage();
-            layerImage = layerImage.convertToFormat(QImage::Format_ARGB32);
+            if (layerImage.format() != QImage::Format_ARGB32)
+                layerImage = layerImage.convertToFormat(QImage::Format_ARGB32);
         } else {
             return QImage();
         }

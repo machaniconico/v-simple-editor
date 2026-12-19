@@ -4432,6 +4432,26 @@ Timeline::Timeline(QWidget *parent) : QWidget(parent)
 {
     setObjectName(QStringLiteral("mainTimeline"));
     m_undoManager = new UndoManager(this);
+    connect(m_undoManager, &UndoManager::undoAddedMarkers, this, [this](QVector<Marker> &markers) {
+        QSet<int> ids;
+        for (const Marker &marker : std::as_const(markers))
+            ids.insert(marker.id);
+        QVector<Marker> kept;
+        markers.clear();
+        for (const Marker &marker : std::as_const(m_markersData)) {
+            if (ids.contains(marker.id))
+                markers.append(marker);
+            else
+                kept.append(marker);
+        }
+        if (!markers.isEmpty())
+            replaceMarkers(kept, false);
+    }, Qt::DirectConnection);
+    connect(m_undoManager, &UndoManager::redoAddedMarkers, this, [this](const QVector<Marker> &markers) {
+        QVector<Marker> restored = m_markersData;
+        restored += markers;
+        replaceMarkers(restored, false);
+    });
     // Coalesce sequenceChanged storm: drag/scrub events used to emit on
     // every mouse-move (~30 Hz), each driving AudioMixer::seekTo +
     // QAudioSink stop/restart synchronously on the main thread. The 50 ms
@@ -15385,7 +15405,7 @@ void Timeline::saveUndoSnapshot(const TimelineState &snapshot, const QString &la
     updateConnectionOverlay();
 }
 
-void Timeline::saveUndoState(const QString &description)
+void Timeline::saveUndoState(const QString &description, const QVector<Marker> &addedMarkers)
 {
     emit aboutToSaveUndoState();
     // An emptied history (load / new project: UndoManager::clear) starts from
@@ -15394,7 +15414,7 @@ void Timeline::saveUndoState(const QString &description)
         clearReconcileBaseline();
     reconcileConnectedClips();
     flushPendingKeyRemap();
-    m_undoManager->saveState(currentState(), description);
+    m_undoManager->saveState(currentState(), description, addedMarkers);
     puppet::recordTimelineUndoSnapshot(this, m_undoManager->currentIndex());
     captureReconcileBaseline();
     updateConnectionOverlay();
@@ -16994,7 +17014,21 @@ bool Timeline::createSequence(const QString &name,
                               const QVector<QVector<ClipInfo>> &videoTracks,
                               const QVector<QVector<ClipInfo>> &audioTracks)
 {
+    return createSequence(name, videoTracks, audioTracks, 0, 0, 0.0);
+}
+
+bool Timeline::createSequence(const QString &name,
+                              const QVector<QVector<ClipInfo>> &videoTracks,
+                              const QVector<QVector<ClipInfo>> &audioTracks,
+                              int width, int height, double fps,
+                              const QVector<Marker> &markers)
+{
     if (name.trimmed().isEmpty()) return false;
+    // Same normalization as createSequenceWithSettings; invalid input = inherit.
+    const bool hasCustom = (width > 0 && height > 0 && std::isfinite(fps) && fps > 0.0);
+    const int normW = hasCustom ? qBound(2, width & ~1, 7680) : 0;
+    const int normH = hasCustom ? qBound(2, height & ~1, 7680) : 0;
+    const double normFps = hasCustom ? std::clamp(fps, 1.0, 240.0) : 0.0;
     captureExternalTrackState();
     // Sequence navigation does not push undo. Preserve the actual pre-create
     // active ID in the existing top entry, including navigation since its save.
@@ -17010,6 +17044,9 @@ bool Timeline::createSequence(const QString &name,
     // creation was undone.
     m_parkedSidecarsBySequence.remove(sequence.id);
     sequence.name = name.trimmed();
+    sequence.width = normW;
+    sequence.height = normH;
+    sequence.fps = normFps;
     sequence.videoTracks = videoTracks;
     sequence.audioTracks = audioTracks;
     if (sequence.videoTracks.isEmpty()) sequence.videoTracks.append(QVector<ClipInfo>{});
@@ -17021,7 +17058,17 @@ bool Timeline::createSequence(const QString &name,
     }
     // Sequence navigation preserves the existing carrier keys; remapping is
     // only valid for clip mutations within the same sequence.
-    saveUndoState(QStringLiteral("新規シーケンス"));
+    QVector<Marker> addedMarkers = markers;
+    for (Marker &marker : addedMarkers)
+        marker.id = m_nextMarkerId++;
+    if (!addedMarkers.isEmpty()) {
+        QVector<Marker> combined = m_markersData;
+        combined += addedMarkers;
+        replaceMarkers(combined, false);
+    }
+    saveUndoState(QStringLiteral("新規シーケンス"), addedMarkers);
+    if (hasCustom)
+        emit sequenceSettingsChanged(sequence.id, normW, normH, normFps);
     // US-1408: EDL / FCPXML imports (GUI and MCP) land here with clips; an empty
     // "new sequence" has nothing to judge.
     bool hasClips = false;
@@ -18150,6 +18197,13 @@ int Timeline::prevMarkerBefore(qint64 timelineUs) const
 
 void Timeline::setMarkers(const QVector<Marker> &markers)
 {
+    // Replacing the marker list can reuse IDs from earlier imports.
+    m_undoManager->clearAddedMarkers();
+    replaceMarkers(markers, true);
+}
+
+void Timeline::replaceMarkers(const QVector<Marker> &markers, bool resetIds)
+{
     m_markersData = markers;
     for (Marker &m : m_markersData) {
         m.timelineUs = qMax<qint64>(0, m.timelineUs);
@@ -18163,7 +18217,7 @@ void Timeline::setMarkers(const QVector<Marker> &markers)
     // with serialized ids from a loaded project.
     int maxId = 0;
     for (const auto &m : m_markersData) maxId = qMax(maxId, m.id);
-    m_nextMarkerId = maxId + 1;
+    m_nextMarkerId = resetIds ? maxId + 1 : qMax(m_nextMarkerId, maxId + 1);
     if (m_markerLane) m_markerLane->update();
     emit markersChanged();
 }

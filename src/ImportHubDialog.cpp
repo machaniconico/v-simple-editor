@@ -58,6 +58,18 @@ ImportHubDialog::ImportHubDialog(QWidget* parent)
     fcpxmlButton->setToolTip(tr("素材クリップと接続クリップを、lane ごとに 1 トラックで新規シーケンスに読み込みます (トラック数の上限なし)。未対応要素は警告として報告します。"));
     connect(fcpxmlButton, &QPushButton::clicked, this, &ImportHubDialog::onFcpxmlBrowseClicked);
     root->addWidget(fcpxmlButton);
+    auto *xmemlButton = new QPushButton(tr("Premiere / DaVinci XML (FCP7) を読み込み…"), this);
+    xmemlButton->setToolTip(tr("Adobe Premiere Pro や DaVinci Resolve の FCP7 XML (.xml / xmeml) を新規シーケンスに読み込みます。"));
+    connect(xmemlButton, &QPushButton::clicked, this, &ImportHubDialog::onXmemlBrowseClicked);
+    root->addWidget(xmemlButton);
+    auto *prprojButton = new QPushButton(tr("Premiere Pro プロジェクト (.prproj) を読み込み…"), this);
+    prprojButton->setToolTip(tr("Adobe Premiere Pro プロジェクト (.prproj) からシーケンス・トラック・クリップ構成を抽出して読み込みます。"));
+    connect(prprojButton, &QPushButton::clicked, this, &ImportHubDialog::onPrprojBrowseClicked);
+    root->addWidget(prprojButton);
+    auto *drpButton = new QPushButton(tr("DaVinci Resolve プロジェクト (.drp) を読み込み…"), this);
+    drpButton->setToolTip(tr("DaVinci Resolve プロジェクト (.drp) からタイムライン構成を抽出して読み込みます。"));
+    connect(drpButton, &QPushButton::clicked, this, &ImportHubDialog::onDrpBrowseClicked);
+    root->addWidget(drpButton);
     setLayout(root);
 }
 
@@ -477,4 +489,25 @@ void ImportHubDialog::onFcpxmlBrowseClicked()
     const QString path = QFileDialog::getOpenFileName(this, tr("FCPXML を読み込み"),
         QString(), tr("FCPXML ファイル (*.fcpxml);;すべてのファイル (*)"));
     if (!path.isEmpty()) emit fcpxmlImportRequested(path);
+}
+
+void ImportHubDialog::onXmemlBrowseClicked()
+{
+    const QString path = QFileDialog::getOpenFileName(this, tr("Premiere / DaVinci XML (FCP7) を読み込み"),
+        QString(), tr("FCP7 / Premiere / DaVinci XML (*.xml);;すべてのファイル (*)"));
+    if (!path.isEmpty()) emit xmemlImportRequested(path);
+}
+
+void ImportHubDialog::onPrprojBrowseClicked()
+{
+    const QString path = QFileDialog::getOpenFileName(this, tr("Premiere Pro プロジェクトを読み込み"),
+        QString(), tr("Premiere Pro プロジェクト (*.prproj);;すべてのファイル (*)"));
+    if (!path.isEmpty()) emit prprojImportRequested(path);
+}
+
+void ImportHubDialog::onDrpBrowseClicked()
+{
+    const QString path = QFileDialog::getOpenFileName(this, tr("DaVinci Resolve プロジェクトを読み込み"),
+        QString(), tr("DaVinci Resolve プロジェクト (*.drp);;すべてのファイル (*)"));
+    if (!path.isEmpty()) emit drpImportRequested(path);
 }

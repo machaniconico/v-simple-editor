@@ -35,6 +35,18 @@ int callCountForTest();
 void apply(float &r, float &g, float &b, const HueSatWarp &warp);
 }
 
+// 行単位の並列実行 (専用スレッドプール)。各行の計算が行分割に依存しない処理だけに使う。
+namespace videoeffect {
+// <= 0 は自動 (std::max(1, QThread::idealThreadCount()))、>= 1 はワーカー数をその値に固定する。
+void setWorkerThreadCountForTest(int count);
+// 現在の実効ワーカー数 (自動時は idealThreadCount() 由来の値)。
+int workerThreadCountForTest();
+// [0, height) を grain 行以上のチャンクに分けて fn(yStart, yEnd) を実行し、全チャンクの完了を待つ。
+// 入れ子 (fn 内からの呼び出し) は呼び出したスレッドで逐次実行する。呼び出し側スレッドの
+// thread_local な挙動フラグは実行中のワーカーにも引き継がれる。
+void parallelRows(int height, int grain, const std::function<void(int yStart, int yEnd)> &fn);
+}
+
 struct ColorCorrection {
     double brightness = 0.0;    // -100 to 100
     double contrast = 0.0;      // -100 to 100

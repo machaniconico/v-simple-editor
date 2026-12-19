@@ -23,6 +23,7 @@ extern "C" {
 #include <libavutil/opt.h>
 #include <libavutil/imgutils.h>
 #include <libavutil/mastering_display_metadata.h>
+#include <libavutil/mathematics.h>
 #include <libavutil/pixdesc.h>
 #include <libavutil/samplefmt.h>
 }
@@ -449,10 +450,18 @@ FrameEncoder::FrameEncoder() = default;
 
 FrameEncoder::~FrameEncoder()
 {
-    if (m_opened && !m_finalized) {
+    if (m_opened && !m_finalized && !m_aborted) {
         // Best-effort cleanup if the user forgot to call finalize().
         finalize();
     }
+    releaseAll();
+}
+
+void FrameEncoder::abort()
+{
+    if (m_aborted) return;
+    m_aborted = true;
+    m_opened = false;
     releaseAll();
 }
 
@@ -465,7 +474,15 @@ void FrameEncoder::releaseAll()
 {
     if (m_rgbaToYuvCtx) { sws_freeContext(m_rgbaToYuvCtx); m_rgbaToYuvCtx = nullptr; }
     if (m_rgbToYuvCtx) { sws_freeContext(m_rgbToYuvCtx); m_rgbToYuvCtx = nullptr; }
+    m_rgbToYuvSrcFmt = AV_PIX_FMT_NONE;
     if (m_scratchFrame) { av_frame_free(&m_scratchFrame); }
+    swr_free(&m_resampler);
+    av_channel_layout_uninit(&m_resamplerInLayout);
+    m_resamplerInFormat = AV_SAMPLE_FMT_NONE;
+    m_resamplerInRate = 0;
+    av_frame_free(&m_convertedAudio);
+    m_audioSourceTimeBase = {0, 1};
+    m_audioOrigin = m_lastAudioPts = AV_NOPTS_VALUE;
     if (m_audioScratchFrame) { av_frame_free(&m_audioScratchFrame); }
     if (m_audioFifo) { av_audio_fifo_free(m_audioFifo); m_audioFifo = nullptr; }
     if (m_audioEncCtx) { avcodec_free_context(&m_audioEncCtx); }
@@ -485,6 +502,7 @@ void FrameEncoder::releaseAll()
     m_audioOutStream = nullptr;
     m_audioInStreamIndex = -1;
     m_audioNextPts = 0;
+    m_singlePassAudioPaddedSamples = 0;
     m_audioPtsInitialized = false;
     m_audioEncode = false;
 }
@@ -845,6 +863,16 @@ bool FrameEncoder::configureAudioPassthrough(const std::string& audioSourcePath)
     }
 
     AVFormatContext* inFmt = nullptr;
+    if (m_shouldCancel) {
+        inFmt = avformat_alloc_context();
+        if (!inFmt) return false;
+        inFmt->interrupt_callback = {
+            [](void* opaque) -> int {
+                return static_cast<FrameEncoder*>(opaque)->m_shouldCancel();
+            }, this
+        };
+    }
+    ++m_audioReopenCount;
     int rc = avformat_open_input(&inFmt, audioSourcePath.c_str(), nullptr, nullptr);
     if (rc < 0) {
         logAudioPassthroughDisabled(audioSourcePath,
@@ -882,41 +910,226 @@ bool FrameEncoder::configureAudioPassthrough(const std::string& audioSourcePath)
         return false;
     }
 
-    AVCodecParameters* copiedParams = avcodec_parameters_alloc();
-    if (!copiedParams) {
-        logAudioPassthroughDisabled(audioSourcePath, "failed to allocate audio codec parameters");
+    if (!configureAudioCopy(inStream)) {
+        logAudioPassthroughDisabled(audioSourcePath, "failed to copy audio stream");
         avformat_close_input(&inFmt);
         return false;
     }
-
-    rc = avcodec_parameters_copy(copiedParams, inStream->codecpar);
-    if (rc < 0) {
-        logAudioPassthroughDisabled(audioSourcePath,
-                                    "codec parameter copy failed: " + ffmpegErrorString(rc));
-        avcodec_parameters_free(&copiedParams);
-        avformat_close_input(&inFmt);
-        return false;
-    }
-    copiedParams->codec_tag = 0;
-
-    AVStream* outStream = avformat_new_stream(m_outFmt, nullptr);
-    if (!outStream) {
-        logAudioPassthroughDisabled(audioSourcePath, "failed to create output audio stream");
-        avcodec_parameters_free(&copiedParams);
-        avformat_close_input(&inFmt);
-        return false;
-    }
-
-    avcodec_parameters_free(&outStream->codecpar);
-    outStream->codecpar = copiedParams;
-    copiedParams = nullptr;
-    outStream->time_base = inStream->time_base;
-
     m_audioInFmt = inFmt;
     m_audioInStream = inStream;
-    m_audioOutStream = outStream;
     m_audioInStreamIndex = streamIndex;
     return true;
+}
+
+bool FrameEncoder::isAudioCodecMp4Compatible(AVCodecID codec)
+{
+    switch (codec) {
+    case AV_CODEC_ID_AAC:
+    case AV_CODEC_ID_MP3:
+    case AV_CODEC_ID_ALAC:
+    case AV_CODEC_ID_AC3:
+    case AV_CODEC_ID_EAC3:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool FrameEncoder::configureAudioCopy(const AVStream* stream)
+{
+    AVCodecParameters* params = avcodec_parameters_alloc();
+    if (!params) return false;
+    if (avcodec_parameters_copy(params, stream->codecpar) < 0) {
+        avcodec_parameters_free(&params);
+        return false;
+    }
+    params->codec_tag = 0;
+    m_audioOutStream = avformat_new_stream(m_outFmt, nullptr);
+    if (!m_audioOutStream) {
+        avcodec_parameters_free(&params);
+        return false;
+    }
+    avcodec_parameters_free(&m_audioOutStream->codecpar);
+    m_audioOutStream->codecpar = params;
+    m_audioOutStream->time_base = m_audioSourceTimeBase = stream->time_base;
+    m_audioOrigin = stream->start_time;
+    return true;
+}
+
+bool FrameEncoder::pushAudioPacket(const AVPacket* packet)
+{
+    if (!isOpen() || !packet || !m_audioOutStream || m_audioEncode || m_audioInFmt
+        || (m_shouldCancel && m_shouldCancel())) return false;
+    AVPacket* copy = av_packet_clone(packet);
+    if (!copy) return false;
+
+    // Retain negative AAC priming timestamps when the stream declares its origin.
+    if (m_audioOrigin == AV_NOPTS_VALUE)
+        m_audioOrigin = copy->pts != AV_NOPTS_VALUE ? copy->pts : copy->dts;
+    if (copy->pts != AV_NOPTS_VALUE) copy->pts -= m_audioOrigin;
+    if (copy->dts != AV_NOPTS_VALUE) copy->dts -= m_audioOrigin;
+    av_packet_rescale_ts(copy, m_audioSourceTimeBase, m_audioOutStream->time_base);
+    // Matroska can omit packet durations (notably ALAC). Without a
+    // duration the last sample falls outside the MP4 edit list.
+    if (copy->pts == AV_NOPTS_VALUE)
+        copy->pts = copy->dts == AV_NOPTS_VALUE ? m_audioNextPts : copy->dts;
+    if (copy->dts == AV_NOPTS_VALUE) copy->dts = copy->pts;
+    if (copy->duration <= 0) {
+        AVCodecParameters* params = m_audioOutStream->codecpar;
+        const int samples = av_get_audio_frame_duration2(params, copy->size);
+        if (samples > 0 && params->sample_rate > 0)
+            copy->duration = av_rescale_q(samples, AVRational{1, params->sample_rate},
+                                          m_audioOutStream->time_base);
+        else if (m_lastAudioPts != AV_NOPTS_VALUE && copy->pts > m_lastAudioPts)
+            copy->duration = copy->pts - m_lastAudioPts;
+        else
+            copy->duration = 1;
+    }
+    const int64_t pts = copy->pts;
+    const int64_t nextPts = pts + copy->duration;
+    copy->stream_index = m_audioOutStream->index;
+    copy->pos = -1;
+    const int rc = av_interleaved_write_frame(m_outFmt, copy);
+    av_packet_free(&copy);
+    if (rc < 0) {
+        if (m_shouldCancel && m_shouldCancel()) return false;
+        std::fprintf(stderr, "FrameEncoder: warning: skipping audio packet: %s\n",
+                     ffmpegErrorString(rc).c_str());
+        return true;
+    }
+    m_lastAudioPts = pts;
+    m_audioNextPts = nextPts;
+    return true;
+}
+
+bool FrameEncoder::pushDecodedAudioFrame(const AVFrame* frame)
+{
+    if (!isOpen() || !m_audioEncode || !frame) return false;
+    // 入力のサンプルレート / チャンネルレイアウト / サンプル形式が作成時と
+    // 変わったら、旧 resampler の遅延サンプルを吐き出してから作り直す
+    // (そのままだと swr_convert_frame が AVERROR_INPUT_CHANGED で失敗する)。
+    if (m_resampler
+        && (frame->sample_rate != m_resamplerInRate
+            || frame->format != m_resamplerInFormat
+            || av_channel_layout_compare(&frame->ch_layout, &m_resamplerInLayout) != 0)) {
+        if (!convertAudio(nullptr)) return false;
+        swr_free(&m_resampler);
+        av_channel_layout_uninit(&m_resamplerInLayout);
+        m_resamplerInFormat = AV_SAMPLE_FMT_NONE;
+        m_resamplerInRate = 0;
+    }
+    if (!m_resampler) {
+        if (!m_convertedAudio) m_convertedAudio = av_frame_alloc();
+        if (!m_convertedAudio) return false;
+        AVChannelLayout inputLayout = frame->ch_layout;
+        if (swr_alloc_set_opts2(&m_resampler, &m_audioEncCtx->ch_layout,
+                                m_audioEncCtx->sample_fmt, m_audioEncCtx->sample_rate,
+                                &inputLayout, static_cast<AVSampleFormat>(frame->format),
+                                frame->sample_rate, 0, nullptr) < 0
+            || swr_init(m_resampler) < 0) {
+            swr_free(&m_resampler);
+            return false;
+        }
+        if (av_channel_layout_copy(&m_resamplerInLayout, &frame->ch_layout) < 0) {
+            swr_free(&m_resampler);
+            return false;
+        }
+        m_resamplerInFormat = frame->format;
+        m_resamplerInRate = frame->sample_rate;
+    }
+    return convertAudio(frame);
+}
+
+bool FrameEncoder::convertAudio(const AVFrame* input)
+{
+    const int sampleRate = m_audioEncCtx->sample_rate;
+    const int jitterSamples = sampleRate / 100;
+    const int64_t maxCorrectionSamples = int64_t{10} * sampleRate;
+    int64_t targetSamplePts = AV_NOPTS_VALUE;
+    int64_t resamplerDelay = 0;
+    if (input && m_audioSourceTimeBase.num > 0 && m_audioSourceTimeBase.den > 0) {
+        const int64_t ts = input->best_effort_timestamp != AV_NOPTS_VALUE
+            ? input->best_effort_timestamp : input->pts;
+        if (ts != AV_NOPTS_VALUE) {
+            targetSamplePts = av_rescale_q(av_sat_sub64(ts, m_audioOrigin),
+                                           m_audioSourceTimeBase, AVRational{1, sampleRate});
+            resamplerDelay = swr_get_delay(m_resampler, sampleRate);
+        }
+    }
+
+    // A null input drains any delayed samples before the FIFO is flushed.
+    do {
+        if (m_shouldCancel && m_shouldCancel()) return false;
+        AVFrame* out = m_convertedAudio;
+        av_frame_unref(out);
+        out->sample_rate = sampleRate;
+        out->format = m_audioEncCtx->sample_fmt;
+        if (av_channel_layout_copy(&out->ch_layout, &m_audioEncCtx->ch_layout) < 0)
+            return false;
+        const int rc = swr_convert_frame(m_resampler, out, input);
+        if (rc < 0) {
+            // 変換失敗を成功扱いで握りつぶすと音声が黙って欠落するので失敗を返す。
+            std::fprintf(stderr, "FrameEncoder: audio resample failed: %s\n",
+                         ffmpegErrorString(rc).c_str());
+            return false;
+        }
+        if (targetSamplePts != AV_NOPTS_VALUE) {
+            // Compare the input PTS with the end of all audio accepted so far.
+            const int64_t nextSamplePts = m_audioNextPts + av_audio_fifo_size(m_audioFifo)
+                                        + resamplerDelay;
+            const int64_t delta = av_sat_sub64(targetSamplePts, nextSamplePts);
+            // Several frames can each insert up to ten seconds of silence.
+            const int64_t catchUpLimit = std::max(maxCorrectionSamples, m_singlePassAudioPaddedSamples)
+                                       + jitterSamples * 2;
+            if (delta > jitterSamples) {
+                const int padding = static_cast<int>(std::min(delta, maxCorrectionSamples));
+                if (!pushAudioSilence(padding)) return false;
+                m_singlePassAudioPaddedSamples += padding;
+            } else if (delta < -jitterSamples && delta >= -catchUpLimit) {
+                // Discard samples that overlap audio already queued after a PTS jump.
+                const int64_t behind = -delta;
+                const int64_t dropSamples = std::min<int64_t>(behind, out->nb_samples);
+                m_singlePassAudioPaddedSamples = std::max<int64_t>(
+                    0, m_singlePassAudioPaddedSamples - dropSamples);
+                if (dropSamples == out->nb_samples) break;
+
+                const auto format = m_audioEncCtx->sample_fmt;
+                const bool planar = av_sample_fmt_is_planar(format);
+                const int channels = out->ch_layout.nb_channels;
+                const int planes = planar ? channels : 1;
+                const auto byteOffset = static_cast<size_t>(dropSamples)
+                                      * av_get_bytes_per_sample(format) * (planar ? 1 : channels);
+                for (int plane = 0; plane < planes; ++plane) {
+                    out->extended_data[plane] += byteOffset;
+                }
+                out->nb_samples -= static_cast<int>(dropSamples);
+            }
+        }
+        if (!out->nb_samples) break;
+        if (!pushAudioFrame(out, AV_NOPTS_VALUE)) return false;
+    } while (!input);
+    return true;
+}
+
+bool FrameEncoder::pushAudioSilence(int nbSamples)
+{
+    AVFrame* silence = av_frame_alloc();
+    if (!silence) return false;
+    const int chunkSize = std::min(nbSamples, std::max(1, m_audioEncCtx->frame_size));
+    silence->nb_samples = chunkSize;
+    silence->sample_rate = m_audioEncCtx->sample_rate;
+    silence->format = m_audioEncCtx->sample_fmt;
+    bool ok = av_channel_layout_copy(&silence->ch_layout, &m_audioEncCtx->ch_layout) >= 0
+        && av_frame_get_buffer(silence, 0) >= 0
+        && av_samples_set_silence(silence->extended_data, 0, chunkSize,
+                                  silence->ch_layout.nb_channels, m_audioEncCtx->sample_fmt) >= 0;
+    while (ok && nbSamples > 0) {
+        silence->nb_samples = std::min(nbSamples, chunkSize);
+        ok = pushAudioFrame(silence, AV_NOPTS_VALUE);
+        nbSamples -= silence->nb_samples;
+    }
+    av_frame_free(&silence);
+    return ok;
 }
 
 bool FrameEncoder::configureAudioEncoder(const EncodeRequest& req)
@@ -994,6 +1207,11 @@ bool FrameEncoder::configureAudioEncoder(const EncodeRequest& req)
     }
 
     m_audioOutStream = outStream;
+    if (req.audioStream) {
+        m_audioSourceTimeBase = req.audioStream->time_base;
+        m_audioOrigin = req.audioStream->start_time == AV_NOPTS_VALUE
+            ? 0 : req.audioStream->start_time;
+    }
     m_audioEncode = true;
     m_audioNextPts = 0;
     m_audioPtsInitialized = false;
@@ -1018,6 +1236,10 @@ bool FrameEncoder::drainAudioEncoderPackets()
 
     bool ok = true;
     while (true) {
+        if (m_shouldCancel && m_shouldCancel()) {
+            ok = false;
+            break;
+        }
         const int rc = avcodec_receive_packet(m_audioEncCtx, pkt);
         if (rc == AVERROR(EAGAIN) || rc == AVERROR_EOF) {
             break;
@@ -1026,6 +1248,8 @@ bool FrameEncoder::drainAudioEncoderPackets()
             std::fprintf(stderr,
                          "FrameEncoder: AAC packet receive failed: %s\n",
                          ffmpegErrorString(rc).c_str());
+            if (m_resampler && rc == AVERROR_INVALIDDATA
+                && (!m_shouldCancel || !m_shouldCancel())) break;
             ok = false;
             break;
         }
@@ -1041,6 +1265,9 @@ bool FrameEncoder::drainAudioEncoderPackets()
             std::fprintf(stderr,
                          "FrameEncoder: AAC packet write failed: %s\n",
                          ffmpegErrorString(writeRc).c_str());
+            // Only single-pass proxy audio uses the decoder resampler.
+            // Keep ordinary AAC exports strict, including during flush.
+            if (m_resampler) continue;
             ok = false;
             break;
         }
@@ -1059,6 +1286,8 @@ bool FrameEncoder::sendAudioEncoderFrame(AVFrame* frame)
         std::fprintf(stderr,
                      "FrameEncoder: AAC frame send failed: %s\n",
                      ffmpegErrorString(rc).c_str());
+        if (m_resampler && frame && (rc == AVERROR_INVALIDDATA || rc == AVERROR(EINVAL)))
+            return !m_shouldCancel || !m_shouldCancel();
         return false;
     }
     return drainAudioEncoderPackets();
@@ -1070,6 +1299,7 @@ bool FrameEncoder::encodeAudioFifoSamples(int nbSamples)
         return false;
     }
 
+    if (m_shouldCancel && m_shouldCancel()) return false;
     av_frame_unref(m_audioScratchFrame);
     m_audioScratchFrame->nb_samples = nbSamples;
     m_audioScratchFrame->format = m_audioEncCtx->sample_fmt;
@@ -1182,7 +1412,8 @@ void FrameEncoder::muxAudioPassthroughPackets()
     // Audio tracks passed here are short, pre-rendered assets. Copying them
     // after the video encoder flush is sufficient for this workflow; the muxer
     // interleave queue orders DTS as packets are written.
-    while (av_read_frame(m_audioInFmt, pkt) >= 0) {
+    while ((!m_shouldCancel || !m_shouldCancel())
+           && av_read_frame(m_audioInFmt, pkt) >= 0) {
         if (pkt->stream_index == m_audioInStreamIndex) {
             // Resolve the 0-origin base offset from the first packet's PTS
             // when the container did not advertise a stream start_time.
@@ -1257,6 +1488,12 @@ std::optional<std::string> FrameEncoder::open(const EncodeRequest& req)
     if (req.keepAlpha
         && alphaExportPixelFormat(req.videoCodecName, req.proresProfile) == AV_PIX_FMT_NONE)
         return std::string("このコーデックはアルファを保持できません");
+    m_aborted = false;
+    m_finalized = false;
+    m_audioReopenCount = 0;
+    m_singlePassAudioPaddedSamples = 0;
+    m_videoFramesPushed = 0;
+    m_shouldCancel = req.shouldCancel;
     m_keepAlpha = req.keepAlpha;
     const AVRational fps = effectiveFpsRational(req);
     if (req.width <= 0 || req.height <= 0
@@ -1273,7 +1510,8 @@ std::optional<std::string> FrameEncoder::open(const EncodeRequest& req)
     m_fpsDen = fps.den;
     m_audioStartUs = req.audioStartUs > 0 ? req.audioStartUs : 0;
 
-    if (avformat_alloc_output_context2(&m_outFmt, nullptr, nullptr,
+    if (avformat_alloc_output_context2(&m_outFmt, nullptr,
+                                       req.outputFormat.empty() ? nullptr : req.outputFormat.c_str(),
                                        req.outputPath.c_str()) < 0 || !m_outFmt) {
         return std::string("Failed to create output context");
     }
@@ -1310,6 +1548,11 @@ std::optional<std::string> FrameEncoder::open(const EncodeRequest& req)
         if (!configureAudioEncoder(req)) {
             releaseAll();
             return std::string("Failed to open AAC audio encoder");
+        }
+    } else if (req.singlePassAudio) {
+        if (req.audioStream && !configureAudioCopy(req.audioStream)) {
+            releaseAll();
+            return std::string("Failed to configure audio stream copy");
         }
     } else if (!req.audioSourcePath.empty()) {
         configureAudioPassthrough(req.audioSourcePath);
@@ -1606,53 +1849,71 @@ bool FrameEncoder::pushFrameRgba32(const uchar* rgba, int stride, int64_t pts)
             }
         }
     }
-    AVFrame* frame = av_frame_alloc();
-    if (!frame) return false;
-    frame->format = m_pixFmt;
-    frame->width = m_encCtx->width;
-    frame->height = m_encCtx->height;
-    frame->color_primaries = m_encCtx->color_primaries;
-    frame->color_trc = m_encCtx->color_trc;
-    frame->colorspace = m_encCtx->colorspace;
-    frame->color_range = m_encCtx->color_range;
-    bool ok = av_frame_get_buffer(frame, 0) >= 0;
-    if (ok) {
-        const uint8_t* slices[4] = {rgba, nullptr, nullptr, nullptr};
-        const int strides[4] = {stride, 0, 0, 0};
-        ok = sws_scale(m_rgbaToYuvCtx, slices, strides, 0, m_encCtx->height,
-                       frame->data, frame->linesize) == m_encCtx->height;
-        if (ok) ok = pushFrameNative(frame, pts);
+    // 毎フレームの av_frame_alloc/get_buffer/free を避け、RGB 経路と同じ
+    // スクラッチ YUV フレームを使い回す(形式・サイズ・色メタデータは同一)。
+    if (!ensureScratchFrame() || av_frame_make_writable(m_scratchFrame) < 0)
+        return false;
+    const uint8_t* slices[4] = {rgba, nullptr, nullptr, nullptr};
+    const int strides[4] = {stride, 0, 0, 0};
+    if (sws_scale(m_rgbaToYuvCtx, slices, strides, 0, m_encCtx->height,
+                  m_scratchFrame->data, m_scratchFrame->linesize) != m_encCtx->height)
+        return false;
+    return pushFrameNative(m_scratchFrame, pts);
+}
+
+bool FrameEncoder::ensureScratchFrame()
+{
+    if (m_scratchFrame) return true;
+    m_scratchFrame = av_frame_alloc();
+    if (!m_scratchFrame) return false;
+    m_scratchFrame->format = m_pixFmt;
+    m_scratchFrame->width = m_encCtx->width;
+    m_scratchFrame->height = m_encCtx->height;
+    m_scratchFrame->color_primaries = m_encCtx->color_primaries;
+    m_scratchFrame->color_trc = m_encCtx->color_trc;
+    m_scratchFrame->colorspace = m_encCtx->colorspace;
+    m_scratchFrame->color_range = m_encCtx->color_range;
+    if (av_frame_get_buffer(m_scratchFrame, 0) < 0) {
+        av_frame_free(&m_scratchFrame);
+        return false;
     }
-    av_frame_free(&frame);
-    return ok;
+    return true;
 }
 
 bool FrameEncoder::pushFrameRgb24(const uint8_t* src, int stride, int64_t pts)
 {
+    return pushFramePacked(src, stride, AV_PIX_FMT_RGB24, pts);
+}
+
+bool FrameEncoder::pushFramePacked(const uint8_t* src, int stride,
+                                   int srcPixFmt, int64_t pts)
+{
     if (!m_opened || m_finalized || !m_encCtx || !src) return false;
+    int bpp = 0;
+    switch (srcPixFmt) {
+    case AV_PIX_FMT_RGB24: bpp = 3; break;
+    case AV_PIX_FMT_RGBA:
+    case AV_PIX_FMT_BGRA:  bpp = 4; break;
+    default: return false;
+    }
+    if (stride < m_encCtx->width * bpp) return false;
 
     // Lazy-allocate scratch YUV frame + RGB->YUV swscale context.
-    if (!m_scratchFrame) {
-        m_scratchFrame = av_frame_alloc();
-        if (!m_scratchFrame) return false;
-        m_scratchFrame->format = m_pixFmt;
-        m_scratchFrame->width = m_encCtx->width;
-        m_scratchFrame->height = m_encCtx->height;
-        m_scratchFrame->color_primaries = m_encCtx->color_primaries;
-        m_scratchFrame->color_trc = m_encCtx->color_trc;
-        m_scratchFrame->colorspace = m_encCtx->colorspace;
-        m_scratchFrame->color_range = m_encCtx->color_range;
-        if (av_frame_get_buffer(m_scratchFrame, 0) < 0) {
-            av_frame_free(&m_scratchFrame);
-            return false;
-        }
+    if (!ensureScratchFrame()) return false;
+    // 入力形式が変わったら swscale コンテキストを作り直す(キー = m_rgbToYuvSrcFmt)。
+    if (m_rgbToYuvCtx && m_rgbToYuvSrcFmt != srcPixFmt) {
+        sws_freeContext(m_rgbToYuvCtx);
+        m_rgbToYuvCtx = nullptr;
+        m_rgbToYuvSrcFmt = AV_PIX_FMT_NONE;
     }
     if (!m_rgbToYuvCtx) {
         m_rgbToYuvCtx = sws_getContext(
-            m_encCtx->width, m_encCtx->height, AV_PIX_FMT_RGB24,
+            m_encCtx->width, m_encCtx->height,
+            static_cast<AVPixelFormat>(srcPixFmt),
             m_encCtx->width, m_encCtx->height, m_pixFmt,
             SWS_BILINEAR, nullptr, nullptr, nullptr);
         if (!m_rgbToYuvCtx) return false;
+        m_rgbToYuvSrcFmt = srcPixFmt;
         if (swscolor::matrixEnabledFromEnv()) {
             const AVColorSpace dstCs = swscolor::resolveColorspace(
                 m_encCtx->colorspace, m_encCtx->width, m_encCtx->height);
@@ -1697,8 +1958,15 @@ bool FrameEncoder::pushFrameRgb24(const uint8_t* src, int stride, int64_t pts)
     }
     const uint8_t* srcSlices[1] = { src };
     int srcStrides[1] = { stride };
-    sws_scale(m_rgbToYuvCtx, srcSlices, srcStrides, 0, m_encCtx->height,
-              m_scratchFrame->data, m_scratchFrame->linesize);
+    // 出力スライス高が足りなければ未変換の行が残るので送らない。
+    const int scaledRows = sws_scale(m_rgbToYuvCtx, srcSlices, srcStrides, 0,
+                                     m_encCtx->height, m_scratchFrame->data,
+                                     m_scratchFrame->linesize);
+    if (scaledRows != m_encCtx->height) {
+        std::fprintf(stderr, "FrameEncoder: sws_scale returned %d (expected %d)\n",
+                     scaledRows, m_encCtx->height);
+        return false;
+    }
 
     return pushFrameNative(m_scratchFrame, pts);
 }
@@ -1706,10 +1974,40 @@ bool FrameEncoder::pushFrameRgb24(const uint8_t* src, int stride, int64_t pts)
 #ifdef VEDITOR_LIBAVCORE_WITH_QIMAGE
 bool FrameEncoder::pushFrame(const QImage& image, int64_t pts)
 {
-    if (image.isNull()) return false;
+    // サイズ不一致の画像(例: 1920x1 を 1920x1080 のエンコーダへ)は
+    // sws_scale がバッファ外を読むので、どの経路にも渡さず失敗にする。
+    if (!m_opened || m_finalized || !m_encCtx || image.isNull()
+        || image.width() != m_encCtx->width
+        || image.height() != m_encCtx->height) return false;
+    // サイズが一致する 32bit 形式は RGB888 への変換コピーを省き、そのまま
+    // swscale に渡す(constBits なので detach しない)。Premultiplied は除外。
+    // keepAlpha 時は従来どおり RGB888 経由(アルファ不透明)を保つため対象外。
+    if (!m_keepAlpha) {
+        int packedFmt = AV_PIX_FMT_NONE;
+        switch (image.format()) {
+        case QImage::Format_RGBA8888:
+        case QImage::Format_RGBX8888:
+            packedFmt = AV_PIX_FMT_RGBA;
+            break;
+#if Q_BYTE_ORDER == Q_LITTLE_ENDIAN
+        case QImage::Format_ARGB32:
+        case QImage::Format_RGB32:
+            packedFmt = AV_PIX_FMT_BGRA;
+            break;
+#endif
+        default:
+            break;
+        }
+        if (packedFmt != AV_PIX_FMT_NONE) {
+            return pushFramePacked(image.constBits(),
+                                   static_cast<int>(image.bytesPerLine()),
+                                   packedFmt, pts);
+        }
+    }
     QImage rgb = (image.format() == QImage::Format_RGB888)
                      ? image
                      : image.convertToFormat(QImage::Format_RGB888);
+    if (rgb.isNull()) return false;
     return pushFrameRgb24(rgb.constBits(),
                           static_cast<int>(rgb.bytesPerLine()),
                           pts);
@@ -1718,8 +2016,17 @@ bool FrameEncoder::pushFrame(const QImage& image, int64_t pts)
 
 std::optional<std::string> FrameEncoder::finalize()
 {
-    if (!m_opened || m_finalized) return std::nullopt;
+    if (!m_opened || m_finalized || m_aborted) return std::nullopt;
+    if (m_shouldCancel && m_shouldCancel()) {
+        abort();
+        return std::string("Encoding cancelled");
+    }
+    if (m_resampler && !convertAudio(nullptr)) {
+        abort();
+        return std::string("Failed to drain audio resampler");
+    }
     m_finalized = true;
+    m_singlePassAudioPaddedSamples = 0;
 
     if (m_encCtx) {
         const int sendRc = avcodec_send_frame(m_encCtx, nullptr);
@@ -1735,6 +2042,10 @@ std::optional<std::string> FrameEncoder::finalize()
             return std::string("Failed to allocate video flush packet");
         }
         while (true) {
+            if (m_shouldCancel && m_shouldCancel()) {
+                av_packet_free(&flushPkt);
+                return std::string("Encoding cancelled");
+            }
             const int rc = avcodec_receive_packet(m_encCtx, flushPkt);
             if (rc == AVERROR(EAGAIN) || rc == AVERROR_EOF) {
                 break;
@@ -1774,12 +2085,20 @@ std::optional<std::string> FrameEncoder::finalize()
         if (!flushAudioEncoder()) {
             return std::string("Failed to flush AAC audio encoder");
         }
-    } else {
+    } else if (m_audioInFmt) {
         muxAudioPassthroughPackets();
     }
 
+    if (m_shouldCancel && m_shouldCancel()) {
+        abort();
+        return std::string("Encoding cancelled");
+    }
     if (m_outFmt) {
-        av_write_trailer(m_outFmt);
+        if (av_write_trailer(m_outFmt) < 0)
+            return std::string("Failed to write output trailer");
+        if (m_outFmt->pb && !(m_outFmt->oformat->flags & AVFMT_NOFILE)
+            && avio_closep(&m_outFmt->pb) < 0)
+            return std::string("Failed to close output file");
     }
 
     return std::nullopt;

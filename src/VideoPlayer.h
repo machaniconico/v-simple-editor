@@ -401,6 +401,8 @@ public:
     // QWidget seam was removed (it forced off-GUI-thread QWidget construction
     // in the export path — Qt undefined behaviour).
 
+    double playbackSpeed() const { return m_playbackSpeed; }
+
 public slots:
     void play();
     void pause();

@@ -1,5 +1,7 @@
 #include "VfxGenerators.h"
 
+#include "VideoEffect.h"
+
 #include <QLineF>
 #include <QPainter>
 #include <QPainterPath>
@@ -791,31 +793,73 @@ QImage VfxGenerators::applyShockWave(const QImage &source, double timeSeconds,
     // The ring is a localized radial UV displacement. Pixels outside the ring
     // keep their original premultiplied bytes, which makes the effect safe to
     // place over arbitrary footage without introducing a colored border.
-    for (int y = 0; y < input.height(); ++y) {
-        for (int x = 0; x < input.width(); ++x) {
-            const double dx = static_cast<double>(x) - center.x();
-            const double dy = static_cast<double>(y) - center.y();
-            const double distance = std::sqrt(dx * dx + dy * dy);
-            const double offsetFromRing = std::abs(distance - radius);
-            if (offsetFromRing > influenceLimit || distance <= 1e-9)
-                continue;
+    if (input.isNull())
+        return output;
+    const int imageWidth = input.width();
+    const int imageHeight = input.height();
 
-            const double normalizedOffset = offsetFromRing / width;
-            const double ringWeight = std::exp(-0.5 * normalizedOffset
-                                               * normalizedOffset);
-            const double displacement = distortion * decayFactor * ringWeight;
-            if (!std::isfinite(displacement) || std::abs(displacement) < 0.01)
-                continue;
-
-            const double sourceX = static_cast<double>(x)
-                - dx / distance * displacement;
-            const double sourceY = static_cast<double>(y)
-                - dy / distance * displacement;
-            const int sampleX = qBound(0, qRound(sourceX), input.width() - 1);
-            const int sampleY = qBound(0, qRound(sourceY), input.height() - 1);
-            output.setPixel(x, y, input.pixel(sampleX, sampleY));
-        }
+    // Only visit the ring's bounding box (padded against rounding). Non-finite
+    // or huge geometry keeps the full frame, so the per-pixel test decides.
+    int xBegin = 0;
+    int xEnd = imageWidth;
+    int yBegin = 0;
+    int yEnd = imageHeight;
+    const double reach = radius + influenceLimit;
+    constexpr double kBoundsLimit = 1e9;
+    if (std::abs(center.x()) <= kBoundsLimit && std::abs(center.y()) <= kBoundsLimit
+        && std::abs(reach) <= kBoundsLimit) {
+        const auto toBound = [](double value, int limit) {
+            return static_cast<int>(qBound(0.0, value, static_cast<double>(limit)));
+        };
+        xBegin = toBound(std::floor(center.x() - reach) - 1.0, imageWidth);
+        xEnd = toBound(std::ceil(center.x() + reach) + 2.0, imageWidth);
+        yBegin = toBound(std::floor(center.y() - reach) - 1.0, imageHeight);
+        yEnd = toBound(std::ceil(center.y() + reach) + 2.0, imageHeight);
     }
+    if (xBegin >= xEnd || yBegin >= yEnd)
+        return output;
+
+    uchar *const dstBits = output.bits(); // detach before the workers start
+    if (output.isNull())
+        return output;
+    const uchar *const srcBits = input.constBits();
+    const qsizetype dstBpl = output.bytesPerLine();
+    const qsizetype srcBpl = input.bytesPerLine();
+
+    videoeffect::parallelRows(yEnd - yBegin, 16, [&](int rowStart, int rowEnd) {
+        for (int y = yBegin + rowStart; y < yBegin + rowEnd; ++y) {
+            QRgb *const dstLine = reinterpret_cast<QRgb *>(dstBits + y * dstBpl);
+            for (int x = xBegin; x < xEnd; ++x) {
+                const double dx = static_cast<double>(x) - center.x();
+                const double dy = static_cast<double>(y) - center.y();
+                const double distance = std::sqrt(dx * dx + dy * dy);
+                const double offsetFromRing = std::abs(distance - radius);
+                if (offsetFromRing > influenceLimit || distance <= 1e-9)
+                    continue;
+
+                const double normalizedOffset = offsetFromRing / width;
+                const double ringWeight = std::exp(-0.5 * normalizedOffset
+                                                   * normalizedOffset);
+                const double displacement = distortion * decayFactor * ringWeight;
+                if (!std::isfinite(displacement) || std::abs(displacement) < 0.01)
+                    continue;
+
+                const double sourceX = static_cast<double>(x)
+                    - dx / distance * displacement;
+                const double sourceY = static_cast<double>(y)
+                    - dy / distance * displacement;
+                // The inner clamp only keeps qRound's int conversion defined.
+                const int sampleX = qBound(
+                    0, qRound(qBound(-1.0, sourceX, static_cast<double>(imageWidth))),
+                    imageWidth - 1);
+                const int sampleY = qBound(
+                    0, qRound(qBound(-1.0, sourceY, static_cast<double>(imageHeight))),
+                    imageHeight - 1);
+                dstLine[x] = reinterpret_cast<const QRgb *>(
+                    srcBits + sampleY * srcBpl)[sampleX];
+            }
+        }
+    });
     return output;
 }
 

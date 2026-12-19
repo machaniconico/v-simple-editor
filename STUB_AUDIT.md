@@ -2,7 +2,7 @@
 
 **目的**: Sprint 17-22 で追加されたモジュールについて、コアロジックが実装済みか、スタブにとどまるかを正直に評価する。  
 **生成日**: 2026-05-16  
-**更新日**: 2026-08-02
+**更新日**: 2026-12-18
 
 **調査方法**: 各 `.cpp` を `qWarning / stub / dummy / fallback / no-op / TODO` でgrepし、コアロジック（avformat呼び出し、数学、XMLシリアライズ等）の実在を目視確認。
 
@@ -26,14 +26,14 @@
 | ColorMatchAnalyzer | REAL | `ColorMatchAnalyzer.cpp:82,121,143,155` — avformat_open_input→avcodec_open2→av_read_frame→avcodec_receive_frame の実デコードパス。sws_scale で RGB24 変換後に画素平均・標準偏差を計算 | 実動する。デコード失敗時は qWarning を出し空の ColorStats を返す（クラッシュしない） |
 | ColorMatchLutGenerator | REAL | `ColorMatchLutGenerator.cpp:36-56` — mean/stddev 転送によるRGB空間の 3D LUT 生成ロジックが実装済み。`.cube` ファイルエクスポートも実装 | 完全スタンドアローン動作。外部依存なし |
 | SubtitleTranslator | PARTIAL | `SubtitleTranslator.cpp:50-57` — Stub / GoogleV2 / DeepL の 3 プロバイダを実装。Stub プロバイダはオフラインで `"[lang] text"` を返す。GoogleV2/DeepL は API キーが空なら即 `translateFailed` を emit (`SubtitleTranslator.cpp:88,156`) | Stub は無条件で動作する。Google/DeepL は API キーがなければ動かない |
-| AudioRestoration | PARTIAL | `AudioRestoration.h:35,40,47,51` — `deClick / deHum / spectralNoiseGate / processAll` はすべてインメモリ `QVector<float>` を処理するDSP関数として完全実装。**ただしファイルI/Oエントリポイントが存在しない**: `.cpp` には avformat/QFile による読み書き経路がなく、呼び出し側がサンプルを用意する必要がある | DSPアルゴリズムは実動する。ファイルを渡して処理済みファイルを得る、という使い方は現在不完全（呼び出し側でデコード/エンコードを担う必要あり） |
+| AudioRestoration | REAL | `AudioRestoration.h/cpp` — `deClick / deHum / spectralSubtraction / processAll` に加え、`processFile()` が `libavcore::MediaDecoder` + `SwrContext` で任意音声/動画ファイルをデコードし、`QSaveFile` で原子的 16-bit PCM WAV へ書き出し。`AudioRestorationDialog` からも実ファイル修復を結線済み（`audiorestore` 17/17 PASS） | 完全スタンドアローン動作 |
 | AnimatedExport | PARTIAL | GIF: `AnimatedExport.cpp:239` — 独自LZWエンコーダを実装、GIF89a バイナリを直接生成。WebP: `AnimatedExport.cpp:456,480,483` — Qt の imageformats プラグイン依存で、アニメーションWebPは Qt ビルド次第で単一フレームへフォールバック (`qWarning` あり)。APNG: QImageWriter 経由 | GIF は常に動作する。WebP アニメーションはQtプラグインがなければ1フレームのみになる |
 | ChromaKeyRefine | REAL | `ChromaKeyRefine.cpp:24-39` — HSV距離ベースのアルファ計算、`ChromaKeyRefine.cpp:59-86` — スピルサプレッション（Green/Blue/Red キー対応）を実装。QImage 画素処理ループが実装済み | 完全スタンドアローン動作 |
 | HdrGrading | REAL | `HdrGrading.cpp:18-59` — SMPTE ST 2084 (PQ) / ARIB STD-B67 (HLG) のEOTF数式を実装。トーンマッピングとガンマ変換が実装済み | 完全スタンドアローン動作 |
 | LowerThirdTemplates | REAL | `LowerThirdTemplates.cpp:73-210` — QPainter でタイトルバー、テキスト、アニメーション付き `renderFrame()` を実装。3スタイル (bar/side/wipe) のレンダリングロジックが実装済み | 完全スタンドアローン動作 |
 | WatermarkOverlay | REAL | `WatermarkOverlay.cpp:16-79` — QPainter + setOpacity による透明度合成、9点アンカー配置、スケーリングを実装。テキスト/画像両モード対応 | 完全スタンドアローン動作 |
 | MultiCamSync | PARTIAL | `MultiCamSync.cpp:24-56` — 正規化クロス相関によるオフセット推定ロジックは実装済み。`WaveformGenerator::generate` は libavformat/libavcodec で実デコードするため音声ファイルに対して動作する。ただし空エンベロープ時はオフセット0にフォールバック | WaveformGenerator のデコードが成功すれば同期計算は実動する |
-| LoudnessMaster | PARTIAL | `LoudnessMaster.cpp:34-112` — ITU-R BS.1770-4 K重み付けフィルタ + ゲーテッド積分ラウドネス測定を実装。`LoudnessMaster.cpp:163-175` — `.raw`/`.pcm` ファイルのみ読み込みパスが存在し、48kHz モノラルを仮定。`LoudnessMaster.cpp:183-187` — それ以外の拡張子は "`audio decoding not wired`" と qWarning を出し **-23.0 LUFS を返す** | `.raw`/`.pcm` ファイルに対してのみ実測値を返す。MP4/MOV/WAV/MP3 等は -23.0 固定値フォールバック |
+| LoudnessMaster | REAL | `LoudnessMaster.cpp` — ITU-R BS.1770-4 K重み付けフィルタ + ゲーテッド積分ラウドネス測定に加え、`decodeAudioWithMediaDecoder()` が `libavcore::MediaDecoder` + `SwrContext` で MP4/MOV/WAV/MP3 等の一般メディアを実デコード測定（`loudness-auto` 15/15 PASS） | 完全スタンドアローン動作 |
 | DavinciResolveXmlExporter | REAL | `DavinciResolveXmlExporter.cpp:27-95` — QXmlStreamWriter で XMEML v4 形式のシーケンス/クリップ/レート/メディアを完全シリアライズ | 完全スタンドアローン動作 |
 | FcpxmlExporter | REAL | `FcpxmlExporter.cpp:55-97` — FCPXML 形式でイベント/シーケンス/クリップを文字列ストリームで生成 | 完全スタンドアローン動作 |
 | ProjectTemplate | REAL | `ProjectTemplate.cpp:75-141` — QJsonDocument でテンプレートのシリアライズ・保存・読み込みを実装。ユーザー定義テンプレートのファイル永続化も実装 | 完全スタンドアローン動作 |
@@ -100,8 +100,8 @@
 
 | 区分 | 数 | モジュール |
 |---|---|---|
-| **REAL** | 12 | SmartEditAssistant, ColorMatchAnalyzer, ColorMatchLutGenerator, ChromaKeyRefine, HdrGrading, LowerThirdTemplates, WatermarkOverlay, DavinciResolveXmlExporter, FcpxmlExporter, ProjectTemplate, TwitchStreamConfig, BatchExportQueue |
-| **PARTIAL** | 15 | YoutubeOAuth, YoutubeUploadClient, YoutubeUploadManager, VimeoOAuth, VimeoUploadClient, VimeoUploadManager, XVideoUpload, InstagramPublish, CloudRenderClient, FrameIoImporter, SubtitleTranslator, AudioRestoration, AnimatedExport, MultiCamSync, LoudnessMaster |
+| **REAL** | 14 | SmartEditAssistant, ColorMatchAnalyzer, ColorMatchLutGenerator, ChromaKeyRefine, HdrGrading, LowerThirdTemplates, WatermarkOverlay, DavinciResolveXmlExporter, FcpxmlExporter, ProjectTemplate, TwitchStreamConfig, BatchExportQueue, AudioRestoration, LoudnessMaster |
+| **PARTIAL** | 13 | YoutubeOAuth, YoutubeUploadClient, YoutubeUploadManager, VimeoOAuth, VimeoUploadClient, VimeoUploadManager, XVideoUpload, InstagramPublish, CloudRenderClient, FrameIoImporter, SubtitleTranslator, AnimatedExport, MultiCamSync |
 | **STUB** | 0 | — |
 
-*(REAL 12 / PARTIAL 15 / STUB 0、合計27モジュール。生成日 2026-05-16 の評価を 2026-08-02 に更新)*
+*(REAL 14 / PARTIAL 13 / STUB 0、合計27モジュール。2026-12-18 に AudioRestoration・LoudnessMaster の実ファイル対応を反映)*

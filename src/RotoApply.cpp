@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstring>
 
 extern "C" {
 #include <libavformat/avformat.h>
@@ -202,12 +203,21 @@ QImage combineMasksMax(const QImage &a, const QImage &b)
                          .convertToFormat(QImage::Format_Grayscale8);
     }
 
-    for (int y = 0; y < base.height(); ++y) {
-        uchar *baseLine = base.scanLine(y);
-        const uchar *overlayLine = overlay.constScanLine(y);
-        for (int x = 0; x < base.width(); ++x)
-            baseLine[x] = std::max(baseLine[x], overlayLine[x]);
-    }
+    uchar *const baseBits = base.bits(); // detach before the workers start
+    if (base.isNull() || overlay.isNull())
+        return base;
+    const uchar *const overlayBits = overlay.constBits();
+    const qsizetype baseBpl = base.bytesPerLine();
+    const qsizetype overlayBpl = overlay.bytesPerLine();
+    const int width = base.width();
+    videoeffect::parallelRows(base.height(), 16, [&](int yStart, int yEnd) {
+        for (int y = yStart; y < yEnd; ++y) {
+            uchar *baseLine = baseBits + y * baseBpl;
+            const uchar *overlayLine = overlayBits + y * overlayBpl;
+            for (int x = 0; x < width; ++x)
+                baseLine[x] = std::max(baseLine[x], overlayLine[x]);
+        }
+    });
     return base;
 }
 
@@ -232,9 +242,21 @@ bool hasTranslucentPixel(const QImage &image)
     if (image.isNull() || !image.hasAlphaChannel())
         return false;
     const QImage rgba = withByteAlpha(image);
+    const int width = rgba.width();
     for (int y = 0; y < rgba.height(); ++y) {
         const uchar *line = rgba.constScanLine(y);
-        for (int x = 0; x < rgba.width(); ++x) {
+        int x = 0;
+#if Q_BYTE_ORDER == Q_LITTLE_ENDIAN
+        // Two pixels at a time: bytes 3 and 7 are the alphas.
+        constexpr quint64 kAlphaPair = 0xFF000000FF000000ULL;
+        for (; x + 1 < width; x += 2) {
+            quint64 pair;
+            std::memcpy(&pair, line + 4 * x, sizeof(pair));
+            if ((pair & kAlphaPair) != kAlphaPair)
+                return true;
+        }
+#endif
+        for (; x < width; ++x) {
             if (line[4 * x + 3] != 255)
                 return true;
         }
@@ -253,12 +275,21 @@ QImage clampAlphaToInput(const QImage &input, QImage output)
     gClampAlphaCalls.fetch_add(1, std::memory_order_relaxed);
     if (output.format() != QImage::Format_RGBA8888)
         output = output.convertToFormat(QImage::Format_RGBA8888);
-    for (int y = 0; y < output.height(); ++y) {
-        uchar *dst = output.scanLine(y);
-        const uchar *src = in.constScanLine(y);
-        for (int x = 0; x < output.width(); ++x)
-            dst[4 * x + 3] = std::min(dst[4 * x + 3], src[4 * x + 3]);
-    }
+    uchar *const dstBits = output.bits(); // detach before the workers start
+    if (output.isNull())
+        return output;
+    const uchar *const srcBits = in.constBits();
+    const qsizetype dstBpl = output.bytesPerLine();
+    const qsizetype srcBpl = in.bytesPerLine();
+    const int width = output.width();
+    videoeffect::parallelRows(output.height(), 16, [&](int yStart, int yEnd) {
+        for (int y = yStart; y < yEnd; ++y) {
+            uchar *dst = dstBits + y * dstBpl;
+            const uchar *src = srcBits + y * srcBpl;
+            for (int x = 0; x < width; ++x)
+                dst[4 * x + 3] = std::min(dst[4 * x + 3], src[4 * x + 3]);
+        }
+    });
     return output;
 }
 

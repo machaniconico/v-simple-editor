@@ -1383,59 +1383,52 @@ GLPreview::~GLPreview()
     // --selftest=all run (GradeKeyframeSelftest glPreviewInitializes teardown).
     if (QOpenGLContext *ctx = context())
         QObject::disconnect(ctx, &QOpenGLContext::aboutToBeDestroyed, this, nullptr);
-    // Primary cleanup path is cleanupGL() via QOpenGLContext::aboutToBeDestroyed.
-    // Fallback: only touch GL state here if a current context is available — calling
-    // makeCurrent() on a destroyed context segfaults some drivers on shutdown.
-    if (QOpenGLContext::currentContext() || context()) {
-        cleanupGL();
-    } else {
-        // Context already gone — clear raw pointers to skip double-free, but don't
-        // touch GL state.
-        m_texture = nullptr;
-        m_program = nullptr;
-    }
+    cleanupGL();
+}
+
+bool GLPreview::hasCurrentContext() const
+{
+    const auto *ctx = context();
+    return ctx && QOpenGLContext::currentContext() == ctx && ctx->isValid();
+}
+
+bool GLPreview::makePreviewContextCurrent()
+{
+    if (!context() || !context()->isValid())
+        return false;
+    undotrace::log("gl:beforeMakeCurrent");
+    makeCurrent();
+    undotrace::log("gl:afterMakeCurrent");
+    return hasCurrentContext();
 }
 
 void GLPreview::cleanupGL()
 {
-    if (!context())
-        return;
-
-    undotrace::log("gl:beforeMakeCurrent");
-    makeCurrent();
-    undotrace::log("gl:afterMakeCurrent");
-    releaseRegisteredTexturesLocked();
-#if defined(Q_OS_WIN)
-    if (m_interopDevice) {
-        if (gWglDXCloseDeviceNV)
-            gWglDXCloseDeviceNV(static_cast<HANDLE>(m_interopDevice));
-        m_interopDevice = nullptr;
-        m_currentInteropD3D11Device = nullptr;
-    }
-#endif
+    const bool alreadyCurrent = hasCurrentContext();
+    const bool current = alreadyCurrent || makePreviewContextCurrent();
+    closeInteropDevice(current);
+    // Qt's texture and shader wrappers check the context when releasing GPU
+    // objects. Always free the wrappers, including after context loss.
     if (m_nv12Program) {
         delete m_nv12Program;
         m_nv12Program = nullptr;
     }
-    if (m_lutTexture) {
-        delete m_lutTexture;
-        m_lutTexture = nullptr;
-    }
-    if (m_lut1DTexture) {
-        delete m_lut1DTexture;
-        m_lut1DTexture = nullptr;
-    }
+    releaseLutTextures();
+    m_lutNeedsUpload = m_lut.isValid();
     if (m_curveLutTex) {
         delete m_curveLutTex;
         m_curveLutTex = nullptr;
+        m_curvesNeedUpload = m_curvesEnabled;
     }
     if (m_hueVsSatTex) {
         delete m_hueVsSatTex;
         m_hueVsSatTex = nullptr;
+        m_hueVsSatNeedUpload = m_hueVsSatEnabled;
     }
     if (m_texture) {
         delete m_texture;
         m_texture = nullptr;
+        m_needsUpload = true;
     }
     if (m_program) {
         delete m_program;
@@ -1443,13 +1436,16 @@ void GLPreview::cleanupGL()
     }
     if (m_vbo.isCreated())
         m_vbo.destroy();
-    if (m_vao.isCreated())
+    if (current && m_vao.isCreated())
         m_vao.destroy();
-    doneCurrent();
+    if (current && !alreadyCurrent)
+        doneCurrent();
 }
 
 void GLPreview::initializeGL()
 {
+    if (!hasCurrentContext())
+        return;
     initializeOpenGLFunctions();
     glClearColor(0.1f, 0.1f, 0.1f, 1.0f);
 
@@ -1597,21 +1593,12 @@ void GLPreview::setSharedD3D11Device(void *d3d11Device)
     // every cached register entry plus the device handle itself before the
     // next paint reopens against the new device. close on the GL thread.
     if (m_interopDevice && d3d11Device != m_currentInteropD3D11Device) {
-        if (context() && QOpenGLContext::currentContext() != context()) {
-            undotrace::log("gl:beforeMakeCurrent");
-            makeCurrent();
-            undotrace::log("gl:afterMakeCurrent");
-            releaseRegisteredTexturesLocked();
-            if (gWglDXCloseDeviceNV)
-                gWglDXCloseDeviceNV(static_cast<HANDLE>(m_interopDevice));
-            doneCurrent();
-        } else {
-            releaseRegisteredTexturesLocked();
-            if (gWglDXCloseDeviceNV)
-                gWglDXCloseDeviceNV(static_cast<HANDLE>(m_interopDevice));
+        const bool alreadyCurrent = hasCurrentContext();
+        if (alreadyCurrent || makePreviewContextCurrent()) {
+            closeInteropDevice(true);
+            if (!alreadyCurrent)
+                doneCurrent();
         }
-        m_interopDevice = nullptr;
-        m_currentInteropD3D11Device = nullptr;
     }
     update();
 #else
@@ -1641,14 +1628,15 @@ void GLPreview::displayD3D11Frame(void *d3d11Texture, int subresource, int width
 void GLPreview::flushInteropCache()
 {
 #if defined(Q_OS_WIN)
-    if (!context())
-        return;
-    undotrace::log("gl:beforeMakeCurrent");
-    makeCurrent();
-    undotrace::log("gl:afterMakeCurrent");
-    releaseRegisteredTexturesLocked();
-    doneCurrent();
     m_pendingD3D11Texture = nullptr;
+    const bool alreadyCurrent = hasCurrentContext();
+    if (alreadyCurrent || makePreviewContextCurrent()) {
+        releaseRegisteredTexturesLocked(true);
+        if (!alreadyCurrent)
+            doneCurrent();
+    } else {
+        m_interopCacheNeedsFlush = true;
+    }
 #endif
 }
 
@@ -1696,21 +1684,37 @@ bool GLPreview::ensureInteropDeviceForPaint()
 #endif
 }
 
-void GLPreview::releaseRegisteredTexturesLocked()
+void GLPreview::releaseRegisteredTexturesLocked(bool contextCurrent)
 {
 #if defined(Q_OS_WIN)
+    m_interopCacheNeedsFlush = false;
     auto &cache = nv12Cache();
     for (auto it = cache.begin(); it != cache.end(); ) {
         if (it->first.owner != this) { ++it; continue; }
         NV12RegisteredTex &r = it->second;
-        if (m_interopDevice && gWglDXUnregisterObjectNV) {
-            if (r.hY)  gWglDXUnregisterObjectNV(static_cast<HANDLE>(m_interopDevice), r.hY);
-            if (r.hUV) gWglDXUnregisterObjectNV(static_cast<HANDLE>(m_interopDevice), r.hUV);
+        if (contextCurrent) {
+            if (m_interopDevice && gWglDXUnregisterObjectNV) {
+                if (r.hY)  gWglDXUnregisterObjectNV(static_cast<HANDLE>(m_interopDevice), r.hY);
+                if (r.hUV) gWglDXUnregisterObjectNV(static_cast<HANDLE>(m_interopDevice), r.hUV);
+            }
+            if (r.glTexY)  glDeleteTextures(1, &r.glTexY);
+            if (r.glTexUV) glDeleteTextures(1, &r.glTexUV);
         }
-        if (r.glTexY)  glDeleteTextures(1, &r.glTexY);
-        if (r.glTexUV) glDeleteTextures(1, &r.glTexUV);
         it = cache.erase(it);
     }
+#else
+    Q_UNUSED(contextCurrent);
+#endif
+}
+
+void GLPreview::closeInteropDevice(bool contextCurrent)
+{
+    releaseRegisteredTexturesLocked(contextCurrent);
+#if defined(Q_OS_WIN)
+    if (contextCurrent && m_interopDevice && gWglDXCloseDeviceNV)
+        gWglDXCloseDeviceNV(static_cast<HANDLE>(m_interopDevice));
+    m_interopDevice = nullptr;
+    m_currentInteropD3D11Device = nullptr;
 #endif
 }
 
@@ -1879,7 +1883,8 @@ void GLPreview::createShaderProgram()
 
 void GLPreview::resizeGL(int w, int h)
 {
-    glViewport(0, 0, w, h);
+    if (hasCurrentContext())
+        glViewport(0, 0, w, h);
 }
 
 void GLPreview::setTimeline(Timeline *timeline)
@@ -2007,9 +2012,8 @@ void GLPreview::setFrameTextureNearestForTest(bool nearest)
 
 int GLPreview::samplerUnitForTest(const char *name)
 {
-    if (!m_program || !context())
+    if (!m_program || !makePreviewContextCurrent())
         return -1;
-    makeCurrent();
     int unit = -1;
     const int loc = m_program->uniformLocation(name);
     if (loc >= 0) {
@@ -2207,6 +2211,8 @@ double GLPreview::resolveCameraSeconds() const
 
 void GLPreview::paintGL()
 {
+    if (!hasCurrentContext())
+        return;
     undotrace::log("gl:paintGL:enter");
     static int paintCount = 0;
     if (++paintCount <= 5 || (paintCount % 100) == 0) {
@@ -2223,8 +2229,14 @@ void GLPreview::paintGL()
                                          : m_projectCamera.camera());
 
     glClear(GL_COLOR_BUFFER_BIT);
+    if (m_lutNeedsUpload)
+        syncLutTextures();
 
 #if defined(Q_OS_WIN)
+    if (m_interopDevice && m_currentInteropD3D11Device != m_pendingD3D11Device)
+        closeInteropDevice(true);
+    else if (m_interopCacheNeedsFlush)
+        releaseRegisteredTexturesLocked(true);
     // Lazy-open the interop device the first paint after VideoPlayer hands
     // us a D3D11 device — eager open would race initializeGL.
     if (m_interopAvailable && m_pendingD3D11Device && !m_interopDevice)
@@ -2417,12 +2429,18 @@ void GLPreview::paintGL()
                 pixType   = QOpenGLTexture::UInt8;
             }
             m_texture->setFormat(texFormat);
+            m_texture->allocateStorage(pixFormat, pixType);
+            if (!m_texture->isStorageAllocated()) {
+                delete m_texture;
+                m_texture = nullptr;
+                undotrace::log("gl:paintGL:exit");
+                return;
+            }
             const QOpenGLTexture::Filter frameFilter = m_frameTextureNearestForTest
                 ? QOpenGLTexture::Nearest : QOpenGLTexture::Linear;
             m_texture->setMinificationFilter(frameFilter);
             m_texture->setMagnificationFilter(frameFilter);
             m_texture->setWrapMode(QOpenGLTexture::ClampToEdge);
-            m_texture->allocateStorage(pixFormat, pixType);
             m_textureFormat = frameFmt;
         }
 
@@ -3864,24 +3882,35 @@ void GLPreview::setLut(const LutData &lut)
         return;
     }
 
-    undotrace::log("gl:beforeMakeCurrent");
-    makeCurrent();
-    undotrace::log("gl:afterMakeCurrent");
+    // The widget may be hidden or its context may be getting recreated.
+    // Keep the LUT on the CPU until Qt calls paintGL with the context current.
+    m_lut = lut;
+    m_lutIntensity = static_cast<float>(lut.intensity);
+    m_lutNeedsUpload = true;
+    update();
+}
 
-    if (m_lutTexture) {
-        delete m_lutTexture;
-        m_lutTexture = nullptr;
-    }
-    if (m_lut1DTexture) {
-        delete m_lut1DTexture;
-        m_lut1DTexture = nullptr;
-    }
+void GLPreview::releaseLutTextures()
+{
+    delete m_lutTexture;
+    m_lutTexture = nullptr;
+    delete m_lut1DTexture;
+    m_lut1DTexture = nullptr;
+    m_lutEnabled = false;
     m_lutN = 0;
     m_lut1DN = 0;
+}
+
+void GLPreview::syncLutTextures()
+{
+    releaseLutTextures();
+    m_lutNeedsUpload = false;
+    const LutData &lut = m_lut;
+    if (!lut.isValid())
+        return;
 
     // Upload LUT data as float RGB
     QVector<float> data;
-    int uploaded = 0;
     if (lut.type == LutType::Cube1D) {
         // A 1D LUT is an N x 1 texture sampled per channel; a table wider than the context's
         // texture limit is resampled onto that many points over the normalised 0..1 axis (the
@@ -3903,7 +3932,7 @@ void GLPreview::setLut(const LutData &lut)
             }
             table = &resampled;
         }
-        uploaded = table->size();
+        const int uploaded = table->size();
         data.reserve(uploaded * 3);
         for (const QVector3D &v : *table) {
             data.append(v.x());
@@ -3915,6 +3944,10 @@ void GLPreview::setLut(const LutData &lut)
         m_lut1DTexture->setFormat(QOpenGLTexture::RGB32F);
         m_lut1DTexture->setMipLevels(1);
         m_lut1DTexture->allocateStorage();
+        if (!m_lut1DTexture->isStorageAllocated()) {
+            releaseLutTextures();
+            return;
+        }
         m_lut1DTexture->setMinificationFilter(QOpenGLTexture::Linear);
         m_lut1DTexture->setMagnificationFilter(QOpenGLTexture::Linear);
         m_lut1DTexture->setWrapMode(QOpenGLTexture::ClampToEdge);
@@ -3927,6 +3960,10 @@ void GLPreview::setLut(const LutData &lut)
         m_lutTexture->setSize(lut.size, lut.size, lut.size);
         m_lutTexture->setFormat(QOpenGLTexture::RGB32F);
         m_lutTexture->allocateStorage();
+        if (!m_lutTexture->isStorageAllocated()) {
+            releaseLutTextures();
+            return;
+        }
         m_lutTexture->setMinificationFilter(QOpenGLTexture::Linear);
         m_lutTexture->setMagnificationFilter(QOpenGLTexture::Linear);
         m_lutTexture->setWrapMode(QOpenGLTexture::ClampToEdge);
@@ -3940,13 +3977,9 @@ void GLPreview::setLut(const LutData &lut)
         m_lutN = lut.size;
     }
 
-    m_lutIntensity = static_cast<float>(lut.intensity);
     m_lutDomainMin = lut.domainMin;
     m_lutDomainMax = lut.domainMax;
     m_lutEnabled = true;
-
-    doneCurrent();
-    update();
 }
 
 void GLPreview::setLutIntensity(double intensity)
@@ -4281,23 +4314,10 @@ void GLPreview::setLogWheels(const std::array<std::array<double,3>,3> &values)
 
 void GLPreview::clearLut()
 {
-    undotrace::log("gl:beforeMakeCurrent");
-    makeCurrent();
-    undotrace::log("gl:afterMakeCurrent");
-    if (m_lutTexture) {
-        delete m_lutTexture;
-        m_lutTexture = nullptr;
-    }
-    if (m_lut1DTexture) {
-        delete m_lut1DTexture;
-        m_lut1DTexture = nullptr;
-    }
-    m_lutEnabled = false;
-    m_lutN = 0;
-    m_lut1DN = 0;
+    m_lut = {};
+    m_lutNeedsUpload = true;
     // US-FEAT-B: zero intensity so LUT has no residual effect if re-enabled
     m_lutIntensity = 0.0f;
-    doneCurrent();
     update();
 }
 
