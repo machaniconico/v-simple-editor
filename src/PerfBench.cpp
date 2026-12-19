@@ -1,20 +1,28 @@
 #include "PerfBench.h"
 
 #include "ProxyTranscoder.h"
+#include "RenderQueue.h"
+#include "Timeline.h"
 #include "VideoEffectRef.h"
 #include "gpu/GpuShaderPipeline.h"
+#include "libavcore/Decode.h"
 #include "libavcore/Encode.h"
 #include "playback/CompositeFrameCache.h"
 
+#include <QApplication>
 #include <QByteArray>
+#include <QEventLoop>
 #include <QFile>
+#include <QFileInfo>
 #include <QImage>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QSaveFile>
+#include <QScopeGuard>
 #include <QString>
 #include <QTemporaryDir>
+#include <QUuid>
 
 #include <algorithm>
 #include <array>
@@ -347,15 +355,9 @@ constexpr int kProxyFps = 30;
 constexpr int kProxySeconds = 3;
 constexpr int kProxyFrames = kProxyFps * kProxySeconds;
 
-QString writeProxyFixture(const QString &path, int frames = kProxyFrames)
+QString writeH264Fixture(libavcore::EncodeRequest request, int frames,
+                        const QString &allocationError)
 {
-    libavcore::EncodeRequest request;
-    request.width = kWidth;
-    request.height = kHeight;
-    request.fps = kProxyFps;
-    request.videoBitrateBits = 8'000'000;
-    request.outputPath = path.toUtf8().toStdString();
-    request.videoCodecName = "libx264";
     request.encoderAvailableHook = [](const std::string &name) {
         const AVCodec *codec = avcodec_find_encoder_by_name(name.c_str());
         return codec && codec->id == AV_CODEC_ID_H264;
@@ -365,15 +367,17 @@ QString writeProxyFixture(const QString &path, int frames = kProxyFrames)
     if (const auto err = encoder.open(request))
         return QString::fromStdString(*err);
 
-    QImage image(kWidth, kHeight, QImage::Format_RGB888);
+    const int width = request.width;
+    const int height = request.height;
+    QImage image(width, height, QImage::Format_RGB888);
     if (image.isNull())
-        return QStringLiteral("Unable to allocate a proxy fixture frame");
+        return allocationError;
     for (int frame = 0; frame < frames; ++frame) {
-        for (int y = 0; y < kHeight; ++y) {
+        for (int y = 0; y < height; ++y) {
             uchar *row = image.scanLine(y);
-            const int green = (y * 255 / (kHeight - 1) + frame) % 256;
-            for (int x = 0; x < kWidth; ++x) {
-                row[3 * x] = static_cast<uchar>((x * 255 / (kWidth - 1) + 3 * frame) % 256);
+            const int green = (y * 255 / (height - 1) + frame) % 256;
+            for (int x = 0; x < width; ++x) {
+                row[3 * x] = static_cast<uchar>((x * 255 / (width - 1) + 3 * frame) % 256);
                 row[3 * x + 1] = static_cast<uchar>(green);
                 row[3 * x + 2] = static_cast<uchar>(((x / 64 + y / 64 + frame / 3) % 2) * 192);
             }
@@ -385,6 +389,183 @@ QString writeProxyFixture(const QString &path, int frames = kProxyFrames)
     if (const auto err = encoder.finalize())
         return QString::fromStdString(*err);
     return {};
+}
+
+QString writeProxyFixture(const QString &path, int frames = kProxyFrames)
+{
+    libavcore::EncodeRequest request;
+    request.width = kWidth;
+    request.height = kHeight;
+    request.fps = kProxyFps;
+    request.videoBitrateBits = 8'000'000;
+    request.outputPath = path.toUtf8().toStdString();
+    request.videoCodecName = "libx264";
+    return writeH264Fixture(std::move(request), frames,
+                            QStringLiteral("Unable to allocate a proxy fixture frame"));
+}
+
+QJsonObject benchExport4k()
+{
+    constexpr int width = 3840;
+    constexpr int height = 2160;
+    constexpr int fps = 30;
+    constexpr int seconds = 2;
+    constexpr int frames = fps * seconds;
+    constexpr int bitrate = 50'000'000;
+
+    // Timeline is a QWidget. Keep the synthetic argv alive as long as the app.
+    int argc = 1;
+    char appName[] = "v-simple-editor";
+    char *argv[] = {appName, nullptr};
+    std::optional<QApplication> app;
+    if (!QCoreApplication::instance())
+        app.emplace(argc, argv);
+    if (!qobject_cast<QApplication *>(QCoreApplication::instance()))
+        return errorResult(QStringLiteral("Export benchmark requires QApplication"));
+
+    const QTemporaryDir files;
+    if (!files.isValid())
+        return errorResult(files.errorString());
+
+    const QString source = files.filePath(QStringLiteral("source4k.mp4"));
+    libavcore::EncodeRequest request;
+    request.outputPath = source.toUtf8().toStdString();
+    request.width = width;
+    request.height = height;
+    request.fps = request.fpsNum = fps;
+    request.fpsDen = 1;
+    request.videoBitrateBits = bitrate;
+    request.videoCodecName = "h264_mf";
+    request.useHardwareAccel = true;
+
+    // Keep the Media Foundation fallback off QApplication's STA thread.
+    QString fixtureError;
+    std::thread fixtureWorker([&] {
+        fixtureError = writeH264Fixture(std::move(request), frames,
+                                       QStringLiteral("Unable to allocate a 4K fixture frame"));
+    });
+    fixtureWorker.join();
+    if (!fixtureError.isEmpty())
+        return errorResult(fixtureError);
+
+    ClipInfo clip;
+    clip.filePath = source;
+    clip.duration = clip.outPoint = seconds;
+    clip.colorCorrection.liftR = 0.04;
+    clip.colorCorrection.gammaG = 0.06;
+    clip.colorCorrection.gainB = 0.05;
+    clip.effects = {VideoEffect::createGaussianBlur(4.0),
+                    VideoEffect::createSharpen(0.4),
+                    VideoEffect::createVignette(0.5, 0.6)};
+    Timeline timeline;
+    timeline.restoreFromProject(QVector<QVector<ClipInfo>>{{clip}},
+                                QVector<QVector<ClipInfo>>{}, 0, -1, -1, 10);
+
+    constexpr char gpuPipeEnv[] = "VEDITOR_GPU_SHADER_PIPE";
+    const QByteArray previousGpuPipe = qgetenv(gpuPipeEnv);
+    const auto restoreGpuPipe = qScopeGuard([&] {
+        if (previousGpuPipe.isNull())
+            qunsetenv(gpuPipeEnv);
+        else
+            qputenv(gpuPipeEnv, previousGpuPipe);
+    });
+    const int previousDepth = RenderQueue::exportPipelineQueueDepthForTest();
+    const auto restoreDepth = qScopeGuard([previousDepth] {
+        RenderQueue::setExportPipelineQueueDepthForTest(previousDepth);
+    });
+
+    auto run = [&](const QString &name, bool gpu, int depth, double &successfulMs) {
+        qputenv(gpuPipeEnv, gpu ? "1" : "0");
+        RenderQueue::setExportPipelineQueueDepthForTest(depth);
+
+        RenderJob job;
+        job.uuid = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        job.name = name;
+        job.outputPath = files.filePath(name + QStringLiteral(".mp4"));
+        job.width = width;
+        job.height = height;
+        job.codec = QStringLiteral("h264");
+        job.bitrateBps = bitrate;
+        job.timeline = &timeline;
+        job.exportConfig = {{QStringLiteral("fps"), fps},
+                            {QStringLiteral("videoCodec"), QStringLiteral("h264_mf")},
+                            {QStringLiteral("useHardwareAccel"), true}};
+
+        RenderQueue queue;
+        QEventLoop loop;
+        bool finished = false;
+        bool success = false;
+        QString error;
+        QObject::connect(&queue, &RenderQueue::jobCompletedUuid, &loop,
+                         [&](const QString &uuid, bool ok, const QString &detail) {
+            if (uuid != job.uuid)
+                return;
+            finished = true;
+            success = ok;
+            error = detail;
+            loop.quit();
+        });
+        const auto start = Clock::now();
+        queue.addJob(job);
+        queue.start();
+        if (!finished)
+            loop.exec();
+        const double ms = elapsedMs(start);
+
+        // Check the exported stream outside the timed RenderQueue path.
+        const qint64 bytes = QFileInfo(job.outputPath).size();
+        if (success) {
+            libavcore::MediaDecoder output;
+            if (const auto probeError = output.open(job.outputPath.toUtf8().toStdString(), false)) {
+                error = QString::fromStdString(*probeError);
+            } else {
+                const auto video = output.videoProps();
+                if (video.codecName != "h264" || video.width != width || video.height != height
+                    || video.expectedFrames != frames) {
+                    error = QStringLiteral("Expected a 60-frame 3840x2160 H.264 export");
+                }
+            }
+            success = error.isEmpty() && bytes > 0;
+        }
+
+        QJsonObject result{{QStringLiteral("name"), name},
+                           {QStringLiteral("elapsed_ms"), ms},
+                           {QStringLiteral("frames"), QJsonValue(QJsonValue::Null)},
+                           {QStringLiteral("fps"), QJsonValue(QJsonValue::Null)},
+                           {QStringLiteral("realtime_ratio"), ms / (1000.0 * seconds)},
+                           {QStringLiteral("output_bytes"), bytes},
+                           {QStringLiteral("status"), success ? QStringLiteral("completed")
+                                                              : QStringLiteral("failed")}};
+        if (success) {
+            successfulMs = ms;
+            result.insert(QStringLiteral("frames"), frames);
+            result.insert(QStringLiteral("fps"), frames / (ms / 1000.0));
+        } else {
+            result.insert(QStringLiteral("error"), error.isEmpty()
+                          ? QStringLiteral("Export did not produce a completed video") : error);
+        }
+        return result;
+    };
+
+    double cpuMs = 0.0;
+    double serialMs = 0.0;
+    double pipelinedMs = 0.0;
+    const QJsonArray results{
+        run(QStringLiteral("cpu_pipelined_d4"), false, 4, cpuMs),
+        run(QStringLiteral("gpu_serial_d1"), true, 1, serialMs),
+        run(QStringLiteral("gpu_pipelined_d4"), true, 4, pipelinedMs)};
+    const auto speedup = [pipelinedMs](double baselineMs) {
+        return baselineMs > 0.0 && pipelinedMs > 0.0
+            ? QJsonValue(baselineMs / pipelinedMs) : QJsonValue(QJsonValue::Null);
+    };
+    QJsonObject report{{QStringLiteral("width"), width}, {QStringLiteral("height"), height},
+                       {QStringLiteral("source_fps"), fps}, {QStringLiteral("source_duration_ms"), seconds * 1000},
+                       {QStringLiteral("results"), results},
+                       {QStringLiteral("speedup_gpu_pipelined_over_cpu"), speedup(cpuMs)},
+                       {QStringLiteral("speedup_pipelined_over_serial"), speedup(serialMs)}};
+    if (cpuMs <= 0.0 || serialMs <= 0.0 || pipelinedMs <= 0.0)
+        report.insert(QStringLiteral("error"), QStringLiteral("One or more 4K exports failed"));
+    return report;
 }
 
 // 120ms 後のキャンセルでも変換中であるように、計測用は本体より長くする。
@@ -571,8 +752,8 @@ std::optional<int> dispatchPreQApplication(int argc, char *argv[])
     const QString &suite = *suiteArg;
     QJsonObject report{{QStringLiteral("suite"), suite}};
     int status = 0;
-    auto run = [&](const QString &name, QJsonObject (*bench)()) {
-        if (suite == name || suite == QStringLiteral("all")) {
+    auto run = [&](const QString &name, QJsonObject (*bench)(), bool includeInAll = true) {
+        if (suite == name || (includeInAll && suite == QStringLiteral("all"))) {
             const QJsonObject result = bench();
             if (result.contains(QStringLiteral("error")))
                 status = 1;
@@ -583,9 +764,10 @@ std::optional<int> dispatchPreQApplication(int argc, char *argv[])
     run(QStringLiteral("proxy"), benchProxy);
     run(QStringLiteral("cache"), benchCache);
     run(QStringLiteral("gpu4k"), benchGpu4k);
+    run(QStringLiteral("export4k"), benchExport4k, false);
     if (report.size() == 1) {
         report.insert(QStringLiteral("error"),
-                      QStringLiteral("Expected --bench=effects, proxy, cache, gpu4k, or all"));
+                      QStringLiteral("Expected --bench=effects, proxy, cache, gpu4k, export4k, or all"));
         status = 2;
     }
 

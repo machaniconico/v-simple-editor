@@ -27,6 +27,7 @@
 #include "ClipGeometry.h"       // G3 — canonical clip-placement SSOT (clipgeom)
 #include "LayerStyle.h"         // Per-clip layer style at the rendered-layer seam
 #include "clipanim/ClipAnim.h"  // S1 — motion/opacity keyframe evaluation
+#include "VideoEffectKeyers.h"
 #include "TrackMatteKey.h"      // RM-1.1 — single shared clip-key formula
 #include "RotoApply.h"          // US-908 — roto stage shared with the preview
 #include "VfxFootageLibrary.h"  // VFX-C source-side black level + intensity
@@ -480,7 +481,7 @@ QImage decodeClipFrameNative(const QString &filePath, double sourceSec,
 
 // GPU ヘルパーが null を返した後に呼ぶ。この呼び出しスレッドの直前の GPU 呼び出しが一過性の失敗
 // だったときだけフレームをキャッシュ不可にする (スレッドローカルの判定なので他スレッドの失敗と混ざらない)。
-// 決定的な辞退 (遮断器が既に開いている / RGBA64 / 8192px 超 / LUT 不正 / D3D デバイスなし) は
+// 決定的な辞退 (遮断器が既に開いている / 8192px 超 / LUT 不正 / D3D デバイスなし) は
 // 判定を立てないので、CPU 出力はそのままキャッシュされる。
 void recordTransientGpuFallback()
 {
@@ -590,7 +591,7 @@ QImage tryGpuFullClipChainStage(const QImage &native, const ClipInfo &clip,
 // V1/overlay clip stays
 // byte-identical to the S2/S3 decode path (no format round-trip, no rounding).
 //
-// FORMAT: applyColorCorrection / applyLut both emit Format_RGB888. The rest of
+// FORMAT: Native GPU grades retain RGBA64. On the CPU, applyColorCorrection / applyLut both emit Format_RGB888. The rest of
 // renderFrameAt (scale + ARGB32_Premultiplied composite) expects the same
 // Format_RGBA8888 the decoder produced, so the graded result is converted back
 // to RGBA8888 before return — keeping the contract S2/S3 rely on.
@@ -615,7 +616,32 @@ QImage gradeClipNativeFrame(const QImage &native,
     // 遮断器が既に開いていれば GPU 段は一切試さず、CPU 出力を gpuBroken=true のキーでキャッシュさせる。
     const bool gpuPipeOn = gpupipe::gpuShaderPipeEnabled() && !gpupipe::isGpuCircuitBroken();
     const bool gpuRawOk = gpuPipeOn && gpupipe::canGpuAccelerateCameraRaw(clip.cameraRaw);
-    if (hasRaw && hasLut && !hasHsl && !hasColor && !hasCurves && gpuRawOk) {
+    const bool rgba64 = native.format() == QImage::Format_RGBA64
+        || native.format() == QImage::Format_RGBA64_Premultiplied;
+    if (rgba64 && gpuPipeOn && !hasHsl && !hasCurves) {
+        gpupipe::GpuClipChainParams chain;
+        if (hasRaw && !hasColor && gpuRawOk) {
+            chain.hasGrade = true;
+            chain.grade.raw = clip.cameraRaw;
+            if (hasLut) {
+                chain.grade.lutIntensity = static_cast<float>(clip.lutIntensity);
+                chain.lutCubePath = clip.lutFilePath;
+            }
+        } else if (!hasRaw && (hasColor || hasLut)) {
+            if (!buildGpuGrade(clip, effectiveColor, chain))
+                chain = {};
+        }
+        if (chain.hasGrade) {
+            const QImage graded = gpupipe::tryGpuRunFullClipChain16(native, chain);
+            if (!graded.isNull())
+                return graded;
+            recordTransientGpuFallback();
+        }
+    }
+    // Never retry a declined native grade through the byte pipeline.
+    const bool gpu8 = gpuPipeOn && !rgba64;
+    const bool raw8 = gpuRawOk && !rgba64;
+    if (hasRaw && hasLut && !hasHsl && !hasColor && !hasCurves && raw8) {
         if (const QImage fused = gpupipe::tryGpuDevelopAndLut3D(native, clip.cameraRaw, clip.lutFilePath, static_cast<float>(clip.lutIntensity)); !fused.isNull())
             return roto::clampAlphaToInput(native, fused.convertToFormat(QImage::Format_RGBA8888));
         recordTransientGpuFallback();
@@ -625,13 +651,13 @@ QImage gradeClipNativeFrame(const QImage &native,
     // LGG + LUT も融合しない: 急峻な 65^3 LUT が GPU / CPU の LGG の僅差を 2 LSB 超に増幅するので、
     // LGG は下の CPU 経路で 8bit 境界に揃えてから Stage 4 の tryGpuApplyLut3D に渡す。
     // GPU パイプがオフ (既定) か遮断器が開いているときは到達しない。
-    if (!hasRaw && hasColor && !hasHsl && !hasCurves && !hasLut && gpuPipeOn) {
+    if (!hasRaw && hasColor && !hasHsl && !hasCurves && !hasLut && gpu8) {
         if (const QImage chained = tryGpuFullClipChainStage(native, clip, effectiveColor); !chained.isNull())
             return roto::clampAlphaToInput(native, chained.convertToFormat(QImage::Format_RGBA8888));
     }
     if (hasRaw) {
-        const QImage gpuImg = gpuRawOk ? gpupipe::tryGpuDevelopCameraRaw(native, clip.cameraRaw) : QImage();
-        if (gpuRawOk && gpuImg.isNull())
+        const QImage gpuImg = raw8 ? gpupipe::tryGpuDevelopCameraRaw(native, clip.cameraRaw) : QImage();
+        if (raw8 && gpuImg.isNull())
             recordTransientGpuFallback();
         img = gpuImg.isNull() ? cameraraw::developFrame(native, clip.cameraRaw) : gpuImg;
     }
@@ -652,9 +678,9 @@ QImage gradeClipNativeFrame(const QImage &native,
 
     // Stage 4 — 3D LUT via opt-in GPU VRAM cache (GUI toggle or VEDITOR_GPU_SHADER_PIPE=1) or CPU SSOT.
     if (hasLut) {
-        const QImage gpuLut = gpuPipeOn
+        const QImage gpuLut = gpu8
             ? gpupipe::tryGpuApplyLut3D(img, clip.lutFilePath, static_cast<float>(clip.lutIntensity)) : QImage();
-        if (gpuPipeOn && gpuLut.isNull())
+        if (gpu8 && gpuLut.isNull())
             recordTransientGpuFallback();
         if (!gpuLut.isNull()) img = gpuLut;
         else if (const LutData lut = LutImporter::loadCubeFile(clip.lutFilePath); lut.isValid())
@@ -670,6 +696,7 @@ QImage gradeClipNativeFrame(const QImage &native,
 gpupipe::GpuEffectOp gpuEffectOp(const VideoEffect &effect)
 {
     gpupipe::GpuEffectOp op{effect.type, effect.param1, effect.param2, effect.param3};
+    op.keyColor = effect.keyColor;
     if (effect.type == VideoEffectType::LensDistortion) {
         op.centerX = effectctrl::paramValue(effect, QStringLiteral("centerX"));
         op.centerY = effectctrl::paramValue(effect, QStringLiteral("centerY"));
@@ -723,7 +750,9 @@ QImage tryFusedClipFx(const QImage &native, const ClipInfo &clip, double seconds
     for (const auto &effect : effects) {
         if (!effect.enabled) continue;
         auto op = gpuEffectOp(effect);
-        if (effect.hasActiveEffectMask() || !gpupipe::canGpuApplyEffect(native.size(), op))
+        // A grade can move a byte across a key or skin-hue boundary.
+        if (videoeffect::isKeyer(op.type) || (op.type == VideoEffectType::Vibrance && op.param1 > 0)
+            || effect.hasActiveEffectMask() || !gpupipe::canGpuApplyEffect(native.size(), op))
             return {};
         // Grade preserves input alpha. The fused pipeline also detects
         // translucent native frames before dispatch, as applyClipFxPack does.
@@ -799,9 +828,7 @@ QImage applyClipFxPack(const QImage &graded, const ClipInfo &clip,
     // the alpha it cuts survives the non-geometric effects after it. Geometric
     // effects still restart the carry (unchanged).
     const bool hasKeyer = std::any_of(effects.begin(), effects.end(), [](const VideoEffect &e) {
-        return e.enabled && (e.type == VideoEffectType::ChromaKey
-                             || e.type == VideoEffectType::LumaKey
-                             || e.type == VideoEffectType::ColorKey);
+        return e.enabled && videoeffect::isKeyer(e.type);
     });
     const bool carry = hasKeyer || roto::hasTranslucentPixel(graded) || transparentEdge;
     if (carry)
@@ -822,13 +849,15 @@ QImage applyClipFxPack(const QImage &graded, const ClipInfo &clip,
             auto op = gpuEffectOp(effect);
             if (effect.hasActiveEffectMask() || !gpupipe::canGpuApplyEffect(graded.size(), op))
                 break;
-            // G6: only byte-exact passes may precede a bright extraction.
+            // G6: bright extraction, keying and skin protection have hard thresholds.
             // A one-byte error can put a pixel on the other side of its threshold.
             if (thresholdPending && effect.type != VideoEffectType::RGBSplit
                 && effect.type != VideoEffectType::Blur && effect.type != VideoEffectType::Mosaic)
                 break;
             if ((effect.type == VideoEffectType::Bloom || effect.type == VideoEffectType::Glow)
                 && op.param3 > 0)
+                thresholdPending = true;
+            if (videoeffect::isKeyer(op.type) || (op.type == VideoEffectType::Vibrance && op.param1 > 0))
                 thresholdPending = true;
             op.carryAlpha = carry;
             tail.push_back(op);
@@ -854,7 +883,7 @@ QImage applyClipFxPack(const QImage &graded, const ClipInfo &clip,
             // A CPU prefix can leave two different alpha planes. A later lens
             // needs both unless the suffix begins by restoring or resetting alpha.
             const bool separate = carry && in.cacheKey() != alphaCarrier.cacheKey();
-            // RGBSplit, WaveWarp and Ripple consume raw pixels and reset
+            // Bulge, Twirl and other non-lens movers consume raw pixels and reset
             // the carrier. Only a later lens needs both planes.
             const bool needsCarrier = firstMove != tail.end() && firstMove->type == VideoEffectType::LensDistortion;
             if (!separate || restoreCarried || !needsCarrier) {

@@ -2,6 +2,7 @@
 #include "../LutImporter.h"
 #include "../RotoApply.h"
 #include "../VideoEffect.h"
+#include "../VideoEffectKeyers.h"
 
 #include <QCache>
 #include <QDateTime>
@@ -36,7 +37,7 @@ namespace gpupipe {
 
 namespace {
 enum SingleEffect { Spin = 0, Zoom = 1, Sharpen = 2, Vignette = 3, BoxBlur = 4, Mosaic = 5, Split = 6, Edges = 7, Lens = 8, Carry = 9,
-                    Directional, Relief, Wave, Ripple };
+                    Directional, Relief, Wave, Ripple, Chroma = 14, Luma, Color, Bulge, Twirl, Vibrance };
 }
 
 bool GpuGradeParams::isDefault() const
@@ -369,10 +370,13 @@ struct alignas(16) SingleEffectCB {
     float k1, k2, scale, edgeAlpha;
     float cx, cy, dx, dy;
     float lensCenter[4], lensLinear[4], lensQuartic[4];
+    float keyRgb[3], softness;
+    float keyBounds[4];
+    unsigned lumaTies[2][8];
     int rotation[101][4]; // cos/sin, split into high and low 15-bit limbs
     int residual[101][4]; // extra limb for chains without a CPU tie repair
 };
-static_assert(sizeof(SingleEffectCB) == 209 * 16);
+static_assert(sizeof(SingleEffectCB) == 215 * 16);
 
 constexpr const char *kEffectCommonHlsl = R"(
 cbuffer SingleEffectCB : register(b0) {
@@ -386,6 +390,10 @@ cbuffer SingleEffectCB : register(b0) {
     float k1, k2, scale, edgeAlpha;
     float2 centerPx, splitOffset;
     float4 lensCenter, lensLinear, lensQuartic;
+    float3 keyRgb;
+    float softness;
+    float4 keyBounds;
+    uint4 lumaTies[4];
     int4 rotation[101];
     int4 rotationResidual[101];
 };
@@ -435,6 +443,38 @@ cbuffer WarpCB : register(b1) {
 int warpValue(int i) {
     return warpTable[i >> 2][i & 3];
 }
+// Reduce the angle in high/low precision before evaluating sine. Even a
+// small phase error at 4K can select a completely different nearest texel.
+float2 rippleSine(float2 angle) {
+    float2 pi = float2(3.141592653589793, -8.742277657347586e-8);
+    float turns = round(angle.x / pi.x);
+    float2 x = pairAdd(angle, pairMul(pi, float2(-turns,0)));
+    if ((int(turns) & 1) != 0) x = -x;
+    float2 xx = pairMul(x,x);
+    // sin(x) on [-pi/2, pi/2], retaining residuals near half-pixel ties.
+    float2 f = float2(1.0/355687428096000.0,0);
+    f = pairAdd(float2(-1.0/1307674368000.0,0), pairMul(xx,f));
+    f = pairAdd(float2(1.0/6227020800.0,0), pairMul(xx,f));
+    f = pairAdd(float2(-1.0/39916800.0,-4.41762318e-16), pairMul(xx,f));
+    f = pairAdd(float2(1.0/362880.0,3.79357139e-14), pairMul(xx,f));
+    f = pairAdd(float2(-1.0/5040.0, 2.72559682e-12), pairMul(xx,f));
+    f = pairAdd(float2(1.0/120.0, -4.34617201e-10), pairMul(xx,f));
+    f = pairAdd(float2(-1.0/6.0, 4.96705373e-9), pairMul(xx,f));
+    return pairMul(x, pairAdd(float2(1,0), pairMul(xx,f)));
+}
+int nearestOffset(float2 d) {
+    float base = floor(d.x);
+    return int(base) + (d.x - base == 0.5 ? (d.y >= 0 ? 1 : 0) : (d.x - base > 0.5 ? 1 : 0));
+}
+float2 radialDistance(float2 v) {
+    int2 twice = int2(v * 2);
+    int squared = twice.x*twice.x + twice.y*twice.y;
+    float hi = float(squared);
+    float2 d2 = float2(hi, float(squared - int(hi))) * 0.25;
+    float d = sqrt(d2.x);
+    float2 remainder = pairAdd(d2, -pairMul(float2(d,0), float2(d,0)));
+    return pairAdd(float2(d,0), float2(remainder.x / (2*d),0));
+}
 )";
 
 constexpr const char *kDirectionalBlurHlsl = R"(
@@ -483,30 +523,6 @@ void main(uint3 id : SV_DispatchThreadID) {
 )";
 
 constexpr const char *kRippleHlsl = R"(
-// Reduce the angle in high/low precision before evaluating sine. Even a
-// small phase error at 4K can select a completely different nearest texel.
-float2 rippleSine(float2 angle) {
-    float2 pi = float2(3.141592653589793, -8.742277657347586e-8);
-    float turns = round(angle.x / pi.x);
-    float2 x = pairAdd(angle, pairMul(pi, float2(-turns,0)));
-    if ((int(turns) & 1) != 0) x = -x;
-    float2 xx = pairMul(x,x);
-    // sin(x) on [-pi/2, pi/2], retaining residuals near half-pixel ties.
-    float2 f = float2(1.0/355687428096000.0,0);
-    f = pairAdd(float2(-1.0/1307674368000.0,0), pairMul(xx,f));
-    f = pairAdd(float2(1.0/6227020800.0,0), pairMul(xx,f));
-    f = pairAdd(float2(-1.0/39916800.0,-4.41762318e-16), pairMul(xx,f));
-    f = pairAdd(float2(1.0/362880.0,3.79357139e-14), pairMul(xx,f));
-    f = pairAdd(float2(-1.0/5040.0, 2.72559682e-12), pairMul(xx,f));
-    f = pairAdd(float2(1.0/120.0, -4.34617201e-10), pairMul(xx,f));
-    f = pairAdd(float2(-1.0/6.0, 4.96705373e-9), pairMul(xx,f));
-    return pairMul(x, pairAdd(float2(1,0), pairMul(xx,f)));
-}
-int rippleOffset(float v, float2 factor) {
-    float2 d = pairMul(float2(v,0), factor);
-    float base = floor(d.x);
-    return int(base) + (d.x - base == 0.5 ? (d.y >= 0 ? 1 : 0) : (d.x - base > 0.5 ? 1 : 0));
-}
 [numthreads(16,16,1)]
 void main(uint3 id : SV_DispatchThreadID) {
     int2 p = int2(id.xy);
@@ -515,19 +531,104 @@ void main(uint3 id : SV_DispatchThreadID) {
     // Odd dimensions can have exact half ties all along a center axis.
     if (v.y == 0) { dst[p] = src[int2(warpValue(p.x) & 65535, p.y)]; return; }
     if (v.x == 0) { dst[p] = src[int2(p.x, warpValue(p.y) >> 16)]; return; }
-    int2 twice = int2(v * 2);
-    int squared = twice.x*twice.x + twice.y*twice.y;
-    float hi = float(squared);
-    float2 d2 = float2(hi, float(squared - int(hi))) * 0.25;
-    float d = sqrt(d2.x);
-    float2 remainder = pairAdd(d2, -pairMul(float2(d,0), float2(d,0)));
-    float2 dist = pairAdd(float2(d,0), float2(remainder.x / (2*d),0));
+    float2 dist = radialDistance(v);
     float2 angle = pairAdd(pairMul(dist,lensLinear.xy),lensLinear.zw);
     float2 shift = pairMul(rippleSine(angle),lensQuartic.xy);
     float ratio = shift.x / dist.x;
-    remainder = pairAdd(shift, -pairMul(dist, float2(ratio,0)));
+    float2 remainder = pairAdd(shift, -pairMul(dist, float2(ratio,0)));
     float2 factor = pairAdd(float2(ratio,0), float2(remainder.x / dist.x,0));
-    int2 q = p + int2(rippleOffset(v.x,factor), rippleOffset(v.y,factor));
+    int2 q = p + int2(nearestOffset(pairMul(float2(v.x,0),factor)), nearestOffset(pairMul(float2(v.y,0),factor)));
+    dst[p] = src[clamp(q, int2(0,0), sizePx-1)];
+}
+)";
+
+constexpr const char *kKeyHlsl = R"(
+[numthreads(16,16,1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    int2 p = int2(id.xy);
+    if (any(p >= sizePx)) return;
+    float4 c = src[p];
+    float3 rgb = round(c.rgb * 255);
+    float delta;
+    if (fxKind == 15) { // LumaKey, in units of 1/(255*10000)
+        float y = dot(rgb, float3(2126,7152,722));
+        delta = max(amount - y, y - radius);
+        if (softness == 0 && delta == 0) {
+            uint r = uint(rgb.r);
+            uint word = (y == amount ? 0 : 2) + (r >> 7);
+            if (lumaTies[word][(r >> 5) & 3] & (1u << (r & 31))) c.a = 0;
+            dst[p] = c;
+            return;
+        }
+    } else {
+        float3 diff = rgb - keyRgb;
+        float d2 = dot(diff,diff);
+        if (fxKind == 14) {
+            // ChromaKey uses byte distances and replaces alpha only inside
+            // the soft band. At its upper endpoint the source alpha survives.
+            if (d2 < keyBounds.x) c.a = 0;
+            else if (d2 < keyBounds.y)
+                c.a = floor(saturate((sqrt(d2) - amount) / softness) * 255) / 255;
+            dst[p] = c;
+            return;
+        }
+        delta = sqrt(d2 / 195075.0) - amount;
+    }
+    float mask = delta <= 0 ? 0 : (softness > 0 ? saturate(delta / softness) : 1);
+    c.a = floor(round(c.a * 255) * mask + 0.5) / 255;
+    dst[p] = c;
+}
+)";
+
+constexpr const char *kVibranceHlsl = R"(
+[numthreads(16,16,1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    int2 p = int2(id.xy);
+    if (any(p >= sizePx)) return;
+    float4 c = src[p];
+    int3 rgb = int3(round(c.rgb * 255));
+    int span = max(rgb.r,max(rgb.g,rgb.b)) - min(rgb.r,min(rgb.g,rgb.b));
+    float sat = span / 255.0;
+    // Only red-dominant hues can be skin. Compare 60*(G-B)/span
+    // against 15 and 55 degrees without dividing by a possibly zero span.
+    int hue12 = 12 * (rgb.g - rgb.b);
+    bool skin = rgb.r > rgb.g && sat > 0.08 && sat < 0.75
+             && hue12 >= 3*span && hue12 <= 11*span;
+    if (amount > 0 && skin && (hue12 == 3*span || hue12 == 11*span)) {
+        int bit = hue12 == 3*span ? span/4 : 48 + span/12;
+        skin = (warpValue(2*rgb.b + bit/32) & (1 << (bit%32))) != 0;
+    }
+    float boost = amount > 0 ? amount*(1-sat)*1.25*(skin ? 0.45 : 1)
+                             : amount*(0.6 + 0.4*(1-sat));
+    float lum = dot(float3(rgb), float3(0.2126,0.7152,0.0722));
+    dst[p] = float4(floor(lum + (float3(rgb)-lum)*(1+boost) + 0.5)/255, c.a);
+}
+)";
+
+constexpr const char *kRadialWarpHlsl = R"(
+[numthreads(16,16,1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    int2 p = int2(id.xy);
+    if (any(p >= sizePx)) return;
+    float2 v = float2(p) - centerPx;
+    float d = length(v);
+    if (d == 0 || d > radius) { dst[p] = src[p]; return; }
+    float2 t = pairAdd(float2(1,0), -pairMul(radialDistance(v),lensLinear.xy));
+    float2 t2 = pairMul(t,t);
+    float2 dx, dy;
+    if (fxKind == 17) {
+        float2 shift = pairMul(t2,lensLinear.zw);
+        dx = pairMul(float2(v.x,0),shift);
+        dy = pairMul(float2(v.y,0),shift);
+    } else {
+        float2 falloff = pairMul(t2,pairAdd(float2(3,0),-2*t));
+        float2 a = pairMul(lensLinear.zw,falloff);
+        float2 s = rippleSine(a);
+        float2 c = pairAdd(rippleSine(pairAdd(a,float2(1.57079632679,-4.37113883e-8))),float2(-1,0));
+        dx = pairAdd(pairMul(float2(v.x,0),c),-pairMul(float2(v.y,0),s));
+        dy = pairAdd(pairMul(float2(v.x,0),s), pairMul(float2(v.y,0),c));
+    }
+    int2 q = p + int2(nearestOffset(dx),nearestOffset(dy));
     dst[p] = src[clamp(q, int2(0,0), sizePx-1)];
 }
 )";
@@ -972,6 +1073,29 @@ bool supportedImage(const QImage &src)
     return supportedImageSize(src) && src.depth() <= 32;
 }
 
+bool validClip16(const QImage &src, const GpuGradeParams &grade, const GpuFxParams &fx)
+{
+#ifndef Q_OS_WIN
+    Q_UNUSED(src); Q_UNUSED(grade); Q_UNUSED(fx);
+    return false;
+#else
+    if (!supportedImageSize(src) || (src.format() != QImage::Format_RGBA64
+        && src.format() != QImage::Format_RGBA64_Premultiplied))
+        return false;
+    for (int i = 0; i < 3; ++i)
+        if (!std::isfinite(grade.lift[i]) || !std::isfinite(grade.gamma[i]) || !std::isfinite(grade.gain[i]))
+            return false;
+    const auto &raw = grade.raw;
+    return canGpuAccelerateCameraRaw(raw) && std::isfinite(raw.exposureEv)
+        && std::isfinite(raw.colorTempK) && std::isfinite(raw.tint)
+        && std::isfinite(raw.highlightRecovery) && std::isfinite(raw.shadowLift)
+        && std::isfinite(raw.contrast) && std::isfinite(raw.saturation)
+        && std::isfinite(grade.lutIntensity) && std::isfinite(fx.blurRadius)
+        && std::isfinite(fx.sharpenAmount) && std::isfinite(fx.vignetteStrength)
+        && std::isfinite(fx.vignetteRadius);
+#endif
+}
+
 // The explicit grade APIs produce RGBA8888, including for 16-bit PNG/DNG inputs.
 bool supportedGradeImage(const QImage &src)
 {
@@ -1013,6 +1137,11 @@ bool rgbOutput(Fx type)
 bool inactive(const GpuEffectOp &op)
 {
     switch (op.type) {
+    case Fx::LumaKey:
+    case Fx::ColorKey: return !videoeffect::keyersEnabledForTest();
+    case Fx::Bulge:
+    case Fx::Twirl: return op.param1 == 0 || op.param2 <= 0;
+    case Fx::Vibrance: return op.param1 == 0;
     case Fx::DirectionalBlur: return std::round(op.param2) <= 0;
     case Fx::Emboss: return op.param2 <= 0;
     case Fx::GaussianBlur:
@@ -1040,6 +1169,7 @@ struct PreparedClip {
     QImage rgba;
     GpuGradeParams grade;
     GpuFxParams fx;
+    bool premultiplied = false;
     bool gradeActive = false;
     bool fxActive = false;
     PreparedLut lut;
@@ -1056,6 +1186,12 @@ bool canGpuApplyEffect(const QSize &size, const GpuEffectOp &op)
         || !std::isfinite(op.centerX) || !std::isfinite(op.centerY))
         return false;
     switch (op.type) {
+    case Fx::ChromaKey: return std::isfinite(float(op.param1)) && std::isfinite(float(op.param2));
+    case Fx::Twirl: return std::abs(op.param1) <= 36000; // bounded sine range reduction
+    case Fx::LumaKey:
+    case Fx::ColorKey:
+    case Fx::Bulge:
+    case Fx::Vibrance: return true;
     case Fx::GaussianBlur: return op.param1 <= 0 || op.param1 >= kMinGpuGaussSigma;
     case Fx::Blur:
     case Fx::Mosaic: return op.param1 < 65; // CPU truncates before applying the size limit.
@@ -1114,6 +1250,18 @@ struct GpuShaderPipeline::Impl {
     ComPtr<ID3D11ShaderResourceView> lutSrv;
 
     // Reusable staging & scratch textures to prevent per-frame D3D11 deferred-free spikes
+    struct Texture16 {
+        ComPtr<ID3D11Texture2D> tex;
+        ComPtr<ID3D11ShaderResourceView> srv;
+        ComPtr<ID3D11UnorderedAccessView> uav;
+        Surface view() const { return {tex.Get(), srv.Get(), uav.Get()}; }
+    };
+    struct {
+        QSize size;
+        Texture16 src, dst, fxMid, fxTmp;
+        ComPtr<ID3D11Texture2D> staging;
+    } pool16;
+
     mutable QSize cachedStagingSize;
     mutable ComPtr<ID3D11Texture2D> cachedStagingTex;
     mutable QSize cachedGradeSize;
@@ -1152,6 +1300,7 @@ struct GpuShaderPipeline::Impl {
     mutable ComPtr<ID3D11UnorderedAccessView> cachedFloatBUav;
 
     ComPtr<ID3D11ComputeShader> singleEffectCS, directionalCS, embossCS, waveCS, rippleCS;
+    ComPtr<ID3D11ComputeShader> keyCS, radialWarpCS, vibranceCS;
     ComPtr<ID3D11Buffer> singleEffectCB, warpCB;
 
     bool compileEffect(const char *body, ComPtr<ID3D11ComputeShader> &shader, QString *errorOut)
@@ -1235,7 +1384,8 @@ struct GpuShaderPipeline::Impl {
     }
 
     bool uploadRgbaLut(int gridSize, const float *rgba, QString *errorOut);
-    void dispatchFxPasses(ID3D11ShaderResourceView *input, int w, int h, const GpuFxParams &fx);
+    void dispatchFxPasses(ID3D11ShaderResourceView *input, int w, int h, const GpuFxParams &fx,
+                          Surface mid, Surface blur, ID3D11UnorderedAccessView *output);
 
     bool ensureGradeTextures(const QImage &rgba) const
     {
@@ -1306,14 +1456,15 @@ struct GpuShaderPipeline::Impl {
 
     bool createOutputTexture2D(int w, int h, ComPtr<ID3D11Texture2D> &tex,
                                ComPtr<ID3D11UnorderedAccessView> &uav,
-                               ComPtr<ID3D11ShaderResourceView> *srvOut = nullptr) const
+                               ComPtr<ID3D11ShaderResourceView> *srvOut = nullptr,
+                               DXGI_FORMAT format = DXGI_FORMAT_R8G8B8A8_UNORM) const
     {
         D3D11_TEXTURE2D_DESC desc{};
         desc.Width = static_cast<UINT>(w);
         desc.Height = static_cast<UINT>(h);
         desc.MipLevels = 1;
         desc.ArraySize = 1;
-        desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        desc.Format = format;
         desc.SampleDesc.Count = 1;
         desc.Usage = D3D11_USAGE_DEFAULT;
         desc.BindFlags = D3D11_BIND_UNORDERED_ACCESS | (srvOut ? D3D11_BIND_SHADER_RESOURCE : 0u);
@@ -1329,42 +1480,77 @@ struct GpuShaderPipeline::Impl {
         return true;
     }
 
+    bool uploadTexture2D16(const QImage &rgba, bool fx)
+    {
+        if (pool16.size != rgba.size()) {
+            pool16 = {};
+            pool16.size = rgba.size();
+        }
+        auto ensure = [&](Texture16 &t) {
+            if (t.srv)
+                return true;
+            Texture16 fresh;
+            if (!createOutputTexture2D(rgba.width(), rgba.height(), fresh.tex, fresh.uav,
+                                       std::addressof(fresh.srv), DXGI_FORMAT_R16G16B16A16_UNORM))
+                return false;
+            t = std::move(fresh);
+            return true;
+        };
+        if (!ensure(pool16.src) || !ensure(pool16.dst)
+            || (fx && (!ensure(pool16.fxMid) || !ensure(pool16.fxTmp))))
+            return false;
+        context->UpdateSubresource(pool16.src.tex.Get(), 0, nullptr, rgba.constBits(),
+                                   static_cast<UINT>(rgba.bytesPerLine()), 0);
+        return true;
+    }
+
+    QImage readbackTexture2D16(ID3D11Texture2D *tex, bool premultiplied)
+    {
+        QImage out = readback(tex, pool16.size, pool16.staging, QImage::Format_RGBA64);
+        if (premultiplied)
+            out.convertTo(QImage::Format_RGBA64_Premultiplied);
+        return out;
+    }
+
     QImage readbackTexture2D(ID3D11Texture2D *tex, int w, int h) const
     {
-        const QSize sz(w, h);
-        if (cachedStagingSize != sz || !cachedStagingTex) {
+        if (cachedStagingSize != QSize(w, h)) {
             cachedStagingTex.Reset();
+            cachedStagingSize = QSize(w, h);
+        }
+        return readback(tex, cachedStagingSize, cachedStagingTex, QImage::Format_RGBA8888);
+    }
+
+    QImage readback(ID3D11Texture2D *tex, const QSize &size, ComPtr<ID3D11Texture2D> &staging,
+                    QImage::Format format) const
+    {
+        if (!staging) {
             D3D11_TEXTURE2D_DESC desc{};
-            desc.Width = static_cast<UINT>(w);
-            desc.Height = static_cast<UINT>(h);
-            desc.MipLevels = 1;
-            desc.ArraySize = 1;
-            desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-            desc.SampleDesc.Count = 1;
+            tex->GetDesc(&desc);
+            desc.BindFlags = 0;
             desc.Usage = D3D11_USAGE_STAGING;
             desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-            if (FAILED(device->CreateTexture2D(&desc, nullptr, cachedStagingTex.GetAddressOf())))
+            if (FAILED(device->CreateTexture2D(&desc, nullptr, staging.GetAddressOf())))
                 return {};
-            cachedStagingSize = sz;
         }
-        context->CopyResource(cachedStagingTex.Get(), tex);
+        context->CopyResource(staging.Get(), tex);
 
         D3D11_MAPPED_SUBRESOURCE mapped{};
-        if (FAILED(context->Map(cachedStagingTex.Get(), 0, D3D11_MAP_READ, 0, &mapped)))
+        if (FAILED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)))
             return {};
 
-        QImage out(w, h, QImage::Format_RGBA8888);
+        QImage out(size, format);
         if (out.isNull()) {
-            context->Unmap(cachedStagingTex.Get(), 0);
+            context->Unmap(staging.Get(), 0);
             return {};
         }
-        const int rowBytes = w * 4;
-        for (int y = 0; y < h; ++y) {
+        const int rowBytes = size.width() * (out.depth() / 8);
+        for (int y = 0; y < size.height(); ++y) {
             std::memcpy(out.scanLine(y),
                         static_cast<const uint8_t *>(mapped.pData) + y * mapped.RowPitch,
                         static_cast<size_t>(rowBytes));
         }
-        context->Unmap(cachedStagingTex.Get(), 0);
+        context->Unmap(staging.Get(), 0);
         return out;
     }
 
@@ -1614,6 +1800,22 @@ QImage GpuShaderPipeline::processGrade(const QImage &src, const GpuGradeParams &
     return m_impl->runPrepared(clip, gpuMsOut, errorOut);
 }
 
+QImage GpuShaderPipeline::processGrade16(const QImage &src, const GpuGradeParams &params,
+                                         double *gpuMsOut, QString *errorOut)
+{
+    if (gpuMsOut) *gpuMsOut = 0.0;
+    if (!validClip16(src, params, {}) || !isInitialized())
+        return {};
+    PreparedClip clip;
+    clip.premultiplied = src.format() == QImage::Format_RGBA64_Premultiplied;
+    clip.rgba = src.convertToFormat(QImage::Format_RGBA64);
+    if (clip.rgba.isNull())
+        return {};
+    clip.grade = params;
+    clip.gradeActive = true;
+    return m_impl->runPrepared(clip, gpuMsOut, errorOut);
+}
+
 QImage GpuShaderPipeline::compositeLayers(const QImage &base, const QImage &top,
                                           GpuBlendMode mode, float opacity,
                                           double *gpuMsOut, QString *errorOut)
@@ -1742,7 +1944,8 @@ bool GpuShaderPipeline::Impl::uploadRgbaLut(int gridSize, const float *rgba, QSt
 }
 
 void GpuShaderPipeline::Impl::dispatchFxPasses(ID3D11ShaderResourceView *input, int w, int h,
-                                               const GpuFxParams &fx)
+                                               const GpuFxParams &fx, Surface mid, Surface blur,
+                                               ID3D11UnorderedAccessView *output)
 {
     // 巨大値 / inf を int にキャストすると UB なので、float のまま上限 20 (GpuFxParams の範囲、
     // 従来の int 側の上限と同じ) に丸めてから ceil / キャストする。非有限はぼかしなし。
@@ -1780,8 +1983,8 @@ void GpuShaderPipeline::Impl::dispatchFxPasses(ID3D11ShaderResourceView *input, 
     };
 
     if (radius > 0) {
-        dispatchBlur1D(input, cachedMidHUav.Get(), true);
-        dispatchBlur1D(cachedMidHSrv.Get(), cachedBlurUav.Get(), false);
+        dispatchBlur1D(input, mid.uav, true);
+        dispatchBlur1D(mid.srv, blur.uav, false);
     }
 
     FxPostCB postCb{};
@@ -1796,9 +1999,9 @@ void GpuShaderPipeline::Impl::dispatchFxPasses(ID3D11ShaderResourceView *input, 
     ID3D11Buffer *cbs[1] = {fxPostCB.Get()};
     ID3D11ShaderResourceView *srvs[2] = {
         input,
-        (radius > 0) ? cachedBlurSrv.Get() : input
+        (radius > 0) ? blur.srv : input
     };
-    ID3D11UnorderedAccessView *uavs[1] = {cachedDstUav.Get()};
+    ID3D11UnorderedAccessView *uavs[1] = {output};
     context->CSSetShader(fxPostCS.Get(), nullptr, 0);
     context->CSSetConstantBuffers(0, 1, cbs);
     context->CSSetShaderResources(0, 2, srvs);
@@ -1933,7 +2136,7 @@ PreparedLut prepareLut(const QString &path)
 }
 
 PreparedClip prepareClip(const QImage &src, const GpuClipChainParams &params, QString *errorOut,
-                         const std::vector<GpuEffectOp> *effects = nullptr)
+                         const std::vector<GpuEffectOp> *effects = nullptr, bool rgba64 = false)
 {
     PreparedClip clip;
     if (params.hasGrade) {
@@ -1953,7 +2156,8 @@ PreparedClip prepareClip(const QImage &src, const GpuClipChainParams &params, QS
         clip.fxActive = true;
         clip.fx = params.fx;
     }
-    clip.rgba = src.convertToFormat(QImage::Format_RGBA8888);
+    clip.premultiplied = rgba64 && src.format() == QImage::Format_RGBA64_Premultiplied;
+    clip.rgba = src.convertToFormat(rgba64 ? QImage::Format_RGBA64 : QImage::Format_RGBA8888);
     // 呼び出し側は有効な src だけを渡すので、null は確保失敗。QImage は投げないのでここで投げる。
     if (clip.rgba.isNull())
         throw std::bad_alloc();
@@ -2031,25 +2235,40 @@ QImage GpuShaderPipeline::Impl::runPrepared(const PreparedClip &clip, double *gp
 
     QElapsedTimer timer;
     timer.start();
-    if (!ensureGradeTextures(clip.rgba) || (clip.fxActive && !ensureAuxTextures(clip.rgba.size()))) {
+    const bool rgba64 = clip.rgba.format() == QImage::Format_RGBA64;
+    const bool ready = rgba64 ? uploadTexture2D16(clip.rgba, clip.fxActive)
+                              : ensureGradeTextures(clip.rgba) && (!clip.fxActive || ensureAuxTextures(clip.rgba.size()));
+    if (!ready) {
         if (errorOut) *errorOut = QStringLiteral("Failed to allocate GPU clip textures");
         return {};
     }
     const int w = clip.rgba.width();
     const int h = clip.rgba.height();
-    auto *input = cachedSrcSrv.Get();
+    Surface input{cachedSrcTex.Get(), cachedSrcSrv.Get(), nullptr};
+    Surface output{cachedDstTex.Get(), cachedDstSrv.Get(), cachedDstUav.Get()};
+    Surface mid{cachedMidHTex.Get(), cachedMidHSrv.Get(), cachedMidHUav.Get()};
+    Surface blur{cachedBlurTex.Get(), cachedBlurSrv.Get(), cachedBlurUav.Get()};
+    if (rgba64) {
+        input = pool16.src.view();
+        output = pool16.dst.view();
+        mid = pool16.fxMid.view();
+        blur = pool16.fxTmp.view();
+    }
     if (clip.gradeActive) {
-        // The unused blend input doubles as an RGBA8 UNORM grade target. Its
-        // store/load rounds exactly as the sequential readback and re-upload.
-        dispatchGradePass(input, clip.fxActive ? cachedTopUav.Get() : cachedDstUav.Get(),
-                          w, h, clip.grade);
-        if (clip.fxActive)
-            input = cachedTopSrv.Get();
+        // After grading, the 16-bit upload surface is free for the FX result.
+        // The 8-bit upload surface has no UAV, so keep using the blend scratch.
+        const Surface graded = clip.fxActive && !rgba64
+            ? Surface{cachedTopTex.Get(), cachedTopSrv.Get(), cachedTopUav.Get()} : output;
+        dispatchGradePass(input.srv, graded.uav, w, h, clip.grade);
+        if (clip.fxActive && rgba64)
+            output = input;
+        input = graded;
     }
     if (clip.fxActive)
-        dispatchFxPasses(input, w, h, clip.fx);
+        dispatchFxPasses(input.srv, w, h, clip.fx, mid, blur, output.uav);
 
-    QImage out = readbackTexture2D(cachedDstTex.Get(), w, h);
+    QImage out = rgba64 ? readbackTexture2D16(output.tex, clip.premultiplied)
+                        : readbackTexture2D(output.tex, w, h);
     if (out.isNull() && errorOut) *errorOut = QStringLiteral("GPU clip readback failed");
     if (gpuMsOut) *gpuMsOut = static_cast<double>(timer.nsecsElapsed()) / 1e6;
     return out;
@@ -2057,6 +2276,23 @@ QImage GpuShaderPipeline::Impl::runPrepared(const PreparedClip &clip, double *gp
     Q_UNUSED(clip); Q_UNUSED(gpuMsOut); Q_UNUSED(errorOut);
     return {};
 #endif
+}
+
+QImage GpuShaderPipeline::runFullClipChain16(const QImage &src, const GpuClipChainParams &params,
+                                              double *gpuMsOut, QString *errorOut)
+{
+    if (gpuMsOut) *gpuMsOut = 0.0;
+    if (!validClip16(src, params.grade, params.fx) || !isInitialized())
+        return {};
+    try {
+        const auto clip = prepareClip(src, params, errorOut, nullptr, true);
+        if (clip.rgba.isNull())
+            return {};
+        return clip.identity() ? src : m_impl->runPrepared(clip, gpuMsOut, errorOut);
+    } catch (const std::bad_alloc &) {
+        if (errorOut) *errorOut = QStringLiteral("GPU clip allocation failed");
+        return {};
+    }
 }
 
 QImage GpuShaderPipeline::runFullClipChain(const QImage &src, const GpuClipChainParams &params,
@@ -2274,6 +2510,36 @@ void repairSpinTies(QImage &out, const QImage &rgba, int steps, double arc)
         }
     }
 }
+
+// A hard luma edge can fall on an integer Rec.709 sum. CPU double
+// rounding then decides whether to cut all alpha. For a fixed red byte
+// there is at most one matching (green, blue), so one bit per red suffices.
+void packLumaKey(SingleEffectCB &cb, const GpuEffectOp &op)
+{
+    constexpr double units = 2550000;
+    const double lower = std::clamp(std::min(op.param1, op.param2), 0.0, 1.0);
+    const double upper = std::clamp(std::max(op.param1, op.param2), 0.0, 1.0);
+    cb.amount = float(lower * units);
+    cb.radius = float(upper * units);
+    cb.softness = float(std::clamp(op.param3, 0.0, 0.5) * units);
+    if (cb.softness > 0) return;
+    for (int edge = 0; edge < 2; ++edge) {
+        const float y = edge == 0 ? cb.amount : cb.radius;
+        if (y != std::floor(y) || (int(y) & 1)) continue;
+        for (int r = 0; r < 256; ++r) {
+            // 3576*g + 361*b = y/2 - 1063*r. 138 is the inverse
+            // of 3576 modulo 361, whose period exceeds the byte range.
+            const int gb = int(y) / 2 - 1063 * r;
+            if (gb < 0) break;
+            const int g = (gb * 138) % 361;
+            const int b = (gb - 3576 * g) / 361;
+            if (g > 255 || b < 0 || b > 255) continue;
+            const double luma = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0;
+            if (luma >= lower && luma <= upper)
+                cb.lumaTies[edge][r / 32] |= 1u << (r % 32);
+        }
+    }
+}
 } // namespace
 
 bool GpuShaderPipeline::Impl::dispatchSingle(const QSize &size, ID3D11ShaderResourceView *input,
@@ -2310,6 +2576,25 @@ bool GpuShaderPipeline::Impl::dispatchSingle(const QSize &size, ID3D11ShaderReso
         effect = Ripple;
         amount = std::min(amount, 100.0);
         break;
+    case Fx::ChromaKey:
+    case Fx::LumaKey:
+    case Fx::ColorKey:
+        if (!compileEffect(kKeyHlsl, keyCS, errorOut)) return false;
+        shader = keyCS.Get();
+        effect = op.type == Fx::ChromaKey ? Chroma : op.type == Fx::LumaKey ? Luma : Color;
+        break;
+    case Fx::Bulge:
+    case Fx::Twirl:
+        if (!compileEffect(kRadialWarpHlsl, radialWarpCS, errorOut)) return false;
+        shader = radialWarpCS.Get();
+        effect = op.type == Fx::Bulge ? Bulge : Twirl;
+        break;
+    case Fx::Vibrance:
+        if (!compileEffect(kVibranceHlsl, vibranceCS, errorOut)) return false;
+        shader = vibranceCS.Get();
+        effect = Vibrance;
+        amount = std::clamp(amount, -100.0, 100.0) / 100;
+        break;
     case Fx::Blur: effect = BoxBlur; amount = std::max(amount, 1.0); break;
     case Fx::Mosaic: effect = Mosaic; amount = std::max(amount, 2.0); break;
     case Fx::Sharpen: effect = Sharpen; break;
@@ -2340,7 +2625,69 @@ bool GpuShaderPipeline::Impl::dispatchSingle(const QSize &size, ID3D11ShaderReso
         pair[0] = float(value);
         pair[1] = float(value - pair[0]);
     };
-    if (effect == Directional || effect == Relief) {
+    const bool usesTable = effect == Wave || effect == Ripple || (effect == Vibrance && amount > 0);
+    using WarpTable = std::array<int, 8192>;
+    if (usesTable && !warpCB) {
+        D3D11_BUFFER_DESC desc{};
+        desc.ByteWidth = sizeof(WarpTable);
+        desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        if (FAILED(device->CreateBuffer(&desc, nullptr, warpCB.GetAddressOf()))) {
+            if (errorOut) *errorOut = QStringLiteral("GPU warp buffer allocation failed");
+            return false;
+        }
+    }
+    if (effect == Chroma || effect == Color) {
+        cb.keyRgb[0] = float(op.keyColor.red());
+        cb.keyRgb[1] = float(op.keyColor.green());
+        cb.keyRgb[2] = float(op.keyColor.blue());
+        if (effect == Chroma) {
+            // Squared byte distances are exact integers. Round the exclusive
+            // bounds up before narrowing, including the soft band's far edge.
+            auto bound = [](double v) {
+                v = std::clamp(v, 0.0, 442.0);
+                const double d2 = std::floor(v * v);
+                return float(d2 + (std::sqrt(d2) < v ? 1 : 0));
+            };
+            cb.keyBounds[0] = bound(amount);
+            cb.keyBounds[1] = bound(amount + op.param2);
+            cb.softness = float(op.param2);
+        } else {
+            cb.amount = float(std::clamp(amount, 0.0, 1.0));
+            cb.softness = float(std::clamp(op.param2, 0.0, 0.5));
+        }
+    } else if (effect == Luma) {
+        packLumaKey(cb, op);
+    } else if (effect == Bulge || effect == Twirl) {
+        cb.cx = (w - 1) * 0.5f;
+        cb.cy = (h - 1) * 0.5f;
+        const double r = std::max(1e-9, std::min(w, h) * 0.5 * std::min(op.param2, 1.0));
+        cb.radius = float(r);
+        storePair(cb.lensLinear, 1.0 / r);
+        storePair(cb.lensLinear + 2, effect == Bulge ? -0.75 * std::clamp(amount, -100.0, 100.0) / 100
+                                                     : amount * pi / 180);
+    } else if (effect == Vibrance && amount > 0) {
+        // At exactly 15 or 55 degrees CPU double rounding can change skin
+        // protection. For span < 192 there are only 47 + 15 ties per blue.
+        static const WarpTable skinTies = [] {
+            WarpTable table{};
+            for (int b = 0; b < 256; ++b) {
+                for (int span = 4; span < 192 && b + span < 256; span += 4) {
+                    for (int edge : {3, 11}) {
+                        if (span * edge % 12) continue;
+                        const double blue = b / 255.0;
+                        const double green = (b + span * edge / 12) / 255.0;
+                        const double red = (b + span) / 255.0;
+                        const double hue = 60 * ((green - blue) / (red - blue));
+                        const int bit = edge == 3 ? span / 4 : 48 + span / 12;
+                        if (hue >= 15 && hue <= 55)
+                            table[2 * b + bit / 32] |= 1u << (bit % 32);
+                    }
+                }
+            }
+            return table;
+        }();
+        context->UpdateSubresource(warpCB.Get(), 0, nullptr, skinTies.data(), 0, 0);
+    } else if (effect == Directional || effect == Relief) {
         const double angle = op.param1 * pi / 180.0;
         const double dx = std::cos(angle), dy = std::sin(angle);
         if (effect == Relief) {
@@ -2361,16 +2708,6 @@ bool GpuShaderPipeline::Impl::dispatchSingle(const QSize &size, ID3D11ShaderReso
         const double phase = std::clamp(op.param3, 0.0, 360.0) * pi / 180.0;
         // Keep the separable coordinates in a reusable constant buffer,
         // avoiding a second image texture allocation/upload per frame.
-        using WarpTable = std::array<int, 8192>;
-        if (!warpCB) {
-            D3D11_BUFFER_DESC desc{};
-            desc.ByteWidth = sizeof(WarpTable);
-            desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-            if (FAILED(device->CreateBuffer(&desc, nullptr, warpCB.GetAddressOf()))) {
-                if (errorOut) *errorOut = QStringLiteral("GPU warp buffer allocation failed");
-                return false;
-            }
-        }
         if (effect == Wave || (w & 1) || (h & 1)) {
             WarpTable table{};
             auto axisSample = [&](int i, int length) {
@@ -2454,7 +2791,7 @@ bool GpuShaderPipeline::Impl::dispatchSingle(const QSize &size, ID3D11ShaderReso
         context->UpdateSubresource(singleEffectCB.Get(), 0, nullptr, &cb, 0, 0);
         ID3D11Buffer *cbs[] = {singleEffectCB.Get(), warpCB.Get()};
         ID3D11ShaderResourceView *srvs[] = {source, tableSrv.Get()};
-        const UINT cbCount = effect == Wave || effect == Ripple ? 2u : 1u;
+        const UINT cbCount = usesTable ? 2u : 1u;
         dispatchEffectPass(shader, cbs, cbCount, srvs, 2, target, width, height);
     };
     if (effect == BoxBlur) {
@@ -2587,17 +2924,22 @@ bool validFusion(const QImage &src, const GpuClipChainParams &params, const std:
         if (!std::isfinite(grade.lift[i]) || !std::isfinite(grade.gamma[i]) || !std::isfinite(grade.gain[i]))
             return false;
     // G6: even an exact intervening effect can propagate a one-byte grade
-    // difference to a bright extraction. Leave that boundary on the CPU.
+    // difference to bright extraction, keying or Vibrance skin protection.
     return std::none_of(ops.begin(), ops.end(), [](const auto &op) {
-        return (op.type == Fx::Bloom || op.type == Fx::Glow) && !inactive(op);
+        return (op.type == Fx::Bloom || op.type == Fx::Glow || videoeffect::isKeyer(op.type)
+                || (op.type == Fx::Vibrance && op.param1 > 0)) && !inactive(op);
     });
 }
 
-void recordLenses(const std::vector<GpuEffectOp> &ops)
+void recordEffectInvocations(const std::vector<GpuEffectOp> &ops)
 {
-    for (const auto &op : ops)
-        if (op.type == Fx::LensDistortion && !inactive(op))
+    for (const auto &op : ops) {
+        if (inactive(op)) continue;
+        if (op.type == Fx::LensDistortion)
             VideoEffectProcessor::recordLensDistortionInvocation();
+        else if (op.type == Fx::LumaKey || op.type == Fx::ColorKey)
+            videoeffect::recordKeyerInvocation();
+    }
 }
 } // namespace
 
@@ -2614,7 +2956,7 @@ QImage GpuShaderPipeline::applyGradeAndEffectChain(const QImage &src, const GpuC
         const PreparedClip clip = prepareClip(src, params, errorOut, &ops);
         if (clip.rgba.isNull()) return {};
         const QImage out = m_impl->runPrepared(clip, gpuMsOut, errorOut);
-        if (!out.isNull()) recordLenses(ops);
+        if (!out.isNull()) recordEffectInvocations(ops);
         return out;
     } catch (const std::bad_alloc &) {
         if (errorOut) *errorOut = QStringLiteral("GPU grade/effect allocation failed");
@@ -2639,7 +2981,7 @@ QImage GpuShaderPipeline::applyEffectChain(const QImage &src, const std::vector<
     }
     const QImage out = m_impl->runEffects(src, ops, gpuMsOut, errorOut);
     if (!out.isNull())
-        recordLenses(ops);
+        recordEffectInvocations(ops);
     return out;
 }
 
@@ -2725,6 +3067,46 @@ QImage GpuShaderPipeline::applyFindEdges(const QImage &src, double intensity, do
     return applyEffectChain(src, {{Fx::FindEdges, intensity}}, gpuMsOut, errorOut);
 }
 
+QImage GpuShaderPipeline::applyChromaKey(const QImage &src, QColor keyColor, double tolerance, double softness,
+                                         double *gpuMsOut, QString *errorOut)
+{
+    GpuEffectOp op{Fx::ChromaKey, tolerance, softness};
+    op.keyColor = keyColor;
+    return applyEffectChain(src, {op}, gpuMsOut, errorOut);
+}
+
+QImage GpuShaderPipeline::applyLumaKey(const QImage &src, double lower, double upper, double softness,
+                                       double *gpuMsOut, QString *errorOut)
+{
+    return applyEffectChain(src, {{Fx::LumaKey, lower, upper, softness}}, gpuMsOut, errorOut);
+}
+
+QImage GpuShaderPipeline::applyColorKey(const QImage &src, QColor keyColor, double tolerance, double softness,
+                                        double *gpuMsOut, QString *errorOut)
+{
+    GpuEffectOp op{Fx::ColorKey, tolerance, softness};
+    op.keyColor = keyColor;
+    return applyEffectChain(src, {op}, gpuMsOut, errorOut);
+}
+
+QImage GpuShaderPipeline::applyBulge(const QImage &src, double amount, double radius,
+                                     double *gpuMsOut, QString *errorOut)
+{
+    return applyEffectChain(src, {{Fx::Bulge, amount, radius}}, gpuMsOut, errorOut);
+}
+
+QImage GpuShaderPipeline::applyTwirl(const QImage &src, double angleDegrees, double radius,
+                                     double *gpuMsOut, QString *errorOut)
+{
+    return applyEffectChain(src, {{Fx::Twirl, angleDegrees, radius}}, gpuMsOut, errorOut);
+}
+
+QImage GpuShaderPipeline::applyVibrance(const QImage &src, double vibrance,
+                                        double *gpuMsOut, QString *errorOut)
+{
+    return applyEffectChain(src, {{Fx::Vibrance, vibrance}}, gpuMsOut, errorOut);
+}
+
 QImage GpuShaderPipeline::applyLensDistortion(const QImage &src, double k1, double k2, double scale,
                                               double centerX, double centerY, bool transparentEdge,
                                               double *gpuMsOut, QString *errorOut)
@@ -2764,6 +3146,11 @@ QImage tryGpuRunFullClipChain(const QImage &src, const GpuClipChainParams &param
     return GpuShaderPipeline::runSharedClip(src, params, nullptr, gpuMsOut);
 }
 
+QImage tryGpuRunFullClipChain16(const QImage &src, const GpuClipChainParams &params, double *gpuMsOut)
+{
+    return GpuShaderPipeline::runSharedClip(src, params, nullptr, gpuMsOut, true);
+}
+
 QImage tryGpuApplyGradeAndEffectChain(const QImage &src, const GpuClipChainParams &params,
                                       const std::vector<GpuEffectOp> &ops, double *gpuMsOut)
 {
@@ -2771,7 +3158,7 @@ QImage tryGpuApplyGradeAndEffectChain(const QImage &src, const GpuClipChainParam
 }
 
 QImage GpuShaderPipeline::runSharedClip(const QImage &src, const GpuClipChainParams &params,
-                                        const std::vector<GpuEffectOp> *ops, double *gpuMsOut)
+                                        const std::vector<GpuEffectOp> *ops, double *gpuMsOut, bool rgba64)
 {
     g_lastCallTransientFailure = false;
     if (gpuMsOut) *gpuMsOut = 0.0;
@@ -2781,7 +3168,7 @@ QImage GpuShaderPipeline::runSharedClip(const QImage &src, const GpuClipChainPar
         || (params.hasFx && (!std::isfinite(params.fx.blurRadius) || !std::isfinite(params.fx.sharpenAmount)
             || !std::isfinite(params.fx.vignetteStrength) || !std::isfinite(params.fx.vignetteRadius))))
         return {};
-    if (!supportedImage(src) || isGpuCircuitBroken())
+    if ((rgba64 ? !validClip16(src, params.grade, params.fx) : !supportedImage(src)) || isGpuCircuitBroken())
         return {};
     if (params.hasGrade && !params.grade.raw.isDefault() && !canGpuAccelerateCameraRaw(params.grade.raw))
         return {};
@@ -2790,7 +3177,7 @@ QImage GpuShaderPipeline::runSharedClip(const QImage &src, const GpuClipChainPar
     // 一過性の失敗として遮断器に数える。
     PreparedClip clip;
     try {
-        clip = prepareClip(src, params, nullptr, ops);
+        clip = prepareClip(src, params, nullptr, ops, rgba64);
     } catch (const std::bad_alloc &) {
         g_lastCallTransientFailure = true;
         QMutexLocker lock(&g_gpuMutex);
@@ -2806,7 +3193,7 @@ QImage GpuShaderPipeline::runSharedClip(const QImage &src, const GpuClipChainPar
         return {};
     if (clip.identity()) {
         g_consecutiveFailures = 0;
-        return clip.rgba;
+        return rgba64 ? src : clip.rgba;
     }
 
     QImage out;
@@ -2839,7 +3226,7 @@ QImage GpuShaderPipeline::runSharedClip(const QImage &src, const GpuClipChainPar
     g_consecutiveFailures = 0;
     if (clip.lut.gridSize)
         g_lastLutPath = params.lutCubePath;
-    if (ops) recordLenses(*ops);
+    if (ops) recordEffectInvocations(*ops);
     return out;
 }
 
@@ -2928,7 +3315,7 @@ QImage tryGpuApplyEffectChain(const QImage &src, const std::vector<GpuEffectOp> 
     const QImage out = GpuShaderPipeline::runSharedEffect(src, ops, gpuMsOut);
     // Count only after the shared pipeline's device-removal check succeeds.
     if (!out.isNull())
-        recordLenses(ops);
+        recordEffectInvocations(ops);
     return out;
 }
 
@@ -3005,6 +3392,46 @@ QImage tryGpuApplyRGBSplit(const QImage &src, double offsetX, double offsetY, do
 QImage tryGpuApplyFindEdges(const QImage &src, double intensity, double *gpuMsOut)
 {
     return tryGpuApplyEffectChain(src, {{Fx::FindEdges, intensity}}, gpuMsOut);
+}
+
+QImage tryGpuApplyChromaKey(const QImage &src, QColor keyColor, double tolerance, double softness,
+                            double *gpuMsOut)
+{
+    GpuEffectOp op{Fx::ChromaKey, tolerance, softness};
+    op.keyColor = keyColor;
+    return tryGpuApplyEffectChain(src, {op}, gpuMsOut);
+}
+
+QImage tryGpuApplyLumaKey(const QImage &src, double lower, double upper, double softness,
+                          double *gpuMsOut)
+{
+    return tryGpuApplyEffectChain(src, {{Fx::LumaKey, lower, upper, softness}}, gpuMsOut);
+}
+
+QImage tryGpuApplyColorKey(const QImage &src, QColor keyColor, double tolerance, double softness,
+                           double *gpuMsOut)
+{
+    GpuEffectOp op{Fx::ColorKey, tolerance, softness};
+    op.keyColor = keyColor;
+    return tryGpuApplyEffectChain(src, {op}, gpuMsOut);
+}
+
+QImage tryGpuApplyBulge(const QImage &src, double amount, double radius,
+                        double *gpuMsOut)
+{
+    return tryGpuApplyEffectChain(src, {{Fx::Bulge, amount, radius}}, gpuMsOut);
+}
+
+QImage tryGpuApplyTwirl(const QImage &src, double angleDegrees, double radius,
+                        double *gpuMsOut)
+{
+    return tryGpuApplyEffectChain(src, {{Fx::Twirl, angleDegrees, radius}}, gpuMsOut);
+}
+
+QImage tryGpuApplyVibrance(const QImage &src, double vibrance,
+                           double *gpuMsOut)
+{
+    return tryGpuApplyEffectChain(src, {{Fx::Vibrance, vibrance}}, gpuMsOut);
 }
 
 QImage tryGpuApplyLensDistortion(const QImage &src, double k1, double k2, double scale, double centerX,
