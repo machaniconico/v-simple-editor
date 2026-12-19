@@ -227,6 +227,20 @@ QJsonObject benchGpu4k()
     const auto edges = VideoEffect::createFindEdges();
     const auto boxBlur = VideoEffect::createBlur();
 
+    ColorCorrection lgg;
+    lgg.liftR = 0.2;
+    lgg.gammaG = 0.3;
+    lgg.gainB = -0.25;
+    gpupipe::GpuClipChainParams grade;
+    grade.hasGrade = true;
+    grade.grade.lift[0] = 0.1f;
+    grade.grade.gain[0] = 1.1f;
+    grade.grade.gamma[1] = float(std::pow(2.0, lgg.gammaG));
+    grade.grade.gain[2] = float(std::pow(2.0, 2 * lgg.gainB));
+    const std::vector<gpupipe::GpuEffectOp> gradedOps{
+        {Fx::GaussianBlur, gaussianRadius}, {Fx::Sharpen, sharpen.param1},
+        {Fx::Vignette, vignette.param1, vignette.param2}};
+
     auto gpuChain = [&](std::vector<gpupipe::GpuEffectOp> ops) {
         return [&, ops = std::move(ops)](QString *error) {
             return pipe.applyEffectChain(input, ops, nullptr, error);
@@ -236,8 +250,17 @@ QJsonObject benchGpu4k()
         QString name;
         QVector<VideoEffect> effects;
         std::function<QImage(QString *)> applyGpu;
+        bool gradeFirst = false;
     };
     const Case cases[] = {
+        {QStringLiteral("DirectionalBlur"), {VideoEffect::createDirectionalBlur(35, 12)},
+         gpuChain({{Fx::DirectionalBlur, 35, 12}})},
+        {QStringLiteral("WaveWarp"), {VideoEffect::createWaveWarp(10, 64, 30)},
+         gpuChain({{Fx::WaveWarp, 10, 64, 30}})},
+        {QStringLiteral("Ripple"), {VideoEffect::createRipple(10, 64, 30)},
+         gpuChain({{Fx::Ripple, 10, 64, 30}})},
+        {QStringLiteral("Fused: Grade(LGG)->GaussianBlur->Sharpen->Vignette"), {gaussian, sharpen, vignette},
+         [&](QString *error) { return pipe.applyGradeAndEffectChain(input, grade, gradedOps, nullptr, error); }, true},
         {QStringLiteral("GaussianBlur"), {gaussian}, [&](QString *error) {
             return pipe.applyGaussianBlur(input, gaussianRadius, nullptr, error);
         }},
@@ -269,10 +292,12 @@ QJsonObject benchGpu4k()
     QJsonArray results;
     for (const Case &test : cases) {
         auto cpu = [&] {
-            QImage output = input;
+            QImage output = test.gradeFirst ? VideoEffectProcessor::applyColorCorrection(input, lgg)
+                                                 .convertToFormat(QImage::Format_RGBA8888)
+                                            : input;
             for (const VideoEffect &effect : test.effects)
                 output = VideoEffectProcessor::applyEffect(output, effect);
-            return output;
+            return test.gradeFirst ? output.convertToFormat(QImage::Format_RGBA8888) : output;
         };
         QString gpuError;
         auto gpu = [&] { return test.applyGpu(&gpuError); };

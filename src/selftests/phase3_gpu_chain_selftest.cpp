@@ -1,5 +1,5 @@
 // Phase 3 Track B: VRAM 常駐 GPU チェーンと本番耐性の R3 受け入れセルフテスト。
-//   runGpuChainParitySelftest        (--selftest=gpu-chain-parity, 16 gates)
+//   runGpuChainParitySelftest        (--selftest=gpu-chain-parity, 21 gates)
 //     G1: identity チェーンの bit-exact (maxChannelDiff == 0)
 //     G2: 非 identity の Grade / FX で alpha を保持 (alphaDiff == 0)
 //     G3: runFullClipChain vs processGrade -> processFx (maxDiff <= 2, MSE <= 1.0)
@@ -18,6 +18,8 @@
 //     G7-G9: RadialBlur (Spin / Zoom), Sharpen, Vignette の CPU parity と境界条件。
 //     G10-G12: Glow, 3-pass BoxBlur, Mosaic の CPU parity と境界条件。
 //     G13-G16: RGBSplit, FindEdges, LensDistortion and VRAM effect chains.
+//     G17-G20: DirectionalBlur, Emboss, WaveWarp and Ripple CPU parity.
+//     G21: LGG / LUT and effect-chain fusion, alpha carry and device removal.
 //   runGpuFallbackRobustnessSelftest (--selftest=gpu-fallback-robustness, 7 gates)
 //     G1: RGBA64 は GPU を辞退し、circuit breaker に数えない
 //     G2: 過大サイズ / 空画像は null を返し、クラッシュしない
@@ -1384,6 +1386,152 @@ int runGpuChainParitySelftest()
         gpupipe::resetGpuCircuitBreakerForTest();
         VideoEffectProcessor::resetLensDistortionInvocationCount();
         gate("G16_MultiEffectZeroCopyChainParity", ok);
+    }
+
+    {
+        bool ok = true;
+        for (double angle : {-47.5, 0.0, 30.0, 135.0}) {
+            ok &= checkEffect("DirectionalBlur", src, VideoEffect::createDirectionalBlur(angle, 8.5),
+                [&](double *ms, QString *err) { return gpu.applyDirectionalBlur(src, angle, 8.5, ms, err); },
+                [&](double *ms) { return gpupipe::tryGpuApplyDirectionalBlur(src, angle, 8.5, ms); });
+        }
+        ok &= gpu.applyDirectionalBlur(src, 30, 0).cacheKey() == src.cacheKey();
+        ok &= gpupipe::tryGpuApplyDirectionalBlur(src, 30, 0).cacheKey() == src.cacheKey();
+        ok &= gpu.applyDirectionalBlur(src, nanParam, 2).isNull();
+        ok &= declined(gpupipe::tryGpuApplyDirectionalBlur(src, 30, infParam));
+        ok &= checkFallback(VideoEffect::createDirectionalBlur(37, 8.5));
+        gate("G17_DirectionalBlurCpuParity", ok);
+    }
+    {
+        bool ok = true;
+        for (double angle : {-47.5, 0.0, 30.0, 135.0}) {
+            ok &= checkEffect("Emboss", src, VideoEffect::createEmboss(angle, 1.7),
+                [&](double *ms, QString *err) { return gpu.applyEmboss(src, angle, 1.7, ms, err); },
+                [&](double *ms) { return gpupipe::tryGpuApplyEmboss(src, angle, 1.7, ms); });
+        }
+        ok &= gpu.applyEmboss(src, 30, 0).cacheKey() == src.cacheKey();
+        ok &= gpupipe::tryGpuApplyEmboss(src, 30, 0).cacheKey() == src.cacheKey();
+        ok &= gpu.applyEmboss(src, nanParam, 2).isNull();
+        ok &= declined(gpupipe::tryGpuApplyEmboss(src, 30, infParam));
+        ok &= checkFallback(VideoEffect::createEmboss(37, 1.7));
+        gate("G18_EmbossCpuParity", ok);
+    }
+    {
+        bool ok = true;
+        for (double phase : {0.0, 33.5, 270.0}) {
+            ok &= checkEffect("WaveWarp", src, VideoEffect::createWaveWarp(9, 36, phase),
+                [&](double *ms, QString *err) { return gpu.applyWaveWarp(src, 9, 36, phase, ms, err); },
+                [&](double *ms) { return gpupipe::tryGpuApplyWaveWarp(src, 9, 36, phase, ms); });
+        }
+        ok &= gpu.applyWaveWarp(src, 0, 32, 45).cacheKey() == src.cacheKey();
+        ok &= gpupipe::tryGpuApplyWaveWarp(src, 0, 32, 45).cacheKey() == src.cacheKey();
+        ok &= gpu.applyWaveWarp(src, 8, nanParam, 45).isNull();
+        ok &= declined(gpupipe::tryGpuApplyWaveWarp(src, 8, 32, infParam));
+        ok &= checkFallback(VideoEffect::createWaveWarp(9, 36, 37));
+        gate("G19_WaveWarpCpuParity", ok);
+    }
+    {
+        bool ok = true;
+        for (double phase : {0.0, 33.5, 270.0}) {
+            ok &= checkEffect("Ripple", src, VideoEffect::createRipple(12, 41.5, phase),
+                [&](double *ms, QString *err) { return gpu.applyRipple(src, 12, 41.5, phase, ms, err); },
+                [&](double *ms) { return gpupipe::tryGpuApplyRipple(src, 12, 41.5, phase, ms); });
+        }
+        const QImage odd = makeTestImage(129, 97);
+        ok &= checkEffect("Ripple center axes", odd, VideoEffect::createRipple(9, 36, 30),
+            [&](double *ms, QString *err) { return gpu.applyRipple(odd, 9, 36, 30, ms, err); },
+            [&](double *ms) { return gpupipe::tryGpuApplyRipple(odd, 9, 36, 30, ms); });
+        ok &= gpu.applyRipple(src, 0, 32, 45).cacheKey() == src.cacheKey();
+        ok &= gpupipe::tryGpuApplyRipple(src, 0, 32, 45).cacheKey() == src.cacheKey();
+        ok &= gpu.applyRipple(src, 8, nanParam, 45).isNull();
+        ok &= declined(gpupipe::tryGpuApplyRipple(src, 8, 32, infParam));
+        ok &= checkFallback(VideoEffect::createRipple(12, 41.5, 37));
+        gate("G20_RippleCpuParity", ok);
+    }
+    {
+        using Fx = VideoEffectType;
+        using Op = gpupipe::GpuEffectOp;
+        ClipInfo clip;
+        clip.isAdjustment = true;
+        clip.outPoint = clip.duration = 2.0;
+        clip.colorCorrection.liftR = 0.2;
+        clip.colorCorrection.gammaG = 0.3;
+        clip.colorCorrection.gainB = -0.25;
+        gpupipe::GpuClipChainParams grade;
+        grade.hasGrade = true;
+        grade.grade.lift[0] = 0.1f;
+        grade.grade.gain[0] = 1.1f;
+        grade.grade.gamma[1] = float(std::pow(2.0, 0.3));
+        grade.grade.gain[2] = float(std::pow(2.0, -0.5));
+        const tlrender::EchoFrameProvider none = [](double, double) { return QImage(); };
+        auto fused = [&](const char *name, const std::vector<Op> &ops, int tolerance) {
+            clip.effects.clear();
+            for (const auto &op : ops) {
+                VideoEffect effect;
+                effect.type = op.type;
+                effect.param1 = op.param1;
+                effect.param2 = op.param2;
+                effect.param3 = op.param3;
+                clip.effects.push_back(effect);
+            }
+            qputenv(kPipeEnv, "0");
+            QElapsedTimer timer;
+            timer.start();
+            // With an adjustment clip these two public stages call
+            // gradeClipNativeFrame and applyClipFxPack respectively.
+            const QImage graded = tlrender::prepareClipSourceForEcho(src, clip, 1);
+            const QImage cpu = tlrender::applyClipFxPackWithEcho(graded, clip, 1, 1, none);
+            const double cpuMs = double(timer.nsecsElapsed()) / 1e6;
+            const QImage stack = tlrender::applyClipFxStackFromSource(src, clip, 1);
+            qputenv(kPipeEnv, "1");
+            double gpuMs = 0, sharedMs = 0;
+            QString err;
+            const QImage direct = gpu.applyGradeAndEffectChain(src, grade, ops, &gpuMs, &err);
+            const QImage shared = gpupipe::tryGpuApplyGradeAndEffectChain(src, grade, ops, &sharedMs);
+            const QImage timeline = tlrender::applyClipFxStackFromSource(src, clip, 1);
+            bool ok = !cpu.isNull() && stack == cpu && !gpupipe::gpuConsecutiveFailureCount();
+            std::cout << "  " << name << " cpuMs=" << cpuMs << " gpuMs=" << gpuMs
+                      << " sharedGpuMs=" << sharedMs << " err=" << err.toStdString();
+            for (const auto &out : {direct, shared, timeline}) {
+                const auto d = compareRgba(cpu, out);
+                std::cout << " rgb/alpha=" << d.maxRgb << "/" << d.maxAlpha;
+                ok &= out.format() == QImage::Format_RGBA8888 && d.maxRgb <= tolerance && d.maxAlpha <= 2;
+            }
+            std::cout << "\n";
+            gpupipe::injectGpuDeviceRemovedForTest(true);
+            const QImage fallback = tlrender::applyClipFxStackFromSource(src, clip, 1);
+            gpupipe::injectGpuDeviceRemovedForTest(false);
+            // Fusion, then the ordinary suffix and terminal effect (or LUT
+            // and suffix) each encounter the injected device removal.
+            ok &= fallback == cpu && gpupipe::isGpuCircuitBroken();
+            gpupipe::resetGpuCircuitBreakerForTest();
+            return ok;
+        };
+        bool ok = fused("LGG->GaussianBlur->Sharpen->Vignette",
+                        {{Fx::GaussianBlur, 2}, {Fx::Sharpen, 0.4}, {Fx::Vignette, 0.65, 0.45}}, 3);
+        ok &= declined(gpupipe::tryGpuApplyGradeAndEffectChain(src, grade, {{Fx::Bloom, 127.5, 2, 1}}));
+        ok &= declined(gpupipe::tryGpuApplyGradeAndEffectChain(src, grade,
+                                                               {{Fx::RGBSplit, 1}, {Fx::Glow, 128, 2, 1}}));
+        clip.lutFilePath = grade.lutCubePath = cubePath;
+        clip.lutIntensity = grade.grade.lutIntensity = 0.75f;
+        ok &= fused("LGG+LUT->WaveWarp->Emboss", {{Fx::WaveWarp, 9, 36, 30}, {Fx::Emboss, 45, 0.6}}, 2);
+        ok &= fused("LGG+LUT->Vignette->Ripple->Emboss",
+                    {{Fx::Vignette, 0.5, 0.6}, {Fx::Ripple, 7, 37, 45}, {Fx::Emboss, -30, 0.5}}, 2);
+        // Invert leaves an opaque RGB result and a separate translucent
+        // carrier. Both active and bypassed warps must restart from raw RGB.
+        clip.colorCorrection = {};
+        clip.lutFilePath.clear();
+        for (const auto &warp : {VideoEffect::createWaveWarp(7, 36, 30), VideoEffect::createRipple(7, 37, 45),
+                                 VideoEffect::createWaveWarp(0, 36, 30), VideoEffect::createRipple(0, 37, 45)}) {
+            clip.effects = {VideoEffect::createInvert(), warp, VideoEffect::createEmboss(45, 0.6)};
+            qputenv(kPipeEnv, "0");
+            const QImage cpu = tlrender::applyClipFxStackFromSource(src, clip, 1);
+            qputenv(kPipeEnv, "1");
+            const QImage out = tlrender::applyClipFxStackFromSource(src, clip, 1);
+            const auto d = compareRgba(cpu, out);
+            ok &= !out.isNull() && d.maxAlpha == 0 && d.maxRgb <= 2 && !gpupipe::gpuConsecutiveFailureCount();
+        }
+        gate("G21_GradeAndEffectChainZeroCopyParity", ok);
     }
 
     return gate.finish("gpu-chain-parity");
