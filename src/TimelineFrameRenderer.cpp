@@ -42,6 +42,7 @@
 #include "playback/clipidt_flag.h"
 #include "playback/hdrmatte16_flag.h"
 #include "playback/hdrexport16_flag.h"
+#include "playback/hdroverlay_flag.h"
 #include "playback/motionblur_flag.h"
 #include "playback/SnsFit.h"
 #include "playback/SsotDecodeCache.h"
@@ -471,8 +472,10 @@ QImage decodeClipFrameNative(const QString &filePath, double sourceSec,
         if (!dng16.isNull())
             return dng16;
     }
+    const bool wantRgba64 = hdrexport16::enabledFromEnv()
+        || hdrmatte16::enabledFromEnv() || hdroverlay::enabledFromEnv();
     return playback::SsotDecodeCache::instance().decodeFrame(
-        filePath, sourceSec, usePreviousSourceFrame, sourceInSec, strictFlushPts);
+        filePath, sourceSec, usePreviousSourceFrame, sourceInSec, strictFlushPts, wantRgba64);
 }
 
 // GPU ヘルパーが null を返した後に呼ぶ。この呼び出しスレッドの直前の GPU 呼び出しが一過性の失敗

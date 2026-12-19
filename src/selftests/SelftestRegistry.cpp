@@ -1197,7 +1197,7 @@ const ArgvSelftestEntry kArgvSelftests[] = {
     { "hdr-composite-math", "VEDITOR_HDR_COMPOSITE_MATH_SELFTEST", runHdrCompositeMathSelftest, false,
       "HdrCompositeMath: 16-bit premul source-over + 8-bit SSOT parity + extra-precision proof + paint order (6 gates)" },
     { "hdr-export16",     "VEDITOR_HDR_EXPORT16_SELFTEST",       runHdrExport16Selftest,       false,
-      "TlrCompose16: export SSOT の matte-free 16bit RGBA64 積層→to8bit パリティ + env フラグ + extra-precision (8 gates)" },
+      "TlrCompose16: export SSOT の matte-free 16bit RGBA64 積層→to8bit パリティ + env フラグ + extra-precision + native 10-bit decode pool (11 gates)" },
     { "hdr-ingest-colormeta", "VEDITOR_HDR_INGEST_COLORMETA_SELFTEST", runHdrIngestColorMetaSelftest, false,
       "Stage10 ingest ColorMeta derivation from codec primaries/transfer/bit-depth + pixfmt depth extraction (14 gates)" },
     { "hdr-overlay-policy", "VEDITOR_HDR_OVERLAY_POLICY_SELFTEST", runHdrOverlayPolicySelftest, false,
