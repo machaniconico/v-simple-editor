@@ -2,6 +2,7 @@
 
 #include "ProxyTranscoder.h"
 #include "VideoEffectRef.h"
+#include "gpu/GpuShaderPipeline.h"
 #include "libavcore/Encode.h"
 #include "playback/CompositeFrameCache.h"
 
@@ -22,7 +23,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdint>
+#include <functional>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #ifdef Q_OS_WIN
@@ -71,20 +74,20 @@ QJsonObject errorResult(const QString &message)
     return {{QStringLiteral("error"), message}};
 }
 
-QImage effectInput()
+QImage makePattern(int width, int height)
 {
-    QImage image(kWidth, kHeight, QImage::Format_RGBA8888);
+    QImage image(width, height, QImage::Format_RGBA8888);
     if (image.isNull())
         return image;
 
     std::uint32_t state = 0x45d9f3bu;
-    for (int y = 0; y < kHeight; ++y) {
+    for (int y = 0; y < height; ++y) {
         uchar *row = image.scanLine(y);
-        const int green = y * 255 / (kHeight - 1);
-        for (int x = 0; x < kWidth; ++x) {
+        const int green = y * 255 / (height - 1);
+        for (int x = 0; x < width; ++x) {
             state = state * 1664525u + 1013904223u;
             const int noise = static_cast<int>(state >> 27) - 16;
-            const int red = x * 255 / (kWidth - 1);
+            const int red = x * 255 / (width - 1);
             row[4 * x] = static_cast<uchar>(std::clamp(red + noise, 0, 255));
             row[4 * x + 1] = static_cast<uchar>(std::clamp(green + noise, 0, 255));
             row[4 * x + 2] = static_cast<uchar>(std::clamp((red + green) / 2 - noise, 0, 255));
@@ -94,14 +97,20 @@ QImage effectInput()
     return image;
 }
 
+template<typename Apply>
+double measure(const Apply &apply, bool *hasOutput = nullptr)
+{
+    const auto start = Clock::now();
+    const QImage result = apply();
+    const double ms = elapsedMs(start);
+    if (hasOutput)
+        *hasOutput = !result.isNull();
+    return ms;
+}
+
 template<typename Reference, typename Production>
 QJsonObject benchEffect(const QString &name, Reference reference, Production production)
 {
-    auto measure = [](const auto &apply) {
-        const auto start = Clock::now();
-        const QImage result = apply();
-        return elapsedMs(start);
-    };
     for (int i = 0; i < kWarmups; ++i) {
         reference();
         production();
@@ -131,7 +140,7 @@ QJsonObject benchEffect(const QString &name, Reference reference, Production pro
 
 QJsonObject benchEffects()
 {
-    const QImage input = effectInput();
+    const QImage input = makePattern(kWidth, kHeight);
     if (input.isNull())
         return errorResult(QStringLiteral("Unable to allocate the effects input image"));
 
@@ -177,6 +186,135 @@ QJsonObject benchEffects()
     };
     return {{QStringLiteral("width"), kWidth}, {QStringLiteral("height"), kHeight},
             {QStringLiteral("warmups"), kWarmups}, {QStringLiteral("samples"), kSamples},
+            {QStringLiteral("results"), results}};
+}
+
+QJsonObject benchGpu4k()
+{
+    constexpr int width = 3840;
+    constexpr int height = 2160;
+    constexpr int warmups = 1;
+    constexpr int samples = 5;
+
+    gpupipe::GpuShaderPipeline pipe;
+    QString err;
+    pipe.initialize(true, &err);
+    if (!pipe.isInitialized()) {
+        return {{QStringLiteral("available"), false}, {QStringLiteral("reason"), err}};
+    }
+
+    const QImage input = makePattern(width, height);
+    if (input.isNull())
+        return errorResult(QStringLiteral("Unable to allocate the 4K effects input image"));
+
+    using Fx = VideoEffectType;
+    constexpr double gaussianRadius = 10.0;
+    constexpr double bloomThreshold = 180.0;
+    constexpr double bloomRadius = 12.0;
+    constexpr double glowThreshold = 170.0;
+    constexpr double glowRadius = 10.0;
+    constexpr double intensity = 1.2;
+    constexpr double spinAmount = 12.0;
+    constexpr int spinMode = 0;
+    constexpr gpupipe::GpuEffectOp lens{Fx::LensDistortion, -0.26, 0.04, 1.1};
+    const auto gaussian = VideoEffect::createGaussianBlur(gaussianRadius);
+    const auto glow = VideoEffect::createGlow(glowThreshold, glowRadius, intensity);
+    const auto distortion = VideoEffect::createLensDistortion(lens.param1, lens.param2, lens.param3,
+                                                              lens.centerX, lens.centerY);
+    const auto sharpen = VideoEffect::createSharpen();
+    const auto vignette = VideoEffect::createVignette();
+    const auto split = VideoEffect::createRGBSplit();
+    const auto edges = VideoEffect::createFindEdges();
+    const auto boxBlur = VideoEffect::createBlur();
+
+    auto gpuChain = [&](std::vector<gpupipe::GpuEffectOp> ops) {
+        return [&, ops = std::move(ops)](QString *error) {
+            return pipe.applyEffectChain(input, ops, nullptr, error);
+        };
+    };
+    struct Case {
+        QString name;
+        QVector<VideoEffect> effects;
+        std::function<QImage(QString *)> applyGpu;
+    };
+    const Case cases[] = {
+        {QStringLiteral("GaussianBlur"), {gaussian}, [&](QString *error) {
+            return pipe.applyGaussianBlur(input, gaussianRadius, nullptr, error);
+        }},
+        {QStringLiteral("Bloom"), {VideoEffect::createBloom(bloomThreshold, bloomRadius, intensity)},
+         [&](QString *error) {
+            return pipe.applyBloom(input, bloomThreshold, bloomRadius, intensity, nullptr, error);
+        }},
+        {QStringLiteral("Glow"), {glow}, [&](QString *error) {
+            return pipe.applyGlow(input, glowThreshold, glowRadius, intensity, nullptr, error);
+        }},
+        {QStringLiteral("RadialBlur Spin"), {VideoEffect::createRadialBlur(spinAmount, spinMode)},
+         [&](QString *error) {
+            return pipe.applyRadialBlur(input, spinAmount, spinMode, nullptr, error);
+        }},
+        {QStringLiteral("LensDistortion"), {distortion}, [&](QString *error) {
+            return pipe.applyLensDistortion(input, lens.param1, lens.param2, lens.param3,
+                                            lens.centerX, lens.centerY, lens.transparentEdge, nullptr, error);
+        }},
+        {QStringLiteral("Chain: GaussianBlur->Sharpen->Vignette"), {gaussian, sharpen, vignette},
+         gpuChain({{Fx::GaussianBlur, gaussianRadius}, {Fx::Sharpen, sharpen.param1},
+                   {Fx::Vignette, vignette.param1, vignette.param2}})},
+        {QStringLiteral("Chain: Glow->RGBSplit->FindEdges"), {glow, split, edges},
+         gpuChain({{Fx::Glow, glowThreshold, glowRadius, intensity},
+                   {Fx::RGBSplit, split.param1, split.param2}, {Fx::FindEdges, edges.param1}})},
+        {QStringLiteral("Chain: LensDistortion->BoxBlur->Vignette"), {distortion, boxBlur, vignette},
+         gpuChain({lens, {Fx::Blur, boxBlur.param1}, {Fx::Vignette, vignette.param1, vignette.param2}})},
+    };
+
+    QJsonArray results;
+    for (const Case &test : cases) {
+        auto cpu = [&] {
+            QImage output = input;
+            for (const VideoEffect &effect : test.effects)
+                output = VideoEffectProcessor::applyEffect(output, effect);
+            return output;
+        };
+        QString gpuError;
+        auto gpu = [&] { return test.applyGpu(&gpuError); };
+        std::array<double, samples> cpuSamples{};
+        std::array<double, samples> gpuSamples{};
+        for (int pass = 0; pass < warmups + samples; ++pass) {
+            // Alternate the order and time the full GPU call, including upload and readback.
+            const bool cpuFirst = pass % 2 == 0;
+            double cpuMs = cpuFirst ? measure(cpu) : 0.0;
+            bool hasGpuOutput = false;
+            const double gpuMs = measure(gpu, &hasGpuOutput);
+            if (!hasGpuOutput) {
+                if (gpuError.isEmpty())
+                    gpuError = QStringLiteral("null output");
+                return errorResult(QStringLiteral("GPU benchmark %1 failed: %2").arg(test.name, gpuError));
+            }
+            if (!cpuFirst)
+                cpuMs = measure(cpu);
+            if (pass >= warmups) {
+                cpuSamples[pass - warmups] = cpuMs;
+                gpuSamples[pass - warmups] = gpuMs;
+            }
+        }
+
+        const Timings cpuTiming = summarize(cpuSamples);
+        const Timings gpuTiming = summarize(gpuSamples);
+        const bool hasRate = gpuTiming.medianMs > 0.0;
+        results.append(QJsonObject{
+            {QStringLiteral("name"), test.name},
+            {QStringLiteral("cpu"), cpuTiming.toJson()},
+            {QStringLiteral("gpu"), gpuTiming.toJson()},
+            {QStringLiteral("speedup_cpu_over_gpu"), hasRate
+                ? QJsonValue(cpuTiming.medianMs / gpuTiming.medianMs) : QJsonValue(QJsonValue::Null)},
+            {QStringLiteral("gpu_fps"), hasRate
+                ? QJsonValue(1000.0 / gpuTiming.medianMs) : QJsonValue(QJsonValue::Null)},
+        });
+    }
+
+    return {{QStringLiteral("available"), true},
+            {QStringLiteral("adapter"), pipe.adapterName()}, {QStringLiteral("warp"), pipe.isWarp()},
+            {QStringLiteral("width"), width}, {QStringLiteral("height"), height},
+            {QStringLiteral("warmups"), warmups}, {QStringLiteral("samples"), samples},
             {QStringLiteral("results"), results}};
 }
 
@@ -419,9 +557,10 @@ std::optional<int> dispatchPreQApplication(int argc, char *argv[])
     run(QStringLiteral("effects"), benchEffects);
     run(QStringLiteral("proxy"), benchProxy);
     run(QStringLiteral("cache"), benchCache);
+    run(QStringLiteral("gpu4k"), benchGpu4k);
     if (report.size() == 1) {
         report.insert(QStringLiteral("error"),
-                      QStringLiteral("Expected --bench=effects, proxy, cache, or all"));
+                      QStringLiteral("Expected --bench=effects, proxy, cache, gpu4k, or all"));
         status = 2;
     }
 

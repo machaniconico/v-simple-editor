@@ -1,5 +1,6 @@
 #include "GpuShaderPipeline.h"
 #include "../LutImporter.h"
+#include "../VideoEffect.h"
 
 #include <QCache>
 #include <QDateTime>
@@ -32,7 +33,7 @@ using Microsoft::WRL::ComPtr;
 namespace gpupipe {
 
 namespace {
-enum SingleEffect { Spin = 0, Zoom = 1, Sharpen = 2, Vignette = 3, BoxBlur = 4, Mosaic = 5 };
+enum SingleEffect { Spin = 0, Zoom = 1, Sharpen = 2, Vignette = 3, BoxBlur = 4, Mosaic = 5, Split = 6, Edges = 7, Lens = 8, Carry = 9 };
 }
 
 bool GpuGradeParams::isDefault() const
@@ -347,15 +348,19 @@ void main(uint3 tid : SV_DispatchThreadID) {
 }
 )";
 
-// Terminal effects. Spin uses the angle addition formula
+// Single-effect passes. Spin uses the angle addition formula
 // so the rotation coefficients are shared by all pixels (no atan2(0,0)).
 struct alignas(16) SingleEffectCB {
     int width, height, effect, steps;
     float amount, radius, invFalloff;
     int horizontal;
+    float k1, k2, scale, edgeAlpha;
+    float cx, cy, dx, dy;
+    float lensCenter[4], lensLinear[4], lensQuartic[4];
     int rotation[101][4]; // cos/sin, split into high and low 15-bit limbs
+    int residual[101][4]; // extra limb for chains without a CPU tie repair
 };
-static_assert(sizeof(SingleEffectCB) == 103 * 16);
+static_assert(sizeof(SingleEffectCB) == 209 * 16);
 
 constexpr const char *kSingleEffectHlsl = R"(
 cbuffer SingleEffectCB : register(b0) {
@@ -366,11 +371,55 @@ cbuffer SingleEffectCB : register(b0) {
     float radius;
     float invFalloff;
     int horizontal;
+    float k1, k2, scale, edgeAlpha;
+    float2 centerPx, splitOffset;
+    float4 lensCenter, lensLinear, lensQuartic;
     int4 rotation[101];
+    int4 rotationResidual[101];
 };
 Texture2D<float4> src : register(t0);
 Texture2D<float4> zoomIndex : register(t1);
 RWTexture2D<float4> dst : register(u0);
+
+float sampleLuma(int2 p) {
+    return dot(src[clamp(p, int2(0,0), sizePx - 1)].rgb, float3(0.2126, 0.7152, 0.0722));
+}
+
+// At the frame boundary a subpixel error can replace a sample with the
+// edge fill. Use high/low float pairs there, including on devices without FP64.
+// precise prevents reassociation of the rounding residuals.
+float2 pairAdd(float2 a, float2 b) {
+    precise float sum = a.x + b.x;
+    precise float v = sum - a.x;
+    precise float err = (a.x - (sum - v)) + (b.x - v) + (a.y + b.y);
+    precise float hi = sum + err;
+    precise float lo = (sum - hi) + err;
+    return float2(hi, lo);
+}
+
+float2 pairMul(float2 a, float2 b) {
+    precise float2 ab = float2(a.x, b.x);
+    precise float2 split = ab * 4097.0;
+    precise float2 high = split - (split - ab);
+    precise float2 low = ab - high;
+    precise float prod = a.x * b.x;
+    precise float err = ((high.x * high.y - prod) + high.x * low.y + low.x * high.y)
+                      + low.x * low.y + (a.x * b.y + a.y * b.x);
+    precise float hi = prod + err;
+    precise float lo = (prod - hi) + err;
+    return float2(hi, lo);
+}
+
+bool lensOutside(int2 p) {
+    float2 x = pairAdd(float2(p.x, 0), -lensCenter.xy);
+    float2 y = pairAdd(float2(p.y, 0), -lensCenter.zw);
+    float2 d = pairAdd(pairMul(x, x), pairMul(y, y));
+    float2 gain = pairAdd(lensLinear.xy, pairMul(d, pairAdd(lensLinear.zw, pairMul(d, lensQuartic.xy))));
+    float2 sx = pairAdd(float2(p.x, 0), pairMul(x, gain));
+    float2 sy = pairAdd(float2(p.y, 0), pairMul(y, gain));
+    return sx.x < 0 || sy.x < 0 || pairAdd(sx, float2(1 - sizePx.x, 0)).x > 0
+                              || pairAdd(sy, float2(1 - sizePx.y, 0)).x > 0;
+}
 
 int2 rotateVector(int2 v, int2 cs) {
     return v * cs.x + int2(-v.y, v.x) * cs.y;
@@ -411,6 +460,47 @@ void main(uint3 id : SV_DispatchThreadID) {
         return;
     }
     float4 original = src[p];
+    if (fxKind == 6) {
+        int2 delta = int2(splitOffset);
+        dst[p] = float4(src[clamp(p + delta, int2(0,0), sizePx - 1)].r, original.g,
+                        src[clamp(p - delta, int2(0,0), sizePx - 1)].b, original.a);
+        return;
+    }
+    if (fxKind == 7) {
+        float tl = sampleLuma(p + int2(-1,-1)), tr = sampleLuma(p + int2(1,-1));
+        float bl = sampleLuma(p + int2(-1, 1)), br = sampleLuma(p + int2(1, 1));
+        float gx = tr - tl + br - bl + 2 * (sampleLuma(p + int2(1,0)) - sampleLuma(p - int2(1,0)));
+        float gy = bl - tl + br - tr + 2 * (sampleLuma(p + int2(0,1)) - sampleLuma(p - int2(0,1)));
+        float edge = saturate(length(float2(gx, gy)) * amount);
+        dst[p] = float4(lerp(original.rgb, edge.xxx, saturate(amount)), original.a);
+        return;
+    }
+    if (fxKind == 8) {
+        float2 unit = (float2(p) - centerPx) / radius;
+        float r2 = dot(unit, unit);
+        float factor = (1 + k1 * r2 + k2 * r2 * r2) / scale;
+        float2 pos = centerPx + radius * unit * factor;
+        float2 last = float2(sizePx - 1);
+        float2 margin = min(pos, last - pos);
+        bool outside = any(margin < 0);
+        [branch] if (any(abs(margin) < 0.05))
+            outside = lensOutside(p);
+        if (outside) {
+            dst[p] = float4(0,0,0,edgeAlpha);
+            return;
+        }
+        pos = clamp(pos, float2(0,0), last);
+        int2 lo = int2(floor(pos)), hi = min(lo + 1, sizePx - 1);
+        float2 f = pos - float2(lo);
+        float4 a = lerp(src[lo], src[int2(hi.x,lo.y)], f.x);
+        float4 b = lerp(src[int2(lo.x,hi.y)], src[hi], f.x);
+        dst[p] = lerp(a, b, f.y);
+        return;
+    }
+    if (fxKind == 9) {
+        dst[p] = float4(original.rgb, min(original.a, zoomIndex[p].a));
+        return;
+    }
     int2 v = 2 * p - sizePx;
     if (fxKind == 2) {
         float3 rgb = round(original.rgb * 255);
@@ -455,6 +545,10 @@ void main(uint3 id : SV_DispatchThreadID) {
             // even at 8192px. Adding one before halving implements round-half-up.
             int4 cs = rotation[i];
             int2 lo = rotateVector(v, cs.zw);
+            // Chained passes cannot defer an ambiguous sample to readback.
+            // Retain 45 fractional bits before rounding the coordinate.
+            if (horizontal == 0)
+                lo += rotateVector(v, rotationResidual[i].xy) >> 15;
             int2 hi = rotateVector(v, cs.xy) + (lo >> 15) + ((sizePx + 1) << 15);
             q = hi >> 16;
             int2 residual = ((hi & 65535) << 15) + (lo & 32767);
@@ -471,7 +565,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         result.rgb = (sums.rgb + sums.a / 2u) / sums.a;
         result.a = (sums.a + uint(count) / 2u) / uint(count);
     }
-    dst[p] = ambiguous ? float4(1,0,1,0) : float4(result) / 255;
+    dst[p] = (ambiguous && horizontal != 0) ? float4(1,0,1,0) : float4(result) / 255;
 }
 )";
 
@@ -764,7 +858,7 @@ bool supportedGradeImage(const QImage &src)
         || src.format() == QImage::Format_RGBA64_Premultiplied);
 }
 
-// 単体エフェクトは 8bit 4ch (非前乗算) だけを受ける。前乗算・16bit・パレット等は CPU に任せる。
+// 単体エフェクトは 8bit RGB / RGBA (非前乗算) だけを受ける。前乗算・16bit・パレット等は CPU に任せる。
 bool supportedEffectImage(const QImage &src)
 {
     if (!supportedImage(src))
@@ -772,6 +866,7 @@ bool supportedEffectImage(const QImage &src)
     switch (src.format()) {
     case QImage::Format_RGBA8888:
     case QImage::Format_ARGB32:
+    case QImage::Format_RGB888:
     case QImage::Format_RGB32:
     case QImage::Format_RGBX8888:
         return true;
@@ -785,15 +880,27 @@ bool supportedEffectImage(const QImage &src)
 // 決定的な辞退として CPU に任せる (遮断器には数えない)。
 constexpr double kMinGpuGaussSigma = 0.5;
 
-bool bloomParamsFinite(double threshold, double radius, double intensity)
+using Fx = VideoEffectType;
+
+bool rgbOutput(Fx type)
 {
-    return std::isfinite(threshold) && std::isfinite(radius) && std::isfinite(intensity);
+    return type == Fx::Blur || type == Fx::Mosaic || type == Fx::Sharpen || type == Fx::Vignette;
 }
 
-// Reject before narrowing. Values in [64, 65) still truncate to 64 on CPU.
-bool supportedBoxSize(double value)
+bool inactive(const GpuEffectOp &op)
 {
-    return std::isfinite(value) && value < 65.0;
+    switch (op.type) {
+    case Fx::GaussianBlur:
+    case Fx::RadialBlur:
+    case Fx::FindEdges: return op.param1 <= 0;
+    case Fx::Bloom:
+    case Fx::Glow: return op.param3 <= 0;
+    case Fx::RGBSplit: return std::round(op.param1) == 0 && std::round(op.param2) == 0;
+    case Fx::LensDistortion:
+        return !VideoEffectProcessor::isLensDistortionEnabledForTesting()
+            || (op.param1 == 0 && op.param2 == 0 && op.param3 == 1 && op.centerX == 0 && op.centerY == 0);
+    default: return false;
+    }
 }
 
 struct PreparedLut {
@@ -814,15 +921,32 @@ struct PreparedClip {
 };
 } // namespace
 
+bool canGpuApplyEffect(const QSize &size, const GpuEffectOp &op)
+{
+    if (!std::isfinite(op.param1) || !std::isfinite(op.param2) || !std::isfinite(op.param3)
+        || !std::isfinite(op.centerX) || !std::isfinite(op.centerY))
+        return false;
+    switch (op.type) {
+    case Fx::GaussianBlur: return op.param1 <= 0 || op.param1 >= kMinGpuGaussSigma;
+    case Fx::Blur:
+    case Fx::Mosaic: return op.param1 < 65; // CPU truncates before applying the size limit.
+    case Fx::Sharpen:
+        return size.width() >= 3 && size.height() >= 3 && std::isfinite(float(op.param1));
+    case Fx::Vignette: return std::isfinite(float(op.param1)) && std::isfinite(float(op.param2));
+    case Fx::Bloom:
+    case Fx::Glow:
+    case Fx::RadialBlur:
+    case Fx::RGBSplit:
+    case Fx::FindEdges:
+    case Fx::LensDistortion: return true;
+    default: return false;
+    }
+}
+
 struct GpuShaderPipeline::Impl {
     QImage runPrepared(const PreparedClip &clip, double *gpuMsOut, QString *errorOut);
-    // rgba は Format_RGBA8888。sigma は (0, 50]、blurRadius は 0..80、intensity は Bloom (0, 2] / Glow (0, 3]。
-    QImage runGaussianBlur(const QImage &rgba, double sigma, double *gpuMsOut, QString *errorOut);
-    QImage runBloom(const QImage &rgba, double threshold, int blurRadius, double intensity, bool glow,
-                    double *gpuMsOut, QString *errorOut);
-
-    QImage runSingleEffect(const QImage &src, SingleEffect effect, double amount, double radius,
-                           double *gpuMsOut, QString *errorOut);
+    QImage runEffects(const QImage &src, const std::vector<GpuEffectOp> &ops,
+                      double *gpuMsOut, QString *errorOut);
 
     bool initialized = false;
     bool isWarp = false;
@@ -830,6 +954,18 @@ struct GpuShaderPipeline::Impl {
     int lutGridSize = 0;
 
 #ifdef Q_OS_WIN
+    struct Surface {
+        ID3D11Texture2D *tex;
+        ID3D11ShaderResourceView *srv;
+        ID3D11UnorderedAccessView *uav;
+    };
+    bool dispatchGaussian(const QSize &size, ID3D11ShaderResourceView *input,
+                          ID3D11UnorderedAccessView *output, double sigma, QString *errorOut);
+    bool dispatchBloom(const QSize &size, ID3D11ShaderResourceView *input,
+                       ID3D11UnorderedAccessView *output, const GpuEffectOp &op, QString *errorOut);
+    bool dispatchSingle(const QSize &size, ID3D11ShaderResourceView *input, Surface output,
+                        Surface scratch, const GpuEffectOp &op, bool repairSpin, QString *errorOut);
+
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
     ComPtr<ID3D11ComputeShader> gradeCS;
@@ -851,6 +987,7 @@ struct GpuShaderPipeline::Impl {
     mutable ComPtr<ID3D11Texture2D> cachedSrcTex;
     mutable ComPtr<ID3D11ShaderResourceView> cachedSrcSrv;
     mutable ComPtr<ID3D11Texture2D> cachedDstTex;
+    mutable ComPtr<ID3D11ShaderResourceView> cachedDstSrv;
     mutable ComPtr<ID3D11UnorderedAccessView> cachedDstUav;
     mutable QSize cachedAuxSize;
     mutable ComPtr<ID3D11Texture2D> cachedTopTex;
@@ -964,9 +1101,9 @@ struct GpuShaderPipeline::Impl {
     bool ensureGradeTextures(const QImage &rgba) const
     {
         const QSize sz = rgba.size();
-        if (cachedGradeSize != sz || !cachedSrcSrv || !cachedDstUav) {
+        if (cachedGradeSize != sz || !cachedSrcSrv || !cachedDstUav || !cachedDstSrv) {
             cachedSrcTex.Reset(); cachedSrcSrv.Reset();
-            cachedDstTex.Reset(); cachedDstUav.Reset();
+            cachedDstTex.Reset(); cachedDstUav.Reset(); cachedDstSrv.Reset();
             D3D11_TEXTURE2D_DESC sDesc{};
             sDesc.Width = static_cast<UINT>(sz.width());
             sDesc.Height = static_cast<UINT>(sz.height());
@@ -978,7 +1115,7 @@ struct GpuShaderPipeline::Impl {
             if (FAILED(device->CreateTexture2D(&sDesc, nullptr, cachedSrcTex.GetAddressOf()))
                 || FAILED(device->CreateShaderResourceView(cachedSrcTex.Get(), nullptr, cachedSrcSrv.GetAddressOf())))
                 return false;
-            if (!createOutputTexture2D(sz.width(), sz.height(), cachedDstTex, cachedDstUav))
+            if (!createOutputTexture2D(sz.width(), sz.height(), cachedDstTex, cachedDstUav, std::addressof(cachedDstSrv)))
                 return false;
             cachedGradeSize = sz;
         }
@@ -1790,20 +1927,21 @@ QImage GpuShaderPipeline::runFullClipChain(const QImage &src, const GpuClipChain
     return m_impl->runPrepared(clip, gpuMsOut, errorOut);
 }
 
-QImage GpuShaderPipeline::Impl::runGaussianBlur(const QImage &rgba, double sigma,
-                                                double *gpuMsOut, QString *errorOut)
-{
 #ifdef Q_OS_WIN
+bool GpuShaderPipeline::Impl::dispatchGaussian(const QSize &size, ID3D11ShaderResourceView *input,
+                                               ID3D11UnorderedAccessView *output, double sigma,
+                                               QString *errorOut)
+{
     // カーネルは CPU (applyGaussianBlur) と同じ double 計算で正規化してから float にする。
     const int kr = std::max(1, static_cast<int>(std::ceil(sigma * 3.0)));
     const int taps = kr * 2 + 1;
     if (taps > kMaxGaussTaps) {
         if (errorOut) *errorOut = QStringLiteral("GaussianBlur kernel too large");
-        return {};
+        return false;
     }
     GaussCB cb{};
-    cb.width = static_cast<uint32_t>(rgba.width());
-    cb.height = static_cast<uint32_t>(rgba.height());
+    cb.width = static_cast<uint32_t>(size.width());
+    cb.height = static_cast<uint32_t>(size.height());
     cb.kernelRadius = kr;
     // ホストの確保失敗 (std::bad_alloc) は外に出さず null を返す。共有パイプ経由なら
     // runSharedEffect が一過性の失敗として遮断器に数え、呼び出し側は CPU に落ちる。
@@ -1820,43 +1958,36 @@ QImage GpuShaderPipeline::Impl::runGaussianBlur(const QImage &rgba, double sigma
             cb.weights[k] = static_cast<float>(kernel[static_cast<std::size_t>(k)] / kernelSum);
     } catch (const std::bad_alloc &) {
         if (errorOut) *errorOut = QStringLiteral("GaussianBlur kernel allocation failed");
-        return {};
+        return false;
     }
 
-    QElapsedTimer timer;
-    timer.start();
-    if (!ensureGradeTextures(rgba) || !ensureFloatTextures(rgba.size())) {
+    if (!ensureFloatTextures(size)) {
         if (errorOut) *errorOut = QStringLiteral("Failed to allocate GPU GaussianBlur textures");
-        return {};
+        return false;
     }
-    const int w = rgba.width();
-    const int h = rgba.height();
+    const int w = size.width();
+    const int h = size.height();
     context->UpdateSubresource(gaussCB.Get(), 0, nullptr, &cb, 0, 0);
     ID3D11Buffer *cbs[1] = {gaussCB.Get()};
-    ID3D11ShaderResourceView *hSrvs[1] = {cachedSrcSrv.Get()};
+    ID3D11ShaderResourceView *hSrvs[1] = {input};
     dispatchEffectPass(gaussHCS.Get(), cbs, 1, hSrvs, 1, cachedFloatAUav.Get(), w, h);
     ID3D11ShaderResourceView *vSrvs[1] = {cachedFloatASrv.Get()};
-    dispatchEffectPass(gaussVCS.Get(), cbs, 1, vSrvs, 1, cachedDstUav.Get(), w, h);
+    dispatchEffectPass(gaussVCS.Get(), cbs, 1, vSrvs, 1, output, w, h);
 
-    QImage out = readbackTexture2D(cachedDstTex.Get(), w, h);
-    if (!out.isNull())
-        out = out.convertToFormat(QImage::Format_ARGB32); // CPU の出力形式 (非前乗算) に合わせる
-    if (out.isNull() && errorOut) *errorOut = QStringLiteral("GPU GaussianBlur readback failed");
-    if (gpuMsOut) *gpuMsOut = static_cast<double>(timer.nsecsElapsed()) / 1e6;
-    return out;
-#else
-    Q_UNUSED(rgba); Q_UNUSED(sigma); Q_UNUSED(gpuMsOut); Q_UNUSED(errorOut);
-    return {};
-#endif
+    return true;
 }
 
-QImage GpuShaderPipeline::Impl::runBloom(const QImage &rgba, double threshold, int blurRadius,
-                                         double intensity, bool glow, double *gpuMsOut, QString *errorOut)
+bool GpuShaderPipeline::Impl::dispatchBloom(const QSize &size, ID3D11ShaderResourceView *input,
+                                            ID3D11UnorderedAccessView *output, const GpuEffectOp &op,
+                                            QString *errorOut)
 {
-#ifdef Q_OS_WIN
+    const bool glow = op.type == Fx::Glow;
+    const double threshold = std::clamp(op.param1, 0.0, 255.0);
+    const int blurRadius = int(std::round(std::clamp(op.param2, 0.0, glow ? 50.0 : 80.0)));
+    const double intensity = std::min(op.param3, glow ? 3.0 : 2.0);
     BloomCB cb{};
-    cb.width = static_cast<uint32_t>(rgba.width());
-    cb.height = static_cast<uint32_t>(rgba.height());
+    cb.width = static_cast<uint32_t>(size.width());
+    cb.height = static_cast<uint32_t>(size.height());
     cb.radius = blurRadius;
     cb.additive = glow ? 1u : 0u;
     cb.intensity = static_cast<float>(intensity);
@@ -1881,19 +2012,17 @@ QImage GpuShaderPipeline::Impl::runBloom(const QImage &rgba, double threshold, i
         }
     }
 
-    QElapsedTimer timer;
-    timer.start();
-    if (rgba.isNull() || !ensureGradeTextures(rgba) || !ensureFloatTextures(rgba.size())) {
+    if (!ensureFloatTextures(size)) {
         if (errorOut) *errorOut = QStringLiteral("Failed to allocate GPU Bloom/Glow textures");
-        return {};
+        return false;
     }
-    const int w = rgba.width();
-    const int h = rgba.height();
+    const int w = size.width();
+    const int h = size.height();
     context->UpdateSubresource(bloomCB.Get(), 0, nullptr, &cb, 0, 0);
     context->UpdateSubresource(bloomTieCB.Get(), 0, nullptr, &tie, 0, 0);
 
     ID3D11Buffer *brightCbs[2] = {bloomCB.Get(), bloomTieCB.Get()};
-    ID3D11ShaderResourceView *brightSrvs[1] = {cachedSrcSrv.Get()};
+    ID3D11ShaderResourceView *brightSrvs[1] = {input};
     dispatchEffectPass(bloomBrightCS.Get(), brightCbs, 2, brightSrvs, 1, cachedFloatAUav.Get(), w, h);
 
     ID3D11Buffer *cbs[1] = {bloomCB.Get()};
@@ -1911,69 +2040,12 @@ QImage GpuShaderPipeline::Impl::runBloom(const QImage &rgba, double threshold, i
         }
     }
 
-    ID3D11ShaderResourceView *compSrvs[2] = {cachedSrcSrv.Get(), cachedFloatASrv.Get()};
-    dispatchEffectPass(bloomCompositeCS.Get(), cbs, 1, compSrvs, 2, cachedDstUav.Get(), w, h);
+    ID3D11ShaderResourceView *compSrvs[2] = {input, cachedFloatASrv.Get()};
+    dispatchEffectPass(bloomCompositeCS.Get(), cbs, 1, compSrvs, 2, output, w, h);
 
-    QImage out = readbackTexture2D(cachedDstTex.Get(), w, h);
-    if (!out.isNull())
-        out = out.convertToFormat(QImage::Format_ARGB32); // CPU の出力形式 (非前乗算) に合わせる
-    if (out.isNull() && errorOut) *errorOut = QStringLiteral("GPU Bloom/Glow readback failed");
-    if (gpuMsOut) *gpuMsOut = static_cast<double>(timer.nsecsElapsed()) / 1e6;
-    return out;
-#else
-    Q_UNUSED(rgba); Q_UNUSED(threshold); Q_UNUSED(blurRadius); Q_UNUSED(intensity); Q_UNUSED(glow);
-    Q_UNUSED(gpuMsOut); Q_UNUSED(errorOut);
-    return {};
-#endif
+    return true;
 }
 
-QImage GpuShaderPipeline::applyGaussianBlur(const QImage &src, double radius,
-                                            double *gpuMsOut, QString *errorOut)
-{
-    if (gpuMsOut) *gpuMsOut = 0.0;
-    if (!supportedEffectImage(src) || !std::isfinite(radius)) {
-        if (errorOut) *errorOut = QStringLiteral("Unsupported input for GPU GaussianBlur");
-        return {};
-    }
-    // VideoEffectProcessor::applyGaussianBlur: sigma = clamp(radius, 0, 50)、0 以下は入力をそのまま返す。
-    const double sigma = std::clamp(radius, 0.0, 50.0);
-    if (sigma <= 0.0)
-        return src;
-    if (sigma < kMinGpuGaussSigma) {
-        if (errorOut) *errorOut = QStringLiteral("GaussianBlur sigma below GPU minimum");
-        return {};
-    }
-    if (!isInitialized()) {
-        if (errorOut) *errorOut = QStringLiteral("GpuShaderPipeline not initialized");
-        return {};
-    }
-    return m_impl->runGaussianBlur(src.convertToFormat(QImage::Format_RGBA8888), sigma, gpuMsOut, errorOut);
-}
-
-QImage GpuShaderPipeline::applyBloom(const QImage &src, double threshold, double radius, double intensity,
-                                     double *gpuMsOut, QString *errorOut)
-{
-    if (gpuMsOut) *gpuMsOut = 0.0;
-    if (!supportedEffectImage(src) || !bloomParamsFinite(threshold, radius, intensity)) {
-        if (errorOut) *errorOut = QStringLiteral("Unsupported input for GPU Bloom");
-        return {};
-    }
-    // VideoEffectProcessor::applyBloom: intensity = clamp(0, 2) (0 以下は入力をそのまま返す)、
-    // threshold = clamp(0, 255)、blurRadius = radius > 0 ? round(clamp(radius, 0, 80)) : 0。
-    const double bloomIntensity = std::clamp(intensity, 0.0, 2.0);
-    if (bloomIntensity <= 0.0)
-        return src;
-    if (!isInitialized()) {
-        if (errorOut) *errorOut = QStringLiteral("GpuShaderPipeline not initialized");
-        return {};
-    }
-    const double t = std::clamp(threshold, 0.0, 255.0);
-    const int blurRadius = radius > 0.0 ? static_cast<int>(std::round(std::clamp(radius, 0.0, 80.0))) : 0;
-    return m_impl->runBloom(src.convertToFormat(QImage::Format_RGBA8888), t, blurRadius,
-                            bloomIntensity, false, gpuMsOut, errorOut);
-}
-
-#ifdef Q_OS_WIN
 namespace {
 // Zoom is separable. Compute only (w+h)*(steps+1) coordinates in double,
 // preserving std::round at half pixels even for fractional amounts.
@@ -2027,25 +2099,28 @@ void repairSpinTies(QImage &out, const QImage &rgba, int steps, double arc)
     }
 }
 } // namespace
-#endif
 
-QImage GpuShaderPipeline::Impl::runSingleEffect(const QImage &src, SingleEffect effect,
-                                                double amount, double radius,
-                                                double *gpuMsOut, QString *errorOut)
+bool GpuShaderPipeline::Impl::dispatchSingle(const QSize &size, ID3D11ShaderResourceView *input,
+                                             Surface output, Surface scratch, const GpuEffectOp &op,
+                                             bool repairSpin, QString *errorOut)
 {
-    if (!initialized) {
-        if (errorOut) *errorOut = QStringLiteral("GpuShaderPipeline not initialized");
-        return {};
-    }
-#ifdef Q_OS_WIN
-    QElapsedTimer timer;
-    timer.start();
-    const int w = src.width(), h = src.height();
-    const QImage rgba = src.convertToFormat(QImage::Format_RGBA8888);
-    if (rgba.isNull() || !ensureGradeTextures(rgba)
-        || (effect == BoxBlur && !ensureAuxTextures(src.size()))) {
-        if (errorOut) *errorOut = QStringLiteral("Failed to allocate GPU effect textures");
-        return {};
+    const int w = size.width(), h = size.height();
+    double amount = op.param1;
+    const double radius = op.type == Fx::Vignette ? op.param2 : 0;
+    SingleEffect effect;
+    switch (op.type) {
+    case Fx::Blur: effect = BoxBlur; amount = std::max(amount, 1.0); break;
+    case Fx::Mosaic: effect = Mosaic; amount = std::max(amount, 2.0); break;
+    case Fx::Sharpen: effect = Sharpen; break;
+    case Fx::Vignette: effect = Vignette; break;
+    case Fx::RadialBlur:
+        effect = std::trunc(op.param2) == 1 ? Zoom : Spin;
+        amount = std::min(amount, 50.0);
+        break;
+    case Fx::RGBSplit: effect = Split; amount = 0; break;
+    case Fx::FindEdges: effect = Edges; amount = std::min(amount, 2.0); break;
+    case Fx::LensDistortion: effect = Lens; amount = 0; break;
+    default: return false;
     }
     SingleEffectCB cb{};
     cb.width = w;
@@ -2057,6 +2132,38 @@ QImage GpuShaderPipeline::Impl::runSingleEffect(const QImage &src, SingleEffect 
     // Preserve the radius < 1 test even when the double rounds up to 1.0f.
     cb.radius = radius < 1.0 ? std::min(float(radius), std::nextafter(1.0f, 0.0f)) : 1.0f;
     cb.invFalloff = radius < 1.0 ? float(1.0 / (1.0 - radius)) : 0.0f;
+    if (effect == Split) {
+        cb.dx = float(std::clamp(std::round(op.param1), -50.0, 50.0));
+        cb.dy = float(std::clamp(std::round(op.param2), -50.0, 50.0));
+    } else if (effect == Lens) {
+        const double side = std::min(w, h);
+        const double r = side * 0.5;
+        const double cx = (w - 1) * 0.5 + std::clamp(op.centerX, -0.5, 0.5) * side;
+        const double cy = (h - 1) * 0.5 + std::clamp(op.centerY, -0.5, 0.5) * side;
+        const double k1 = std::clamp(op.param1, -0.5, 0.5);
+        const double k2 = std::clamp(op.param2, -0.5, 0.5);
+        const double scale = std::clamp(op.param3, 0.5, 2.0);
+        cb.radius = float(r);
+        cb.cx = float(cx);
+        cb.cy = float(cy);
+        cb.k1 = float(k1);
+        cb.k2 = float(k2);
+        cb.scale = float(scale);
+        // Re-express the displacement as (p - center) * (c0 + c1*d + c2*d*d)
+        // with squared pixel distance d. This avoids division in lensOutside.
+        auto storePair = [](float *pair, double value) {
+            pair[0] = float(value);
+            pair[1] = float(value - pair[0]);
+        };
+        storePair(cb.lensCenter, cx);
+        storePair(cb.lensCenter + 2, cy);
+        storePair(cb.lensLinear, 1.0 / scale - 1.0);
+        storePair(cb.lensLinear + 2, k1 / (r * r * scale));
+        storePair(cb.lensQuartic, k2 / (r * r * r * r * scale));
+        cb.edgeAlpha = op.transparentEdge || VideoEffectProcessor::isTransparentEdgeFillActive() ? 0.f : 1.f;
+    } else if (effect == Spin) {
+        cb.horizontal = repairSpin;
+    }
     const double arc = effect == Spin ? amount * 3.14159265358979323846 / 180.0 : 0.0;
     ComPtr<ID3D11Texture2D> tableTex;
     ComPtr<ID3D11ShaderResourceView> tableSrv;
@@ -2066,7 +2173,7 @@ QImage GpuShaderPipeline::Impl::runSingleEffect(const QImage &src, SingleEffect 
             const QImage table = zoomCoordinates(w, h, cb.steps, amount);
             if (table.isNull() || !createTexture2D(table, tableTex, tableSrv)) {
                 if (errorOut) *errorOut = QStringLiteral("GPU Zoom coordinate upload failed");
-                return {};
+                return false;
             }
         } else {
             for (int i = -cb.steps; i <= cb.steps; ++i) {
@@ -2078,114 +2185,221 @@ QImage GpuShaderPipeline::Impl::runSingleEffect(const QImage &src, SingleEffect 
                 cs[1] = s / 32768;
                 cs[2] = c % 32768;
                 cs[3] = s % 32768;
+                if (!repairSpin) {
+                    int *extra = cb.residual[i + cb.steps];
+                    extra[0] = int(std::round((std::cos(a) * (1 << 30) - c) * 32768));
+                    extra[1] = int(std::round((std::sin(a) * (1 << 30) - s) * 32768));
+                }
             }
         }
     }
-    auto dispatch = [&](ID3D11ShaderResourceView *input, ID3D11UnorderedAccessView *output,
+    auto dispatch = [&](ID3D11ShaderResourceView *source, ID3D11UnorderedAccessView *target,
                         int width, int height) {
         context->UpdateSubresource(singleEffectCB.Get(), 0, nullptr, &cb, 0, 0);
         ID3D11Buffer *cbs[] = {singleEffectCB.Get()};
-        ID3D11ShaderResourceView *srvs[] = {input, tableSrv.Get()};
-        dispatchEffectPass(singleEffectCS.Get(), cbs, 1, srvs, 2, output, width, height);
+        ID3D11ShaderResourceView *srvs[] = {source, tableSrv.Get()};
+        dispatchEffectPass(singleEffectCS.Get(), cbs, 1, srvs, 2, target, width, height);
     };
     if (effect == BoxBlur) {
         // Each H/V pass stores the truncated byte average in RGBA8 UNORM.
         for (int pass = 0; pass < 3; ++pass) {
             cb.horizontal = 1;
-            dispatch(pass == 0 ? cachedSrcSrv.Get() : cachedBlurSrv.Get(), cachedMidHUav.Get(), w, h);
+            dispatch(pass == 0 ? input : output.srv, scratch.uav, w, h);
             cb.horizontal = 0;
-            dispatch(cachedMidHSrv.Get(), pass == 2 ? cachedDstUav.Get() : cachedBlurUav.Get(), w, h);
+            dispatch(scratch.srv, output.uav, w, h);
         }
     } else {
         const int stride = effect == Mosaic ? cb.steps : 1;
-        dispatch(cachedSrcSrv.Get(), cachedDstUav.Get(), (w + stride - 1) / stride, (h + stride - 1) / stride);
+        dispatch(input, output.uav, (w + stride - 1) / stride, (h + stride - 1) / stride);
     }
-    const bool radial = effect == Spin || effect == Zoom;
-    QImage out = readbackTexture2D(cachedDstTex.Get(), w, h)
-                     .convertToFormat(radial ? QImage::Format_ARGB32 : QImage::Format_RGB888);
+    return true;
+}
+#endif
+
+QImage GpuShaderPipeline::Impl::runEffects(const QImage &src, const std::vector<GpuEffectOp> &ops,
+                                           double *gpuMsOut, QString *errorOut)
+{
+#ifdef Q_OS_WIN
+    QElapsedTimer timer;
+    timer.start();
+    const QSize size = src.size();
+    const int w = size.width(), h = size.height();
+    const QImage rgba = src.convertToFormat(QImage::Format_RGBA8888);
+    const bool multi = ops.size() > 1;
+    if (rgba.isNull() || !ensureGradeTextures(rgba)
+        || ((multi || ops.front().type == Fx::Blur) && !ensureAuxTextures(size))) {
+        if (errorOut) *errorOut = QStringLiteral("Failed to allocate GPU effect textures");
+        return {};
+    }
+    Surface current{cachedSrcTex.Get(), cachedSrcSrv.Get(), nullptr};
+    Surface carrier = current;
+    const Surface dst{cachedDstTex.Get(), cachedDstSrv.Get(), cachedDstUav.Get()};
+    const Surface mid{cachedMidHTex.Get(), cachedMidHSrv.Get(), cachedMidHUav.Get()};
+    const Surface ping{cachedTopTex.Get(), cachedTopSrv.Get(), cachedTopUav.Get()};
+    const Surface pong{cachedBlurTex.Get(), cachedBlurSrv.Get(), cachedBlurUav.Get()};
+    QImage::Format format = src.format();
+    for (const auto &op : ops) {
+        if (inactive(op)) {
+            // A bypassed lens still receives the restored carrier in the renderer.
+            if (multi && op.carryAlpha && op.type == Fx::LensDistortion)
+                current = carrier;
+            if (!multi || !op.carryAlpha || op.type != Fx::RGBSplit)
+                continue;
+        }
+        const Surface target = !multi ? dst : current.tex == ping.tex ? pong : ping;
+        // BoxBlur can borrow the idle carrier texture for its horizontal pass.
+        const Surface scratch = carrier.tex == mid.tex ? dst : mid;
+        const bool lens = op.type == Fx::LensDistortion;
+        auto *input = lens && op.carryAlpha ? carrier.srv : current.srv;
+        if (op.type == Fx::GaussianBlur) {
+            if (!dispatchGaussian(size, input, target.uav, std::min(op.param1, 50.0), errorOut))
+                return {};
+        } else if (op.type == Fx::Bloom || op.type == Fx::Glow) {
+            if (!dispatchBloom(size, input, target.uav, op, errorOut))
+                return {};
+        } else if (!dispatchSingle(size, input, target, scratch, op, !multi, errorOut)) {
+            return {};
+        }
+        current = target;
+        format = rgbOutput(op.type) ? QImage::Format_RGB888 : QImage::Format_ARGB32;
+        if (multi && op.carryAlpha) {
+            // Keep the raw result for the next effect. Only Lens and the final
+            // renderer output consume the separately clamped alpha.
+            SingleEffectCB cb{};
+            cb.width = w;
+            cb.height = h;
+            cb.effect = Carry;
+            context->UpdateSubresource(singleEffectCB.Get(), 0, nullptr, &cb, 0, 0);
+            ID3D11Buffer *cbs[] = {singleEffectCB.Get()};
+            const bool moves = lens || op.type == Fx::RGBSplit;
+            ID3D11ShaderResourceView *srvs[] = {current.srv, moves ? current.srv : carrier.srv};
+            dispatchEffectPass(singleEffectCS.Get(), cbs, 1, srvs, 2, scratch.uav, w, h);
+            carrier = scratch;
+            format = QImage::Format_RGBA8888;
+        }
+    }
+    const Surface result = multi && ops.back().carryAlpha ? carrier : current;
+    QImage out = readbackTexture2D(result.tex, w, h).convertToFormat(format);
     if (out.isNull() && errorOut) *errorOut = QStringLiteral("GPU effect readback failed");
-    if (effect == Spin && !out.isNull())
-        repairSpinTies(out, rgba, cb.steps, arc);
+    if (!multi && ops.front().type == Fx::RadialBlur && std::trunc(ops.front().param2) != 1 && !out.isNull()) {
+        const double amount = std::min(ops.front().param1, 50.0);
+        repairSpinTies(out, rgba, int(std::ceil(amount)), amount * 3.14159265358979323846 / 180.0);
+    }
     if (gpuMsOut) *gpuMsOut = double(timer.nsecsElapsed()) / 1e6;
     return out;
 #else
-    Q_UNUSED(src); Q_UNUSED(effect); Q_UNUSED(amount); Q_UNUSED(radius); Q_UNUSED(gpuMsOut);
+    Q_UNUSED(src); Q_UNUSED(ops); Q_UNUSED(gpuMsOut); Q_UNUSED(errorOut);
     return {};
 #endif
 }
 
-QImage GpuShaderPipeline::applyGlow(const QImage &src, double threshold, double radius, double intensity,
-                                   double *gpuMsOut, QString *errorOut)
+namespace {
+bool validateEffects(const QImage &src, const std::vector<GpuEffectOp> &ops, bool &active)
 {
-    if (gpuMsOut) *gpuMsOut = 0.0;
-    if (!supportedEffectImage(src) || !bloomParamsFinite(threshold, radius, intensity)) {
-        if (errorOut) *errorOut = QStringLiteral("Unsupported input for GPU Glow");
+    active = false;
+    if (!supportedEffectImage(src))
+        return false;
+    for (const auto &op : ops) {
+        if (!canGpuApplyEffect(src.size(), op) || op.carryAlpha != ops.front().carryAlpha)
+            return false;
+        active |= !inactive(op);
+    }
+    return true;
+}
+
+void recordLenses(const std::vector<GpuEffectOp> &ops)
+{
+    for (const auto &op : ops)
+        if (op.type == Fx::LensDistortion && !inactive(op))
+            VideoEffectProcessor::recordLensDistortionInvocation();
+}
+} // namespace
+
+QImage GpuShaderPipeline::applyEffectChain(const QImage &src, const std::vector<GpuEffectOp> &ops,
+                                           double *gpuMsOut, QString *errorOut)
+{
+    if (gpuMsOut) *gpuMsOut = 0;
+    bool active;
+    if (!validateEffects(src, ops, active)) {
+        if (errorOut) *errorOut = QStringLiteral("Unsupported GPU effect or image");
         return {};
     }
-    if (intensity <= 0.0)
+    if (!active)
         return src;
     if (!isInitialized()) {
         if (errorOut) *errorOut = QStringLiteral("GpuShaderPipeline not initialized");
         return {};
     }
-    const int blurRadius = static_cast<int>(std::round(std::clamp(radius, 0.0, 50.0)));
-    return m_impl->runBloom(src.convertToFormat(QImage::Format_RGBA8888),
-                            std::clamp(threshold, 0.0, 255.0), blurRadius,
-                            std::min(intensity, 3.0), true, gpuMsOut, errorOut);
+    const QImage out = m_impl->runEffects(src, ops, gpuMsOut, errorOut);
+    if (!out.isNull())
+        recordLenses(ops);
+    return out;
 }
 
-QImage GpuShaderPipeline::applyBoxBlur(const QImage &src, double radius,
-                                      double *gpuMsOut, QString *errorOut)
+QImage GpuShaderPipeline::applyGaussianBlur(const QImage &src, double radius, double *gpuMsOut,
+                                            QString *errorOut)
 {
-    if (gpuMsOut) *gpuMsOut = 0.0;
-    if (!supportedEffectImage(src) || !supportedBoxSize(radius))
-        return {};
-    return m_impl->runSingleEffect(src, BoxBlur, std::max(1.0, radius), 0.0, gpuMsOut, errorOut);
+    return applyEffectChain(src, {{Fx::GaussianBlur, radius}}, gpuMsOut, errorOut);
 }
 
-QImage GpuShaderPipeline::applyMosaic(const QImage &src, double blockSize,
+QImage GpuShaderPipeline::applyBloom(const QImage &src, double threshold, double radius, double intensity,
                                      double *gpuMsOut, QString *errorOut)
 {
-    if (gpuMsOut) *gpuMsOut = 0.0;
-    if (!supportedEffectImage(src) || !supportedBoxSize(blockSize))
-        return {};
-    return m_impl->runSingleEffect(src, Mosaic, std::max(2.0, blockSize), 0.0, gpuMsOut, errorOut);
+    return applyEffectChain(src, {{Fx::Bloom, threshold, radius, intensity}}, gpuMsOut, errorOut);
 }
 
-QImage GpuShaderPipeline::applyRadialBlur(const QImage &src, double amount, int mode,
-                                      double *gpuMsOut, QString *errorOut)
+QImage GpuShaderPipeline::applyGlow(const QImage &src, double threshold, double radius, double intensity,
+                                    double *gpuMsOut, QString *errorOut)
 {
-    if (gpuMsOut) *gpuMsOut = 0.0;
-    if (!supportedEffectImage(src) || !std::isfinite(amount)) {
-        if (errorOut) *errorOut = QStringLiteral("Unsupported input for GPU RadialBlur");
-        return {};
-    }
-    if (amount <= 0.0)
-        return src;
-    return m_impl->runSingleEffect(src, mode == 1 ? Zoom : Spin, std::min(amount, 50.0), 0.0, gpuMsOut, errorOut);
+    return applyEffectChain(src, {{Fx::Glow, threshold, radius, intensity}}, gpuMsOut, errorOut);
 }
 
-QImage GpuShaderPipeline::applySharpen(const QImage &src, double amount,
-                                      double *gpuMsOut, QString *errorOut)
+QImage GpuShaderPipeline::applyBoxBlur(const QImage &src, double radius, double *gpuMsOut, QString *errorOut)
 {
-    if (gpuMsOut) *gpuMsOut = 0.0;
-    if (!supportedEffectImage(src) || !std::isfinite(amount) || !std::isfinite(static_cast<float>(amount))
-        || src.width() < 3 || src.height() < 3) {
-        if (errorOut) *errorOut = QStringLiteral("Unsupported input for GPU Sharpen");
-        return {};
-    }
-    return m_impl->runSingleEffect(src, Sharpen, amount, 0.0, gpuMsOut, errorOut);
+    return applyEffectChain(src, {{Fx::Blur, radius}}, gpuMsOut, errorOut);
 }
 
-QImage GpuShaderPipeline::applyVignette(const QImage &src, double intensity, double radius,
-                                      double *gpuMsOut, QString *errorOut)
+QImage GpuShaderPipeline::applyMosaic(const QImage &src, double blockSize, double *gpuMsOut,
+                                      QString *errorOut)
 {
-    if (gpuMsOut) *gpuMsOut = 0.0;
-    if (!supportedEffectImage(src) || !std::isfinite(intensity) || !std::isfinite(radius)) {
-        if (errorOut) *errorOut = QStringLiteral("Unsupported input for GPU Vignette");
-        return {};
-    }
-    return m_impl->runSingleEffect(src, Vignette, intensity, radius, gpuMsOut, errorOut);
+    return applyEffectChain(src, {{Fx::Mosaic, blockSize}}, gpuMsOut, errorOut);
+}
+
+QImage GpuShaderPipeline::applyRadialBlur(const QImage &src, double amount, int mode, double *gpuMsOut,
+                                          QString *errorOut)
+{
+    return applyEffectChain(src, {{Fx::RadialBlur, amount, double(mode)}}, gpuMsOut, errorOut);
+}
+
+QImage GpuShaderPipeline::applySharpen(const QImage &src, double amount, double *gpuMsOut, QString *errorOut)
+{
+    return applyEffectChain(src, {{Fx::Sharpen, amount}}, gpuMsOut, errorOut);
+}
+
+QImage GpuShaderPipeline::applyVignette(const QImage &src, double intensity, double radius, double *gpuMsOut,
+                                        QString *errorOut)
+{
+    return applyEffectChain(src, {{Fx::Vignette, intensity, radius}}, gpuMsOut, errorOut);
+}
+
+QImage GpuShaderPipeline::applyRGBSplit(const QImage &src, double offsetX, double offsetY, double *gpuMsOut,
+                                        QString *errorOut)
+{
+    return applyEffectChain(src, {{Fx::RGBSplit, offsetX, offsetY}}, gpuMsOut, errorOut);
+}
+
+QImage GpuShaderPipeline::applyFindEdges(const QImage &src, double intensity, double *gpuMsOut,
+                                         QString *errorOut)
+{
+    return applyEffectChain(src, {{Fx::FindEdges, intensity}}, gpuMsOut, errorOut);
+}
+
+QImage GpuShaderPipeline::applyLensDistortion(const QImage &src, double k1, double k2, double scale,
+                                              double centerX, double centerY, bool transparentEdge,
+                                              double *gpuMsOut, QString *errorOut)
+{
+    return applyEffectChain(src, {{Fx::LensDistortion, k1, k2, scale, centerX, centerY, transparentEdge}},
+                             gpuMsOut, errorOut);
 }
 
 bool isGpuCircuitBroken() { return g_circuitBroken.load(); }
@@ -2218,6 +2432,10 @@ QImage tryGpuRunFullClipChain(const QImage &src, const GpuClipChainParams &param
 {
     g_lastCallTransientFailure = false;
     if (gpuMsOut) *gpuMsOut = 0.0;
+    if ((params.hasGrade && !std::isfinite(params.grade.lutIntensity))
+        || (params.hasFx && (!std::isfinite(params.fx.blurRadius) || !std::isfinite(params.fx.sharpenAmount)
+            || !std::isfinite(params.fx.vignetteStrength) || !std::isfinite(params.fx.vignetteRadius))))
+        return {};
     if (!supportedImage(src) || isGpuCircuitBroken())
         return {};
     if (params.hasGrade && !params.grade.raw.isDefault() && !canGpuAccelerateCameraRaw(params.grade.raw))
@@ -2295,6 +2513,11 @@ QImage tryGpuDevelopAndLut3D(const QImage &src, const cameraraw::CameraRawParams
     GpuClipChainParams chain;
     chain.hasGrade = true;
     chain.grade.raw = params;
+    if (!std::isfinite(intensity)) {
+        g_lastCallTransientFailure = false;
+        if (gpuMsOut) *gpuMsOut = 0;
+        return {};
+    }
     if (intensity > 1e-4f) {
         chain.grade.lutIntensity = std::clamp(intensity, 0.0f, 1.0f);
         chain.lutCubePath = cubeFilePath;
@@ -2310,7 +2533,8 @@ QImage tryGpuApplyFx(const QImage &src, const GpuFxParams &fx)
     return tryGpuRunFullClipChain(src, chain);
 }
 
-QImage GpuShaderPipeline::runSharedEffect(const std::function<QImage(GpuShaderPipeline &)> &run)
+QImage GpuShaderPipeline::runSharedEffect(const QImage &src, const std::vector<GpuEffectOp> &ops,
+                                          double *gpuMsOut)
 {
     QMutexLocker lock(&g_gpuMutex);
     if (isGpuCircuitBroken())
@@ -2323,7 +2547,7 @@ QImage GpuShaderPipeline::runSharedEffect(const std::function<QImage(GpuShaderPi
             return {};
         if (g_pipeline) {
             try {
-                out = run(*g_pipeline);
+                out = g_pipeline->m_impl->runEffects(src, ops, gpuMsOut, nullptr);
             } catch (const std::bad_alloc &) {
                 out = {}; // ホストの確保失敗も一過性の失敗として下で数える
             }
@@ -2346,114 +2570,78 @@ QImage GpuShaderPipeline::runSharedEffect(const std::function<QImage(GpuShaderPi
     return out;
 }
 
-QImage tryGpuApplyGaussianBlur(const QImage &src, double radius, double *gpuMsOut)
+QImage tryGpuApplyEffectChain(const QImage &src, const std::vector<GpuEffectOp> &ops, double *gpuMsOut)
 {
     g_lastCallTransientFailure = false;
-    if (gpuMsOut) *gpuMsOut = 0.0;
-    if (!supportedEffectImage(src) || !std::isfinite(radius)
-        || !gpuShaderPipeEnabled() || isGpuCircuitBroken())
+    if (gpuMsOut) *gpuMsOut = 0;
+    bool active;
+    if (!validateEffects(src, ops, active) || !gpuShaderPipeEnabled() || isGpuCircuitBroken())
         return {};
-    const double sigma = std::clamp(radius, 0.0, 50.0);
-    if (!(sigma > 0.0))
-        return src; // CPU の no-op と同じく入力をそのまま返す
-    if (sigma < kMinGpuGaussSigma)
-        return {}; // 決定的な辞退 (kMinGpuGaussSigma 参照)。遮断器・一過性フラグは触らない
-    return GpuShaderPipeline::runSharedEffect([&](GpuShaderPipeline &pipe) {
-        return pipe.applyGaussianBlur(src, radius, gpuMsOut, nullptr);
-    });
+    if (!active)
+        return src;
+    const QImage out = GpuShaderPipeline::runSharedEffect(src, ops, gpuMsOut);
+    // Count only after the shared pipeline's device-removal check succeeds.
+    if (!out.isNull())
+        recordLenses(ops);
+    return out;
+}
+
+QImage tryGpuApplyGaussianBlur(const QImage &src, double radius, double *gpuMsOut)
+{
+    return tryGpuApplyEffectChain(src, {{Fx::GaussianBlur, radius}}, gpuMsOut);
 }
 
 QImage tryGpuApplyBloom(const QImage &src, double threshold, double radius, double intensity,
                         double *gpuMsOut)
 {
-    g_lastCallTransientFailure = false;
-    if (gpuMsOut) *gpuMsOut = 0.0;
-    if (!supportedEffectImage(src) || !bloomParamsFinite(threshold, radius, intensity)
-        || !gpuShaderPipeEnabled() || isGpuCircuitBroken())
-        return {};
-    if (!(std::clamp(intensity, 0.0, 2.0) > 0.0))
-        return src; // CPU の no-op と同じく入力をそのまま返す
-    return GpuShaderPipeline::runSharedEffect([&](GpuShaderPipeline &pipe) {
-        return pipe.applyBloom(src, threshold, radius, intensity, gpuMsOut, nullptr);
-    });
+    return tryGpuApplyEffectChain(src, {{Fx::Bloom, threshold, radius, intensity}}, gpuMsOut);
 }
 
-QImage tryGpuApplyGlow(const QImage &src, double threshold, double radius, double intensity,
-                        double *gpuMsOut)
+QImage tryGpuApplyGlow(const QImage &src, double threshold, double radius, double intensity, double *gpuMsOut)
 {
-    g_lastCallTransientFailure = false;
-    if (gpuMsOut) *gpuMsOut = 0.0;
-    if (!supportedEffectImage(src) || !bloomParamsFinite(threshold, radius, intensity)
-        || !gpuShaderPipeEnabled() || isGpuCircuitBroken())
-        return {};
-    if (intensity <= 0.0)
-        return src; // CPU の no-op と同じく入力をそのまま返す
-    return GpuShaderPipeline::runSharedEffect([&](GpuShaderPipeline &pipe) {
-        return pipe.applyGlow(src, threshold, radius, intensity, gpuMsOut, nullptr);
-    });
+    return tryGpuApplyEffectChain(src, {{Fx::Glow, threshold, radius, intensity}}, gpuMsOut);
 }
 
 QImage tryGpuApplyBoxBlur(const QImage &src, double radius, double *gpuMsOut)
 {
-    g_lastCallTransientFailure = false;
-    if (gpuMsOut) *gpuMsOut = 0.0;
-    if (!supportedEffectImage(src) || !supportedBoxSize(radius)
-        || !gpuShaderPipeEnabled() || isGpuCircuitBroken())
-        return {};
-    return GpuShaderPipeline::runSharedEffect([&](GpuShaderPipeline &pipe) {
-        return pipe.applyBoxBlur(src, radius, gpuMsOut);
-    });
+    return tryGpuApplyEffectChain(src, {{Fx::Blur, radius}}, gpuMsOut);
 }
 
 QImage tryGpuApplyMosaic(const QImage &src, double blockSize, double *gpuMsOut)
 {
-    g_lastCallTransientFailure = false;
-    if (gpuMsOut) *gpuMsOut = 0.0;
-    if (!supportedEffectImage(src) || !supportedBoxSize(blockSize)
-        || !gpuShaderPipeEnabled() || isGpuCircuitBroken())
-        return {};
-    return GpuShaderPipeline::runSharedEffect([&](GpuShaderPipeline &pipe) {
-        return pipe.applyMosaic(src, blockSize, gpuMsOut);
-    });
+    return tryGpuApplyEffectChain(src, {{Fx::Mosaic, blockSize}}, gpuMsOut);
 }
 
 QImage tryGpuApplyRadialBlur(const QImage &src, double amount, int mode, double *gpuMsOut)
 {
-    g_lastCallTransientFailure = false;
-    if (gpuMsOut) *gpuMsOut = 0.0;
-    if (!supportedEffectImage(src) || !std::isfinite(amount)
-        || !gpuShaderPipeEnabled() || isGpuCircuitBroken())
-        return {};
-    if (amount <= 0.0)
-        return src;
-    return GpuShaderPipeline::runSharedEffect([&](GpuShaderPipeline &pipe) {
-        return pipe.applyRadialBlur(src, amount, mode, gpuMsOut);
-    });
+    return tryGpuApplyEffectChain(src, {{Fx::RadialBlur, amount, double(mode)}}, gpuMsOut);
 }
 
 QImage tryGpuApplySharpen(const QImage &src, double amount, double *gpuMsOut)
 {
-    g_lastCallTransientFailure = false;
-    if (gpuMsOut) *gpuMsOut = 0.0;
-    if (!supportedEffectImage(src) || !std::isfinite(amount) || !std::isfinite(static_cast<float>(amount))
-        || src.width() < 3 || src.height() < 3
-        || !gpuShaderPipeEnabled() || isGpuCircuitBroken())
-        return {};
-    return GpuShaderPipeline::runSharedEffect([&](GpuShaderPipeline &pipe) {
-        return pipe.applySharpen(src, amount, gpuMsOut);
-    });
+    return tryGpuApplyEffectChain(src, {{Fx::Sharpen, amount}}, gpuMsOut);
 }
 
 QImage tryGpuApplyVignette(const QImage &src, double intensity, double radius, double *gpuMsOut)
 {
-    g_lastCallTransientFailure = false;
-    if (gpuMsOut) *gpuMsOut = 0.0;
-    if (!supportedEffectImage(src) || !std::isfinite(intensity) || !std::isfinite(radius)
-        || !gpuShaderPipeEnabled() || isGpuCircuitBroken())
-        return {};
-    return GpuShaderPipeline::runSharedEffect([&](GpuShaderPipeline &pipe) {
-        return pipe.applyVignette(src, intensity, radius, gpuMsOut);
-    });
+    return tryGpuApplyEffectChain(src, {{Fx::Vignette, intensity, radius}}, gpuMsOut);
+}
+
+QImage tryGpuApplyRGBSplit(const QImage &src, double offsetX, double offsetY, double *gpuMsOut)
+{
+    return tryGpuApplyEffectChain(src, {{Fx::RGBSplit, offsetX, offsetY}}, gpuMsOut);
+}
+
+QImage tryGpuApplyFindEdges(const QImage &src, double intensity, double *gpuMsOut)
+{
+    return tryGpuApplyEffectChain(src, {{Fx::FindEdges, intensity}}, gpuMsOut);
+}
+
+QImage tryGpuApplyLensDistortion(const QImage &src, double k1, double k2, double scale, double centerX,
+                                 double centerY, bool transparentEdge, double *gpuMsOut)
+{
+    return tryGpuApplyEffectChain(src, {{Fx::LensDistortion, k1, k2, scale, centerX, centerY, transparentEdge}},
+                                   gpuMsOut);
 }
 
 void clearGpuLutCache()

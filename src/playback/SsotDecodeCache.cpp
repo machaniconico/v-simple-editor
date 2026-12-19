@@ -17,6 +17,7 @@ extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libavutil/imgutils.h>
+#include <libavutil/pixdesc.h>
 #include <libswscale/swscale.h>
 }
 
@@ -71,6 +72,14 @@ bool openVideoInputRaw(const QString &path,
     return true;
 }
 
+bool shouldOutputRgba64(bool preferRgba64, AVPixelFormat srcPixFmt)
+{
+    if (!preferRgba64)
+        return false;
+    const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(srcPixFmt);
+    return desc && desc->nb_components > 0 && desc->comp[0].depth > 8;
+}
+
 struct SwsConverter {
     SwsContext *ctx = nullptr;
     int width = 0;
@@ -79,11 +88,13 @@ struct SwsConverter {
     AVColorSpace colorspace = AVCOL_SPC_UNSPECIFIED;
     AVColorRange colorRange = AVCOL_RANGE_UNSPECIFIED;
     bool swsMatrix = false;
+    bool rgba64 = false;
 
     uint8_t *tmpData[4] = { nullptr, nullptr, nullptr, nullptr };
     int tmpStride[4] = { 0, 0, 0, 0 };
     int tmpW = 0;
     int tmpH = 0;
+    bool tmpRgba64 = false;
 
     ~SwsConverter() { reset(); }
 
@@ -103,19 +114,27 @@ struct SwsConverter {
         colorspace = AVCOL_SPC_UNSPECIFIED;
         colorRange = AVCOL_RANGE_UNSPECIFIED;
         swsMatrix = false;
+        rgba64 = tmpRgba64 = false;
     }
 
-    QImage convert(const AVCodecContext *decCtx, const AVFrame *src, bool useSwsMatrix)
+    QImage convert(const AVCodecContext *decCtx, const AVFrame *src,
+                   bool useSwsMatrix, bool wantRgba64)
     {
-        if (!decCtx || !src || decCtx->width <= 0 || decCtx->height <= 0)
+        if (!decCtx || !src || src->width <= 0 || src->height <= 0)
             return QImage();
 
+        const int w = src->width;
+        const int h = src->height;
+        const auto srcPixFmt = static_cast<AVPixelFormat>(src->format);
+        const AVPixelFormat dstPixFmt = wantRgba64 ? AV_PIX_FMT_RGBA64LE : AV_PIX_FMT_RGBA;
+        const QImage::Format qFmt = wantRgba64 ? QImage::Format_RGBA64 : QImage::Format_RGBA8888;
+        const int bpp = wantRgba64 ? 8 : 4;
         const AVColorSpace resolvedCs = useSwsMatrix
             ? swscolor::resolveColorspace(
                   src->colorspace != AVCOL_SPC_UNSPECIFIED
                       ? src->colorspace
                       : decCtx->colorspace,
-                  decCtx->width, decCtx->height)
+                  w, h)
             : AVCOL_SPC_UNSPECIFIED;
         const AVColorRange resolvedRng = useSwsMatrix
             ? swscolor::resolveRange(
@@ -125,9 +144,10 @@ struct SwsConverter {
             : AVCOL_RANGE_UNSPECIFIED;
 
         const bool needNewSws = !ctx
-            || width != decCtx->width
-            || height != decCtx->height
-            || pixFmt != decCtx->pix_fmt
+            || width != w
+            || height != h
+            || pixFmt != srcPixFmt
+            || rgba64 != wantRgba64
             || swsMatrix != useSwsMatrix
             || (useSwsMatrix && (colorspace != resolvedCs || colorRange != resolvedRng));
 
@@ -136,8 +156,7 @@ struct SwsConverter {
                 sws_freeContext(ctx);
                 ctx = nullptr;
             }
-            ctx = sws_getContext(decCtx->width, decCtx->height, decCtx->pix_fmt,
-                                 decCtx->width, decCtx->height, AV_PIX_FMT_RGBA,
+            ctx = sws_getContext(w, h, srcPixFmt, w, h, dstPixFmt,
                                  SWS_BILINEAR, nullptr, nullptr, nullptr);
             if (!ctx)
                 return QImage();
@@ -165,35 +184,34 @@ struct SwsConverter {
                     }
                 }
             }
-            width = decCtx->width;
-            height = decCtx->height;
-            pixFmt = decCtx->pix_fmt;
+            width = w;
+            height = h;
+            pixFmt = srcPixFmt;
             colorspace = resolvedCs;
             colorRange = resolvedRng;
             swsMatrix = useSwsMatrix;
+            rgba64 = wantRgba64;
         }
 
-        // P1-7: 行バイト数 (width*4) が 64 の倍数なら、av_malloc した 64 バイト整列
+        // P1-7: 行バイト数 (width*bpp) が 64 の倍数なら、av_malloc した 64 バイト整列
         // バッファを QImage で包んで sws_scale の出力先にし、memcpy を省く。
-        // stride は従来の QImage 既定 (width*4) と同一で、従来の av_image_alloc
+        // stride は QImage 既定 (width*bpp) と同一で、av_image_alloc
         // (align 64) の stride とも一致するため、sws の経路・出力バイト・
         // sizeInBytes()/bytesPerLine() はすべて従来と同じ。
         // 寿命: バッファは QImage の cleanupFunction (av_free) だけが解放する。
         // 暗黙共有のコピーが残る間は解放されず、最後の参照が消えた時に 1 回だけ
         // 呼ばれる (detach したコピーは自前のメモリを持つ)。SwsConverter は
         // このバッファを保持しないので、セッション破棄後も画像は安全。
-        // 64 の倍数でない幅は従来経路 (中間バッファ + 行ごとコピー) で
-        // bytesPerLine == width*4 と出力バイト一致を保つ。
-        const int rowBytesInt = decCtx->width * 4;
+        // 行バイト数が 64 の倍数でない場合は中間バッファから行ごとにコピーする。
+        const int rowBytesInt = w * bpp;
         if (rowBytesInt % 64 == 0) {
             const std::size_t bufBytes =
-                static_cast<std::size_t>(rowBytesInt) * static_cast<std::size_t>(decCtx->height)
+                static_cast<std::size_t>(rowBytesInt) * static_cast<std::size_t>(h)
                 + 64; // 末尾パディング (SIMD の書き込み超過対策)
             auto *buf = static_cast<uchar *>(av_malloc(bufBytes));
             if (!buf)
                 return QImage();
-            QImage wrapped(buf, decCtx->width, decCtx->height, rowBytesInt,
-                           QImage::Format_RGBA8888,
+            QImage wrapped(buf, w, h, rowBytesInt, qFmt,
                            [](void *p) { av_free(p); }, buf);
             if (wrapped.isNull()) {
                 av_free(buf);
@@ -201,38 +219,37 @@ struct SwsConverter {
             }
             uint8_t *dstData[4] = { buf, nullptr, nullptr, nullptr };
             int dstStride[4] = { rowBytesInt, 0, 0, 0 };
-            const int scaled = sws_scale(ctx, src->data, src->linesize, 0, decCtx->height,
+            const int scaled = sws_scale(ctx, src->data, src->linesize, 0, h,
                                          dstData, dstStride);
             // 失敗・変換行数不足なら未初期化バッファを返さない。
             // wrapped の破棄で cleanupFunction が av_free するので手動解放は不要。
-            if (scaled <= 0 || scaled < decCtx->height)
+            if (scaled < h)
                 return QImage();
             return wrapped;
         }
 
-        if (!tmpData[0] || tmpW != decCtx->width || tmpH != decCtx->height) {
+        if (!tmpData[0] || tmpW != w || tmpH != h || tmpRgba64 != wantRgba64) {
             if (tmpData[0]) {
                 av_freep(&tmpData[0]);
                 tmpData[0] = tmpData[1] = tmpData[2] = tmpData[3] = nullptr;
                 tmpStride[0] = tmpStride[1] = tmpStride[2] = tmpStride[3] = 0;
             }
-            if (av_image_alloc(tmpData, tmpStride, decCtx->width, decCtx->height,
-                               AV_PIX_FMT_RGBA, 64) < 0)
+            if (av_image_alloc(tmpData, tmpStride, w, h, dstPixFmt, 64) < 0)
                 return QImage();
-            tmpW = decCtx->width;
-            tmpH = decCtx->height;
+            tmpW = w;
+            tmpH = h;
+            tmpRgba64 = wantRgba64;
         }
 
-        QImage rgba(decCtx->width, decCtx->height, QImage::Format_RGBA8888);
+        QImage rgba(w, h, qFmt);
         if (rgba.isNull())
             return QImage();
-        const int scaled = sws_scale(ctx, src->data, src->linesize, 0, decCtx->height,
+        const int scaled = sws_scale(ctx, src->data, src->linesize, 0, h,
                                      tmpData, tmpStride);
-        if (scaled <= 0 || scaled < decCtx->height)
+        if (scaled < h)
             return QImage();
-        const std::size_t rowBytes = static_cast<std::size_t>(decCtx->width) * 4;
-        for (int y = 0; y < decCtx->height; ++y) {
-            std::memcpy(rgba.scanLine(y), tmpData[0] + y * tmpStride[0], rowBytes);
+        for (int y = 0; y < h; ++y) {
+            std::memcpy(rgba.scanLine(y), tmpData[0] + y * tmpStride[0], rowBytesInt);
         }
         return rgba;
     }
@@ -266,6 +283,7 @@ struct SsotDecodeCache::DecoderSession {
     double lastFramePts = -std::numeric_limits<double>::infinity();
     QImage lastDecodedImage;
     bool lastSwsMatrix = false;
+    bool lastPreferRgba64 = false;
 
     std::vector<ReverseBufferedFrame> reverseGop;
     bool reverseGopValid = false;
@@ -316,6 +334,7 @@ struct SsotDecodeCache::DecoderSession {
         lastFramePts = -std::numeric_limits<double>::infinity();
         lastDecodedImage = QImage();
         lastSwsMatrix = false;
+        lastPreferRgba64 = false;
     }
 
     bool open(const QString &path, const FileFingerprint &fingerprint)
@@ -514,7 +533,8 @@ bool SsotDecodeCache::lookupFrameCache(const QString &filePath,
                                        bool usePreviousSourceFrame,
                                        double sourceInSec,
                                        bool strictFlushPts,
-                                       QImage &outImage)
+                                       QImage &outImage,
+                                       bool preferRgba64)
 {
     QMutexLocker lock(&m_cacheMutex);
     if (m_budgetBytes <= 0 || m_lruFrames.empty())
@@ -530,7 +550,7 @@ bool SsotDecodeCache::lookupFrameCache(const QString &filePath,
     for (auto idxIt = indexList.end(); idxIt != indexList.begin(); ) {
         --idxIt;
         const FrameIter it = *idxIt;
-        if (it->fp != fp || it->swsMatrix != swsMatrix)
+        if (it->fp != fp || it->swsMatrix != swsMatrix || it->preferRgba64 != preferRgba64)
             continue;
         if (it->usePreviousSourceFrame != usePreviousSourceFrame)
             continue;
@@ -606,6 +626,7 @@ void SsotDecodeCache::insertFrameCache(FrameEntry entry)
             const FrameIter it = *idxIt;
             if (it->fp == entry.fp
                 && it->swsMatrix == entry.swsMatrix
+                && it->preferRgba64 == entry.preferRgba64
                 && it->usePreviousSourceFrame == entry.usePreviousSourceFrame
                 && it->exactOnly == entry.exactOnly
                 && it->framePts == entry.framePts
@@ -673,7 +694,8 @@ QImage SsotDecodeCache::decodeOneShot(const QString &filePath,
                                       bool usePreviousSourceFrame,
                                       double sourceInSec,
                                       bool strictFlushPts,
-                                      bool swsMatrix)
+                                      bool swsMatrix,
+                                      bool preferRgba64)
 {
     m_sessionOpens.fetch_add(1, std::memory_order_relaxed);
     AVFormatContext *fmtCtx = nullptr;
@@ -697,6 +719,10 @@ QImage SsotDecodeCache::decodeOneShot(const QString &filePath,
     AVFrame *frame = av_frame_alloc();
     AVFrame *previousFrame = usePreviousSourceFrame ? av_frame_alloc() : nullptr;
     SwsConverter sws;
+    const auto convertFrame = [&](const AVFrame *src) {
+        return sws.convert(decCtx, src, swsMatrix,
+                           shouldOutputRgba64(preferRgba64, static_cast<AVPixelFormat>(src->format)));
+    };
     QImage result;
 
     bool decoded = false;
@@ -723,9 +749,7 @@ QImage SsotDecodeCache::decodeOneShot(const QString &filePath,
                     av_frame_unref(frame);
                     continue;
                 }
-                result = sws.convert(decCtx,
-                                     previousFrame->data[0] ? previousFrame : frame,
-                                     swsMatrix);
+                result = convertFrame(previousFrame->data[0] ? previousFrame : frame);
                 av_frame_unref(frame);
                 // 変換失敗でも探索は終了し、空の result を返す(後続フレームで代替しない)。
                 decoded = true;
@@ -735,7 +759,7 @@ QImage SsotDecodeCache::decodeOneShot(const QString &filePath,
                 av_frame_unref(frame);
                 continue;
             }
-            result = sws.convert(decCtx, frame, swsMatrix);
+            result = convertFrame(frame);
             av_frame_unref(frame);
             decoded = true;
             break;
@@ -756,9 +780,7 @@ QImage SsotDecodeCache::decodeOneShot(const QString &filePath,
                     av_frame_unref(frame);
                     continue;
                 }
-                result = sws.convert(decCtx,
-                                     previousFrame->data[0] ? previousFrame : frame,
-                                     swsMatrix);
+                result = convertFrame(previousFrame->data[0] ? previousFrame : frame);
                 av_frame_unref(frame);
                 // 変換失敗でも探索は終了し、空の result を返す(後続フレームで代替しない)。
                 decoded = true;
@@ -768,7 +790,7 @@ QImage SsotDecodeCache::decodeOneShot(const QString &filePath,
                 av_frame_unref(frame);
                 continue;
             }
-            result = sws.convert(decCtx, frame, swsMatrix);
+            result = convertFrame(frame);
             av_frame_unref(frame);
             decoded = true;
             break;
@@ -776,7 +798,7 @@ QImage SsotDecodeCache::decodeOneShot(const QString &filePath,
     }
 
     if (!decoded && previousFrame && previousFrame->data[0]) {
-        result = sws.convert(decCtx, previousFrame, swsMatrix);
+        result = convertFrame(previousFrame);
     }
 
     if (previousFrame)
@@ -795,9 +817,16 @@ QImage SsotDecodeCache::decodeWithSession(DecoderSession &session,
                                           bool strictFlushPts,
                                           bool swsMatrix,
                                           FrameEntry &outCacheEntry,
-                                          bool &outCanCache)
+                                          bool &outCanCache,
+                                          bool preferRgba64)
 {
     outCanCache = false;
+    outCacheEntry.preferRgba64 = preferRgba64;
+    const auto convertFrame = [&](const AVFrame *src) {
+        return session.sws.convert(
+            session.decCtx, src, swsMatrix,
+            shouldOutputRgba64(preferRgba64, static_cast<AVPixelFormat>(src->format)));
+    };
     AVStream *vStream = session.fmtCtx->streams[session.videoIdx];
     const double timeBase = av_q2d(vStream->time_base);
 
@@ -822,7 +851,7 @@ QImage SsotDecodeCache::decodeWithSession(DecoderSession &session,
                 && session.reverseGop[lastBeforeIdx].pts + 1e-9 >= sourceInSec) {
                 m_seeksAvoided.fetch_add(1, std::memory_order_relaxed);
                 const auto &chosen = session.reverseGop[lastBeforeIdx];
-                QImage img = session.sws.convert(session.decCtx, chosen.avFrame, swsMatrix);
+                QImage img = convertFrame(chosen.avFrame);
                 if (!img.isNull()) {
                     outCacheEntry.filePath = session.filePath;
                     outCacheEntry.fp = session.fp;
@@ -846,7 +875,7 @@ QImage SsotDecodeCache::decodeWithSession(DecoderSession &session,
                 && session.reverseGopStartsAtFileStart) {
                 m_seeksAvoided.fetch_add(1, std::memory_order_relaxed);
                 const auto &chosen = session.reverseGop[0];
-                QImage img = session.sws.convert(session.decCtx, chosen.avFrame, swsMatrix);
+                QImage img = convertFrame(chosen.avFrame);
                 if (!img.isNull()) {
                     outCacheEntry.filePath = session.filePath;
                     outCacheEntry.fp = session.fp;
@@ -924,10 +953,10 @@ QImage SsotDecodeCache::decodeWithSession(DecoderSession &session,
                 }
                 boundaryPts = framePts;
                 if (session.previousFrame->data[0]) {
-                    result = session.sws.convert(session.decCtx, session.previousFrame, swsMatrix);
+                    result = convertFrame(session.previousFrame);
                     usedPredecessor = true;
                 } else {
-                    result = session.sws.convert(session.decCtx, session.frame, swsMatrix);
+                    result = convertFrame(session.frame);
                     usedPredecessor = false;
                 }
                 av_frame_unref(session.frame);
@@ -963,10 +992,10 @@ QImage SsotDecodeCache::decodeWithSession(DecoderSession &session,
                 }
                 boundaryPts = framePts;
                 if (session.previousFrame->data[0]) {
-                    result = session.sws.convert(session.decCtx, session.previousFrame, swsMatrix);
+                    result = convertFrame(session.previousFrame);
                     usedPredecessor = true;
                 } else {
-                    result = session.sws.convert(session.decCtx, session.frame, swsMatrix);
+                    result = convertFrame(session.frame);
                     usedPredecessor = false;
                 }
                 av_frame_unref(session.frame);
@@ -984,7 +1013,7 @@ QImage SsotDecodeCache::decodeWithSession(DecoderSession &session,
         }
 
         if (!decoded && session.previousFrame->data[0]) {
-            result = session.sws.convert(session.decCtx, session.previousFrame, swsMatrix);
+            result = convertFrame(session.previousFrame);
             usedPredecessor = true;
             decoded = !result.isNull();
             session.reverseGopAtEof = true;
@@ -1017,6 +1046,7 @@ QImage SsotDecodeCache::decodeWithSession(DecoderSession &session,
         && !session.lastWasFlush
         && session.lastPrevPtsKnown
         && session.lastSwsMatrix == swsMatrix
+        && session.lastPreferRgba64 == preferRgba64
         && !session.lastDecodedImage.isNull()
         && (session.prevFramePts + 1e-6 < sourceSec)
         && (sourceSec <= session.lastFramePts + 1e-6)) {
@@ -1094,7 +1124,7 @@ QImage SsotDecodeCache::decodeWithSession(DecoderSession &session,
                 av_frame_unref(session.frame);
                 continue;
             }
-            result = session.sws.convert(session.decCtx, session.frame, swsMatrix);
+            result = convertFrame(session.frame);
             decodedPts = framePts;
             av_frame_unref(session.frame);
             decoded = true;
@@ -1133,7 +1163,7 @@ QImage SsotDecodeCache::decodeWithSession(DecoderSession &session,
                 av_frame_unref(session.frame);
                 continue;
             }
-            result = session.sws.convert(session.decCtx, session.frame, swsMatrix);
+            result = convertFrame(session.frame);
             decodedPts = framePts;
             av_frame_unref(session.frame);
             decoded = true;
@@ -1150,6 +1180,7 @@ QImage SsotDecodeCache::decodeWithSession(DecoderSession &session,
         session.lastFramePts = decodedPts;
         session.lastDecodedImage = result;
         session.lastSwsMatrix = swsMatrix;
+        session.lastPreferRgba64 = preferRgba64;
 
         outCacheEntry.filePath = session.filePath;
         outCacheEntry.fp = session.fp;
@@ -1177,26 +1208,27 @@ QImage SsotDecodeCache::decodeFrame(const QString &filePath,
                                     double sourceSec,
                                     bool usePreviousSourceFrame,
                                     double sourceInSec,
-                                    bool strictFlushPts)
+                                    bool strictFlushPts,
+                                    bool preferRgba64)
 {
     const bool swsMatrix = swscolor::matrixEnabledFromEnv();
 
     if (!isEnabled()) {
         return decodeOneShot(filePath, sourceSec, usePreviousSourceFrame,
-                             sourceInSec, strictFlushPts, swsMatrix);
+                             sourceInSec, strictFlushPts, swsMatrix, preferRgba64);
     }
 
     const FileFingerprint fp = probeFingerprint(filePath);
     if (fp.size < 0) {
         // Non-existent file or non-regular path: let one-shot handle uniformly.
         return decodeOneShot(filePath, sourceSec, usePreviousSourceFrame,
-                             sourceInSec, strictFlushPts, swsMatrix);
+                             sourceInSec, strictFlushPts, swsMatrix, preferRgba64);
     }
 
     QImage cached;
     if (lookupFrameCache(filePath, fp, swsMatrix, sourceSec,
                          usePreviousSourceFrame, sourceInSec,
-                         strictFlushPts, cached)) {
+                         strictFlushPts, cached, preferRgba64)) {
         m_cacheHits.fetch_add(1, std::memory_order_relaxed);
         return cached;
     }
@@ -1217,7 +1249,7 @@ QImage SsotDecodeCache::decodeFrame(const QString &filePath,
     QImage result = decodeWithSession(*session, sourceSec,
                                       usePreviousSourceFrame, sourceInSec,
                                       strictFlushPts, swsMatrix,
-                                      cacheEntry, canCache);
+                                      cacheEntry, canCache, preferRgba64);
 
     checkinSession(std::move(session));
 

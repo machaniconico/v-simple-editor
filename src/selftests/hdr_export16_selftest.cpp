@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <set>
 
 #include <QByteArray>
@@ -15,30 +16,39 @@
 #include <QRgba64>
 #include <QSize>
 #include <QString>
+#include <QTemporaryDir>
+#include <QtEndian>
 #include <QtGlobal>
 #include <QVector>
 
+#include "../TimelineFrameRenderer.h"
+#include "../libavcore/Encode.h"
+#include "../playback/SsotDecodeCache.h"
 #include "../playback/TlrCompose16.h"
 #include "../playback/hdrexport16_flag.h"
+
+extern "C" {
+#include <libavcodec/avcodec.h>
+}
 
 namespace {
 
 struct EnvGuard {
-    EnvGuard()
-        : had(qEnvironmentVariableIsSet("VEDITOR_HDR_EXPORT16")),
-          value(qgetenv("VEDITOR_HDR_EXPORT16"))
+    explicit EnvGuard(const char* name)
+        : name(name), had(qEnvironmentVariableIsSet(name)), value(qgetenv(name))
     {
     }
 
     ~EnvGuard()
     {
         if (had)
-            qputenv("VEDITOR_HDR_EXPORT16", value);
+            qputenv(name, value);
         else
-            qunsetenv("VEDITOR_HDR_EXPORT16");
+            qunsetenv(name);
     }
 
-    bool had = false;
+    const char* name;
+    bool had;
     QByteArray value;
 };
 
@@ -159,6 +169,79 @@ bool internalRgba64KeepsMoreThan8Bit()
     return distinct.size() > 256;
 }
 
+bool writeDecodeFixture(const QString& path, int width, bool tenBit)
+{
+    libavcore::EncodeRequest req;
+    req.width = width;
+    req.height = 32;
+    req.fps = 25;
+    req.outputPath = path.toStdString();
+    req.videoCodecName = tenBit ? "ffv1" : "mpeg4";
+    req.hwVendorHint = "none";
+    req.videoBitrateBits = 1200000;
+    // Select the encoder's 10-bit input path for the lossless ramp.
+    req.isHlg = tenBit;
+    if (!avcodec_find_encoder_by_name(req.videoCodecName.c_str()))
+        return false;
+
+    libavcore::FrameEncoder encoder;
+    if (encoder.open(req))
+        return false;
+
+    if (!tenBit) {
+        const QImage img = makeSolid8(QSize(width, req.height), QColor(220, 40, 120));
+        return encoder.outputPixelFormat() == AV_PIX_FMT_YUV420P
+            && encoder.pushFrame(img, 0) && !encoder.finalize();
+    }
+
+    if (encoder.outputPixelFormat() != AV_PIX_FMT_YUV420P10LE)
+        return false;
+    AVFrame* frame = av_frame_alloc();
+    if (!frame)
+        return false;
+    frame->format = AV_PIX_FMT_YUV420P10LE;
+    frame->width = width;
+    frame->height = req.height;
+    bool ok = av_frame_get_buffer(frame, 0) >= 0;
+    if (ok) {
+        for (int plane = 0; plane < 3; ++plane) {
+            const bool luma = plane == 0;
+            const int planeW = luma ? width : width / 2;
+            const int planeH = luma ? req.height : req.height / 2;
+            for (int y = 0; y < planeH; ++y) {
+                auto* row = frame->data[plane] + y * frame->linesize[plane];
+                for (int x = 0; x < planeW; ++x)
+                    qToLittleEndian(static_cast<quint16>(luma ? 128 + x : 512), row + 2 * x);
+            }
+        }
+        ok = encoder.pushFrameNative(frame, 0);
+    }
+    av_frame_free(&frame);
+    return ok && !encoder.finalize();
+}
+
+bool hasNativePrecision(const QImage& image)
+{
+    if (image.format() != QImage::Format_RGBA64)
+        return false;
+    std::set<quint16> distinct;
+    bool hasNon8BitValue = false;
+    const auto* row = reinterpret_cast<const QRgba64*>(image.constScanLine(0));
+    for (int x = 0; x < image.width(); ++x) {
+        const quint16 red = row[x].red();
+        distinct.insert(red);
+        hasNon8BitValue |= red % 257 != 0;
+    }
+    return hasNon8BitValue && distinct.size() > 256;
+}
+
+bool bytesEqual(const QImage& a, const QImage& b)
+{
+    return !a.isNull() && a.size() == b.size() && a.format() == b.format()
+        && a.bytesPerLine() == b.bytesPerLine()
+        && std::memcmp(a.constBits(), b.constBits(), a.sizeInBytes()) == 0;
+}
+
 } // namespace
 
 int runHdrExport16Selftest()
@@ -172,7 +255,7 @@ int runHdrExport16Selftest()
         ok ? ++passed : ++failed;
     };
 
-    EnvGuard envGuard;
+    const EnvGuard exportGuard("VEDITOR_HDR_EXPORT16");
 
     qunsetenv("VEDITOR_HDR_EXPORT16");
     check(1, "flag OFF when env unset",
@@ -246,7 +329,68 @@ int runHdrExport16Selftest()
               got.format() == QImage::Format_RGBA8888);
     }
 
-    std::printf("[hdr-export16] summary: gates=8 passed=%d failed=%d\n",
+    {
+        const EnvGuard cacheGuard("VEDITOR_SSOT_DECODE_CACHE");
+        const EnvGuard matteGuard("VEDITOR_HDR_MATTE16");
+        const EnvGuard overlayGuard("VEDITOR_HDR_OVERLAY");
+        qunsetenv("VEDITOR_SSOT_DECODE_CACHE");
+        qunsetenv("VEDITOR_HDR_MATTE16");
+        qunsetenv("VEDITOR_HDR_OVERLAY");
+
+        QTemporaryDir tmpDir;
+        const QString path10 = tmpDir.filePath(QStringLiteral("ramp10.mkv"));
+        const QString path10Aligned = tmpDir.filePath(QStringLiteral("ramp10-aligned.mkv"));
+        const QString path8 = tmpDir.filePath(QStringLiteral("sdr8.mp4"));
+        const bool fixture10 = tmpDir.isValid() && writeDecodeFixture(path10, 514, true);
+        const bool fixture10Aligned = tmpDir.isValid() && writeDecodeFixture(path10Aligned, 512, true);
+        const bool fixture8 = tmpDir.isValid() && writeDecodeFixture(path8, 512, false);
+        if (!fixture10 || !fixture10Aligned || !fixture8)
+            std::printf("[hdr-export16] fixture setup failed (10-bit=%d, aligned=%d, 8-bit=%d)\n",
+                        fixture10, fixture10Aligned, fixture8);
+
+        playback::SsotDecodeCache cache;
+        cache.setEnabled(true);
+        const QImage rgba8 = fixture10 ? cache.decodeFrame(path10, 0.0) : QImage();
+        const QImage rgba64 = fixture10
+            ? cache.decodeFrame(path10, 0.0, false, 0.0, false, true) : QImage();
+        const QImage hit8 = fixture10 ? cache.decodeFrame(path10, 0.0) : QImage();
+        const QImage hit64 = fixture10
+            ? cache.decodeFrame(path10, 0.0, false, 0.0, false, true) : QImage();
+        check(9, "10-bit decode preserves native precision and caches both formats independently",
+              rgba8.format() == QImage::Format_RGBA8888 && hasNativePrecision(rgba64)
+              && bytesEqual(hit8, rgba8) && bytesEqual(hit64, rgba64)
+              && cache.stats().cacheHits == 2 && cache.stats().cachedFrames == 2);
+
+        const QImage aligned64 = fixture10Aligned
+            ? cache.decodeFrame(path10Aligned, 0.0, false, 0.0, false, true) : QImage();
+        const QImage sdr = fixture8
+            ? cache.decodeFrame(path8, 0.0, false, 0.0, false, true) : QImage();
+        cache.setEnabled(false);
+        const QImage oneShot64 = fixture10
+            ? cache.decodeFrame(path10, 0.0, false, 0.0, false, true) : QImage();
+        const QImage oneShotAligned64 = fixture10Aligned
+            ? cache.decodeFrame(path10Aligned, 0.0, false, 0.0, false, true) : QImage();
+        const QImage sdrDefault = fixture8 ? cache.decodeFrame(path8, 0.0) : QImage();
+        check(10, "pooled and one-shot RGBA64 bytes match and SDR stays at four bytes per pixel",
+              rgba64.format() == QImage::Format_RGBA64 && bytesEqual(rgba64, oneShot64)
+              && aligned64.format() == QImage::Format_RGBA64
+              && bytesEqual(aligned64, oneShotAligned64)
+              && sdr.format() == QImage::Format_RGBA8888
+              && sdr.bytesPerLine() == sdr.width() * 4 && bytesEqual(sdr, sdrDefault));
+
+        // Keep the temporary fixture out of the singleton's session pool.
+        qputenv("VEDITOR_SSOT_DECODE_CACHE", "0");
+        qputenv("VEDITOR_HDR_EXPORT16", "1");
+        const QImage native64 = fixture10
+            ? tlrender::detail::decodeClipFrameNativeForTest(path10, 0.0) : QImage();
+        qunsetenv("VEDITOR_HDR_EXPORT16");
+        const QImage native8 = fixture10
+            ? tlrender::detail::decodeClipFrameNativeForTest(path10, 0.0) : QImage();
+        check(11, "renderer decodes native RGBA64 with HDR export enabled and RGBA8888 with HDR flags unset",
+              hasNativePrecision(native64) && native8.format() == QImage::Format_RGBA8888);
+    }
+
+    std::printf("[hdr-export16] summary: gates=11 passed=%d failed=%d\n",
                 passed, failed);
     selftests::reportTally(passed, failed, 0);
     return failed == 0 ? 0 : 1;

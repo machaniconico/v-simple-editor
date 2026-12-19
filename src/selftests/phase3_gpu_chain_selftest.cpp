@@ -1,5 +1,5 @@
 // Phase 3 Track B: VRAM 常駐 GPU チェーンと本番耐性の R3 受け入れセルフテスト。
-//   runGpuChainParitySelftest        (--selftest=gpu-chain-parity, 12 gates)
+//   runGpuChainParitySelftest        (--selftest=gpu-chain-parity, 16 gates)
 //     G1: identity チェーンの bit-exact (maxChannelDiff == 0)
 //     G2: 非 identity の Grade / FX で alpha を保持 (alphaDiff == 0)
 //     G3: runFullClipChain vs processGrade -> processFx (maxDiff <= 2, MSE <= 1.0)
@@ -17,6 +17,7 @@
 //         (Adj->Adj、renderFrameAt) の ±1 LSB 増幅の回帰 (純 CPU と maxRgb == 0)。
 //     G7-G9: RadialBlur (Spin / Zoom), Sharpen, Vignette の CPU parity と境界条件。
 //     G10-G12: Glow, 3-pass BoxBlur, Mosaic の CPU parity と境界条件。
+//     G13-G16: RGBSplit, FindEdges, LensDistortion and VRAM effect chains.
 //   runGpuFallbackRobustnessSelftest (--selftest=gpu-fallback-robustness, 7 gates)
 //     G1: RGBA64 は GPU を辞退し、circuit breaker に数えない
 //     G2: 過大サイズ / 空画像は null を返し、クラッシュしない
@@ -1067,7 +1068,7 @@ int runGpuChainParitySelftest()
         gate("G6_BloomCpuParity", ok, detail);
     }
 
-    // G7-G9 include hidden RGB (alpha 0), the CPU output format and both entry points.
+    // G7-G16 include hidden RGB (alpha 0), the CPU output format and both entry points.
     qputenv(kPipeEnv, "1");
     gpupipe::setAllowWarpInProductionForTest(gpu.isWarp());
     gpupipe::resetGpuCircuitBreakerForTest();
@@ -1243,6 +1244,146 @@ int runGpuChainParitySelftest()
         ok &= declined(gpupipe::tryGpuApplyMosaic(unsupported, 12));
         ok &= checkFallback(VideoEffect::createMosaic(12));
         gate("G12_MosaicCpuParity", ok);
+    }
+
+    {
+        auto split = [&](double x, double y) {
+            return checkEffect("RGBSplit", src, VideoEffect::createRGBSplit(x, y),
+                [&](double *ms, QString *err) { return gpu.applyRGBSplit(src, x, y, ms, err); },
+                [&](double *ms) { return gpupipe::tryGpuApplyRGBSplit(src, x, y, ms); }, 0);
+        };
+        bool ok = split(6.5, -3.5);
+        ok &= split(-80, 74);
+        ok &= gpu.applyRGBSplit(src, 0, 0).cacheKey() == src.cacheKey();
+        ok &= gpupipe::tryGpuApplyRGBSplit(src, -0.49, 0.49).cacheKey() == src.cacheKey();
+        ok &= gpu.applyRGBSplit(src, nanParam, 1).isNull();
+        ok &= declined(gpupipe::tryGpuApplyRGBSplit(unsupported, 1, 2));
+        ok &= declined(gpupipe::tryGpuApplyRGBSplit(src, nanParam, 1));
+        ok &= declined(gpupipe::tryGpuApplyRGBSplit(src, 1, infParam));
+        ok &= checkFallback(VideoEffect::createRGBSplit(-4, 8));
+        gate("G13_RgbSplitCpuParity", ok);
+    }
+    {
+        bool ok = true;
+        for (double intensity : {0.45, 1.5, 3.0}) {
+            ok &= checkEffect("FindEdges", src, VideoEffect::createFindEdges(intensity),
+                [&](double *ms, QString *err) { return gpu.applyFindEdges(src, intensity, ms, err); },
+                [&](double *ms) { return gpupipe::tryGpuApplyFindEdges(src, intensity, ms); });
+            ok &= compareRgba(src, gpu.applyFindEdges(src, intensity)).maxAlpha == 0;
+        }
+        ok &= gpu.applyFindEdges(src, 0).cacheKey() == src.cacheKey();
+        ok &= gpupipe::tryGpuApplyFindEdges(src, 0).cacheKey() == src.cacheKey();
+        ok &= gpu.applyFindEdges(src, infParam).isNull();
+        ok &= declined(gpupipe::tryGpuApplyFindEdges(unsupported, 1));
+        ok &= declined(gpupipe::tryGpuApplyFindEdges(src, nanParam));
+        ok &= checkFallback(VideoEffect::createFindEdges(1.25));
+        gate("G14_FindEdgesCpuParity", ok);
+    }
+    {
+        using Processor = VideoEffectProcessor;
+        auto lens = [&](double k1, double k2, double scale, double x, double y, bool transparent) {
+            const Processor::TransparentEdgeFillScope fill(transparent);
+            return checkEffect("LensDistortion", src, VideoEffect::createLensDistortion(k1, k2, scale, x, y),
+                [&](double *ms, QString *err) {
+                    return gpu.applyLensDistortion(src, k1, k2, scale, x, y, transparent, ms, err);
+                },
+                [&](double *ms) {
+                    return gpupipe::tryGpuApplyLensDistortion(src, k1, k2, scale, x, y, false, ms);
+                });
+        };
+        bool ok = lens(-0.26, 0.04, 1.1, 0.12, -0.08, false);
+        ok &= lens(0.3, 0, 1, 0, 0, false);
+        ok &= lens(0.3, 0, 1, 0, 0, true);
+        Processor::resetLensDistortionInvocationCount();
+        ok &= gpu.applyLensDistortion(src, 0, 0, 1, 0, 0).cacheKey() == src.cacheKey();
+        ok &= gpupipe::tryGpuApplyLensDistortion(src, 0, 0, 1, 0, 0).cacheKey() == src.cacheKey();
+        Processor::setLensDistortionEnabledForTesting(false);
+        ok &= gpupipe::tryGpuApplyLensDistortion(src, 0.3, 0, 1, 0, 0).cacheKey() == src.cacheKey();
+        Processor::setLensDistortionEnabledForTesting(true);
+        ok &= Processor::lensDistortionInvocationCount() == 0;
+        const QImage black = gpu.applyLensDistortion(src, 0.3, 0, 1, 0, 0);
+        const QImage clear = gpupipe::tryGpuApplyLensDistortion(src, 0.3, 0, 1, 0, 0, true);
+        ok &= !black.isNull() && !clear.isNull() && black.pixel(0, 0) == qRgb(0, 0, 0)
+            && clear.pixel(0, 0) == qRgba(0, 0, 0, 0) && Processor::lensDistortionInvocationCount() == 2;
+        ok &= gpu.applyLensDistortion(src, 0, 0, nanParam, 0, 0).isNull();
+        ok &= declined(gpupipe::tryGpuApplyLensDistortion(unsupported, 0.3, 0, 1, 0, 0));
+        ok &= declined(gpupipe::tryGpuApplyLensDistortion(src, 0, 0, 1, infParam, 0));
+        ok &= checkFallback(VideoEffect::createLensDistortion(0.3));
+        Processor::resetLensDistortionInvocationCount();
+        gate("G15_LensDistortionCpuParity", ok);
+    }
+    {
+        using Fx = VideoEffectType;
+        using Op = gpupipe::GpuEffectOp;
+        auto chain = [&](const char *name, const std::vector<Op> &ops, int maxRgbTol = 2) {
+            QElapsedTimer timer;
+            timer.start();
+            QImage cpu = src;
+            for (const auto &op : ops) {
+                VideoEffect effect;
+                effect.type = op.type;
+                effect.param1 = op.param1;
+                effect.param2 = op.param2;
+                effect.param3 = op.param3;
+                if (op.type == Fx::LensDistortion)
+                    effect = VideoEffect::createLensDistortion(op.param1, op.param2, op.param3,
+                                                               op.centerX, op.centerY);
+                const VideoEffectProcessor::TransparentEdgeFillScope fill(op.transparentEdge);
+                cpu = VideoEffectProcessor::applyEffect(cpu, effect);
+            }
+            const double cpuMs = double(timer.nsecsElapsed()) / 1e6;
+            double gpuMs = 0, sharedMs = 0;
+            QString err;
+            const QImage out = gpu.applyEffectChain(src, ops, &gpuMs, &err);
+            const QImage shared = gpupipe::tryGpuApplyEffectChain(src, ops, &sharedMs);
+            const ImageDiff d = compareRgba(cpu, out);
+            const ImageDiff ds = compareRgba(cpu, shared);
+            std::cout << "  " << name << " cpuMs=" << cpuMs << " gpuMs=" << gpuMs
+                      << " sharedGpuMs=" << sharedMs << " maxRgb=" << d.maxRgb << " alpha=" << d.maxAlpha
+                      << " shared=" << ds.maxRgb << "/" << ds.maxAlpha << " err=" << err.toStdString() << "\n";
+            return out.format() == cpu.format() && shared.format() == cpu.format()
+                && d.maxRgb <= maxRgbTol && d.maxAlpha <= 2 && ds.maxRgb <= maxRgbTol && ds.maxAlpha <= 2
+                && !gpupipe::lastGpuCallHadTransientFailure();
+        };
+        // GaussianBlur's +-1 rounding is amplified by Sharpen's high-pass kernel (tol <= 3).
+        bool ok = chain("GaussianBlur->Sharpen->Vignette",
+                        {{Fx::GaussianBlur, 2}, {Fx::Sharpen, 0.4}, {Fx::Vignette, 0.65, 0.45}}, 3);
+        ok &= chain("Glow->RGBSplit->FindEdges",
+                    {{Fx::Glow, 170, 6, 1.2}, {Fx::RGBSplit, -4, 3}, {Fx::FindEdges, 0.5}});
+        ok &= chain("LensDistortion->BoxBlur->Vignette",
+                    {{Fx::LensDistortion, 0.3, 0, 1, 0, 0, true}, {Fx::Blur, 3}, {Fx::Vignette, 0.6, 0.5}});
+        ok &= chain("Mosaic->RGBSplit->Bloom",
+                    {{Fx::Mosaic, 7}, {Fx::RGBSplit, 3, -5}, {Fx::Bloom, 120, 4, 1.1}});
+        ok &= chain("Sharpen->RadialBlur", {{Fx::Sharpen, 1}, {Fx::RadialBlur, 5, 1}});
+        ok &= chain("Spin->RGBSplit", {{Fx::RadialBlur, 12, 0}, {Fx::RGBSplit, 3, 1}});
+        ok &= chain("BoxBlur->RGBSplit", {{Fx::Blur, 2}, {Fx::RGBSplit, 1, 2}});
+        ok &= chain("Vignette->IdentityLens", {{Fx::Vignette, 0.5, 0.6}, {Fx::LensDistortion, 0, 0, 1}});
+        ok &= declined(gpupipe::tryGpuApplyEffectChain(src, {{Fx::RGBSplit, 2}, {Fx::Sharpen, nanParam}}));
+
+        // The timeline carries lens alpha separately across the two RGB888 passes.
+        ClipInfo clip;
+        clip.isAdjustment = true;
+        clip.outPoint = clip.duration = 2.0;
+        clip.effects = {VideoEffect::createLensDistortion(0.3), VideoEffect::createBlur(3),
+                        VideoEffect::createVignette(0.6, 0.5)};
+        const tlrender::EchoFrameProvider none = [](double, double) { return QImage(); };
+        auto render = [&]() { return tlrender::applyClipFxPackWithEcho(src, clip, 1, 1, none); };
+        qputenv(kPipeEnv, "0");
+        const QImage cpu = render();
+        qputenv(kPipeEnv, "1");
+        VideoEffectProcessor::resetLensDistortionInvocationCount();
+        const ImageDiff timeline = compareRgba(cpu, render());
+        ok &= timeline.maxRgb <= 2 && timeline.maxAlpha <= 2
+            && VideoEffectProcessor::lensDistortionInvocationCount() == 1;
+        gpupipe::injectGpuDeviceRemovedForTest(true);
+        const QImage fallback = render();
+        gpupipe::injectGpuDeviceRemovedForTest(false);
+        ok &= fallback == cpu && gpupipe::lastGpuCallHadTransientFailure()
+            && gpupipe::gpuConsecutiveFailureCount() == 2
+            && VideoEffectProcessor::lensDistortionInvocationCount() == 2;
+        gpupipe::resetGpuCircuitBreakerForTest();
+        VideoEffectProcessor::resetLensDistortionInvocationCount();
+        gate("G16_MultiEffectZeroCopyChainParity", ok);
     }
 
     return gate.finish("gpu-chain-parity");

@@ -19,7 +19,7 @@ namespace playback {
 // Two-layer decode accelerator for tlrender::renderFrameAt / decodeClipSourceFrame:
 //   Layer 1 — Decoded-frame LRU cache (byte-budgeted, default 128 MiB) with
 //             exact-match and mathematically bit-exact PTS interval matching,
-//             keyed by (filePath, fileSize, fileMtimeMs, swsMatrixEnabled).
+//             keyed by file fingerprint, conversion options, and frame timing.
 //   Layer 2 — Persistent FFmpeg decoder session pool (LRU, thread-safe checkout/
 //             checkin) that reuses AVFormatContext / AVCodecContext / SwsContext /
 //             64-byte-aligned scratch buffer across frames, skips av_seek_frame on
@@ -55,13 +55,14 @@ public:
     SsotDecodeCache(const SsotDecodeCache &) = delete;
     SsotDecodeCache &operator=(const SsotDecodeCache &) = delete;
 
-    // Decode a clip's native RGBA8888 frame at `sourceSec` with the exact
-    // semantics of TimelineFrameRenderer's decodeClipFrameNative.
+    // Decode a clip's native frame at `sourceSec`. Prefer RGBA64 for sources
+    // above 8 bits per component when requested. Otherwise return RGBA8888.
     QImage decodeFrame(const QString &filePath,
                        double sourceSec,
                        bool usePreviousSourceFrame = false,
                        double sourceInSec = 0.0,
-                       bool strictFlushPts = false);
+                       bool strictFlushPts = false,
+                       bool preferRgba64 = false);
 
     // Enable/disable cache + session pool at runtime. When disabled, decodeFrame
     // falls back to the legacy one-shot open/seek/decode/close path.
@@ -100,6 +101,7 @@ private:
         QString filePath;
         FileFingerprint fp;
         bool swsMatrix = false;
+        bool preferRgba64 = false;
         bool usePreviousSourceFrame = false;
         bool strictFlushPts = false;
         bool exactOnly = false;
@@ -129,7 +131,8 @@ private:
                           bool usePreviousSourceFrame,
                           double sourceInSec,
                           bool strictFlushPts,
-                          QImage &outImage);
+                          QImage &outImage,
+                          bool preferRgba64 = false);
     void insertFrameCache(FrameEntry entry);
     void evictFramesToFitLocked(qint64 neededBytes);
     // Removes the frame at indexIt from m_lruFrames and from indexList (which must be
@@ -148,7 +151,8 @@ private:
                          bool usePreviousSourceFrame,
                          double sourceInSec,
                          bool strictFlushPts,
-                         bool swsMatrix);
+                         bool swsMatrix,
+                         bool preferRgba64 = false);
 
     QImage decodeWithSession(DecoderSession &session,
                              double sourceSec,
@@ -157,7 +161,8 @@ private:
                              bool strictFlushPts,
                              bool swsMatrix,
                              FrameEntry &outCacheEntry,
-                             bool &outCanCache);
+                             bool &outCanCache,
+                             bool preferRgba64 = false);
 
     std::atomic<bool> m_enabled{true};
 
