@@ -10,6 +10,7 @@
 #include <vector>
 
 enum class VideoEffectType;
+struct Transition;
 
 namespace gpupipe {
 
@@ -97,6 +98,10 @@ public:
                           double *gpuMsOut = nullptr, QString *errorOut = nullptr);
     QImage runFullClipChain16(const QImage &src, const GpuClipChainParams &params,
                               double *gpuMsOut = nullptr, QString *errorOut = nullptr);
+
+    // Overlay semantics, including top-left scaling and opaque RGB888 output.
+    QImage applyTransition(const QImage &from, const QImage &to, const Transition &transition,
+                           double progress, double *gpuMsOut = nullptr, QString *errorOut = nullptr);
 
     // Runs premultiplied-aware blend composite in an HLSL compute pass.
     QImage compositeLayers(const QImage &base, const QImage &top,
@@ -189,8 +194,8 @@ private:
     friend QImage tryGpuApplyEffectChain(const QImage &, const std::vector<GpuEffectOp> &, double *);
     // 共有パイプラインでエフェクトを実行する (g_gpuMutex・遮断器・device removed の扱いは
     // tryGpuRunFullClipChain と同じ)。入力の適格性は呼び出し側が先に確かめる。
-    static QImage runSharedEffect(const QImage &src, const std::vector<GpuEffectOp> &ops,
-                                  double *gpuMsOut);
+    friend QImage tryGpuApplyTransition(const QImage &, const QImage &, const Transition &, double, double *);
+    template<class Run> static QImage runSharedEffect(Run run);
     struct Impl;
     std::unique_ptr<Impl> m_impl;
     // Transient の失敗では m_impl を作り直すので、理由は Impl の外に持つ。
@@ -255,6 +260,8 @@ QImage tryGpuApplyGradeAndEffectChain(const QImage &src, const GpuClipChainParam
                                       const std::vector<GpuEffectOp> &ops, double *gpuMsOut = nullptr);
 QImage tryGpuApplyEffectChain(const QImage &src, const std::vector<GpuEffectOp> &ops,
                               double *gpuMsOut = nullptr);
+QImage tryGpuApplyTransition(const QImage &from, const QImage &to, const Transition &transition,
+                             double progress, double *gpuMsOut = nullptr);
 bool isGpuCircuitBroken();
 int gpuConsecutiveFailureCount();
 bool lastGpuCallHadTransientFailure();

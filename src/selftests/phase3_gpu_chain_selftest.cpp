@@ -1,5 +1,5 @@
 // Phase 3 Track B: VRAM 常駐 GPU チェーンと本番耐性の R3 受け入れセルフテスト。
-//   runGpuChainParitySelftest        (--selftest=gpu-chain-parity, 28 gates)
+//   runGpuChainParitySelftest        (--selftest=gpu-chain-parity, 32 gates)
 //     G1: identity チェーンの bit-exact (maxChannelDiff == 0)
 //     G2: 非 identity の Grade / FX で alpha を保持 (alphaDiff == 0)
 //     G3: runFullClipChain vs processGrade -> processFx (maxDiff <= 2, MSE <= 1.0)
@@ -19,6 +19,7 @@
 //     G10-G12: Glow, 3-pass BoxBlur, Mosaic の CPU parity と境界条件。
 //     G13-G16: RGBSplit, FindEdges, LensDistortion and VRAM effect chains.
 //     G17-G20: DirectionalBlur, Emboss, WaveWarp and Ripple CPU parity.
+//     G29-G32: Color/tone, fused spatial chain, transitions and 4K timing.
 //     G23-G28: Keyers, Bulge, Twirl and Vibrance CPU and timeline parity.
 //     G22: Native RGBA64 precision, alpha, RAW parity and 4K timing.
 //     G21: LGG / LUT and effect-chain fusion, alpha carry and device removal.
@@ -40,6 +41,7 @@
 // QApplication が無いときだけ関数内で作る。
 
 #include "../LutImporter.h"
+#include "../Overlay.h"
 #include "../Timeline.h"
 #include "../TimelineFrameRenderer.h"
 #include "../color/CameraRawDevelop.h"
@@ -1788,6 +1790,169 @@ int runGpuChainParitySelftest()
         ok &= !gpu.applyGradeAndEffectChain(src, grade, {{Fx::Bulge, 75, 1}, {Fx::Twirl, -90, 0.8},
                                                        {Fx::Vibrance, -40}}).isNull();
         gate("G28_VibranceCpuParity", ok);
+    }
+
+    using Fx = VideoEffectType;
+    using Op = gpupipe::GpuEffectOp;
+    Op tint{Fx::Tint, 0.42};
+    tint.keyColor = QColor(213, 91, 147);
+    const std::vector<Op> tones{{Fx::Exposure, 0.5}, {Fx::HueSaturation, -37, -20, 7}, tint};
+    auto toEffect = [](const Op &op) {
+        VideoEffect e;
+        e.type = op.type;
+        e.param1 = op.param1;
+        e.param2 = op.param2;
+        e.param3 = op.param3;
+        e.keyColor = op.keyColor;
+        return e;
+    };
+    {
+        bool ok = true;
+        const std::vector<Op> cases{
+            tones[0], {Fx::BrightnessContrast, 12, -34}, tones[1], {Fx::Levels, 23, 211, 1.4},
+            {Fx::BlackWhite, 0.45, 0.72, -0.17}, {Fx::Sepia, 0.8}, {Fx::Grayscale},
+            {Fx::Invert}, {Fx::Posterize, 6.5}, {Fx::Threshold, 127.5}, tint,
+            {Fx::Exposure, -8}, {Fx::BrightnessContrast, -120, 150}, {Fx::Levels, 255, 12, 0},
+            {Fx::HueSaturation, 200, 140, -32}, {Fx::Posterize, 1}, {Fx::Threshold, 128}};
+        for (const auto &op : cases) {
+            const auto cpu = VideoEffectProcessor::applyEffect(src, toEffect(op));
+            QString err;
+            double ms = 0, sharedMs = 0;
+            const auto direct = gpu.applyEffectChain(src, {op}, &ms, &err);
+            const auto shared = gpupipe::tryGpuApplyEffectChain(src, {op}, &sharedMs);
+            const auto d = compareRgba(cpu, direct);
+            std::cout << "  tone=" << int(op.type) << " rgb/alpha=" << d.maxRgb << "/" << d.maxAlpha
+                      << " ms=" << ms << " err=" << err.toStdString() << "\n";
+            ok &= d.maxRgb <= 2 && d.maxAlpha == 0 && direct.format() == cpu.format()
+               && direct == shared && ms > 0 && sharedMs > 0;
+        }
+        for (const auto &op : std::vector<Op>{{Fx::Exposure}, {Fx::BrightnessContrast}, {Fx::HueSaturation},
+                                             {Fx::Levels, 0, 255, 1}, {Fx::Posterize, 256}, {Fx::Tint, -1}})
+            ok &= gpu.applyEffectChain(src, {op}).cacheKey() == src.cacheKey();
+        ok &= declined(gpupipe::tryGpuApplyEffectChain(unsupported, tones));
+        ok &= declined(gpupipe::tryGpuApplyEffectChain(src, {{Fx::Exposure, nanParam}}));
+        gate("G29_ColorToneCpuParity", ok);
+    }
+    {
+        auto ops = tones;
+        ops.push_back({Fx::GaussianBlur, 2});
+        ops.push_back({Fx::Vignette, 0.6, 0.45});
+        ClipInfo clip;
+        clip.isAdjustment = true;
+        clip.outPoint = clip.duration = 2;
+        clip.colorCorrection.gainB = -0.5;
+        for (const auto &op : ops) clip.effects.push_back(toEffect(op));
+        gpupipe::GpuClipChainParams grade;
+        grade.hasGrade = true;
+        grade.grade.gain[2] = 0.5f;
+        qputenv(kPipeEnv, "0");
+        const auto cpu = tlrender::applyClipFxStackFromSource(src, clip, 1);
+        qputenv(kPipeEnv, "1");
+        double ms = 0;
+        const auto fused = gpu.applyGradeAndEffectChain(src, grade, ops, &ms);
+        const auto timeline = tlrender::applyClipFxStackFromSource(src, clip, 1);
+        const auto d = compareRgba(cpu, fused);
+
+        // Shift the red ramp to just below a byte boundary before steep tones.
+        clip.colorCorrection.liftR = 2.0 * (1.0 - 1e-7) / 255.0;
+        clip.colorCorrection.gammaG = 0.2;
+        const auto levels = VideoEffect::createLevels(100, 110, 1.0);
+        const auto contrast = VideoEffect::createBrightnessContrast(0, 100);
+        auto timelineDiff = [&](const QVector<VideoEffect> &effects) {
+            clip.effects = effects;
+            qputenv(kPipeEnv, "0");
+            const auto cpuFrame = tlrender::applyClipFxStackFromSource(src, clip, 1);
+            qputenv(kPipeEnv, "1");
+            const auto gpuFrame = tlrender::applyClipFxStackFromSource(src, clip, 1);
+            return compareRgba(cpuFrame, gpuFrame);
+        };
+        const auto levelsDiff = timelineDiff({levels});
+        const auto contrastDiff = timelineDiff({contrast});
+        const auto stackedDiff = timelineDiff({levels, contrast});
+        const auto meetsParity = [](const ImageDiff &diff) { return diff.maxRgb <= 2 && diff.maxAlpha == 0; };
+        gate("G30_GradeToneSpatialFusion",
+             ms > 0 && meetsParity(d) && fused == timeline
+                 && meetsParity(levelsDiff) && meetsParity(contrastDiff) && meetsParity(stackedDiff),
+             QStringLiteral("gpuMs=%1 rgb=%2 alpha=%3 timeline=%4 levels=%5/%6 contrast=%7/%8 stacked=%9/%10")
+                 .arg(ms).arg(d.maxRgb).arg(d.maxAlpha).arg(compareRgba(cpu, timeline).maxRgb)
+                 .arg(levelsDiff.maxRgb).arg(levelsDiff.maxAlpha)
+                 .arg(contrastDiff.maxRgb).arg(contrastDiff.maxAlpha)
+                 .arg(stackedDiff.maxRgb).arg(stackedDiff.maxAlpha));
+    }
+    using T = TransitionType;
+    Transition clock;
+    clock.type = T::ClockWipe;
+    clock.softness = 0.37;
+    clock.borderWidth = 3.5;
+    clock.borderColor = QColor(231, 45, 79);
+    {
+        bool ok = true;
+        const QImage target = makeTestImage(103, 117).mirrored(true, true);
+        for (T type : {T::CrossDissolve, T::FadeIn, T::FadeOut, T::WipeLeft, T::WipeRight,
+                       T::WipeUp, T::WipeDown, T::BarnDoorHorizontal, T::BarnDoorVertical,
+                       T::BarnDoorHClose, T::BarnDoorVClose, T::IrisRound, T::IrisRoundClose,
+                       T::IrisBox, T::IrisBoxClose, T::ClockWipe, T::ClockWipeCCW}) {
+            for (bool edges : {false, true}) {
+                Transition tr = edges ? clock : Transition{};
+                tr.type = type;
+                for (double p : {0.0, 0.37, 0.5, 1.0}) {
+                    qputenv(kPipeEnv, "0");
+                    const auto cpu = OverlayRenderer::applyTransition(src, target, tr, p);
+                    qputenv(kPipeEnv, "1");
+                    double ms = 0;
+                    QString err;
+                    const auto out = gpu.applyTransition(src, target, tr, p, &ms, &err);
+                    const int before = OverlayRenderer::edgeParamsCallCountForTest();
+                    const auto overlay = OverlayRenderer::applyTransition(src, target, tr, p);
+                    const auto d = compareRgba(cpu, out);
+                    const bool pass = d.maxRgb <= 2 && d.maxAlpha == 0 && ms > 0 && out == overlay
+                        && out.format() == cpu.format() && !gpupipe::gpuConsecutiveFailureCount()
+                        && OverlayRenderer::edgeParamsCallCountForTest() == before + int(edges && supportsEdgeParams(type));
+                    if (!pass)
+                        std::cout << "  transition=" << int(type) << " edges=" << edges << " p=" << p
+                                  << " rgb=" << d.maxRgb << " err=" << err.toStdString() << "\n";
+                    ok &= pass;
+                }
+            }
+        }
+        Transition slide;
+        slide.type = T::SlideLeft;
+        ok &= declined(gpupipe::tryGpuApplyTransition(src, target, slide, 0.5));
+        ok &= declined(gpupipe::tryGpuApplyTransition(src, unsupported, clock, 0.5));
+        qputenv(kPipeEnv, "0");
+        const auto cpu = OverlayRenderer::applyTransition(src, target, clock, 0.4);
+        qputenv(kPipeEnv, "1");
+        gpupipe::injectGpuDeviceRemovedForTest(true);
+        const auto fallback = OverlayRenderer::applyTransition(src, target, clock, 0.4);
+        gpupipe::injectGpuDeviceRemovedForTest(false);
+        ok &= fallback == cpu && gpupipe::gpuConsecutiveFailureCount() == 1;
+        gpupipe::resetGpuCircuitBreakerForTest();
+        gate("G31_TransitionCpuParity", ok);
+    }
+    {
+        const auto a = makeOpaqueCopy(makeTestImage(3840, 2160));
+        const auto b = a.mirrored(true, true);
+        bool ok = true;
+        double transitionMs[3]{}, chainMs[3]{};
+        // Warm the texture pool first, then measure steady-state wall time
+        // including D3D upload and synchronized staging readback.
+        ok &= !gpu.applyTransition(a, b, clock, 0.4).isNull() && !gpu.applyEffectChain(a, tones).isNull();
+        for (int i = 0; i < 3; ++i) {
+            ok &= !gpu.applyTransition(a, b, clock, 0.37, &transitionMs[i]).isNull();
+            ok &= !gpu.applyEffectChain(a, tones, &chainMs[i]).isNull();
+            ok &= transitionMs[i] > 0 && chainMs[i] > 0;
+        }
+        qputenv(kPipeEnv, "0");
+        const auto reference = OverlayRenderer::applyTransition(a, b, clock, 0.37);
+        qputenv(kPipeEnv, "1");
+        const auto d = compareRgba(reference, gpu.applyTransition(a, b, clock, 0.37));
+        ok &= d.maxRgb <= 2 && d.maxAlpha == 0;
+        std::sort(transitionMs, transitionMs+3);
+        std::sort(chainMs, chainMs+3);
+        if (gpu.adapterName().contains(QStringLiteral("5090")))
+            ok &= transitionMs[1] < 50 && chainMs[1] < 50;
+        gate("G32_4KTransitionAndToneTiming", ok, QStringLiteral("median transitionMs=%1 chainMs=%2 rgb=%3")
+             .arg(transitionMs[1]).arg(chainMs[1]).arg(d.maxRgb));
     }
 
     return gate.finish("gpu-chain-parity");

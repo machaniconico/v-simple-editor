@@ -2,12 +2,13 @@
 
 _Audit date: 2026-06-02 (updated 2026-12-19) · 110 features classified · status independently spot-verified against source._
 
-> **2026-12-19 改訂サマリー（Wave 90–95 + PR #103/#104 + Phase 5 反映）**:
+> **2026-12-19 改訂サマリー（Wave 90–95 + PR #103–#108 + Phase 6–9 / 4K HW 出力反映）**:
 > 初回監査（2026-06-02）以降に以下のギャップが解消・昇格済みです:
 > - **REAL / WIRED 昇格**: `audiorestore`（`libavcore::MediaDecoder` 実ファイル I/O + STFT オーバーラップ加算スペクトル減算 + 原子的 WAV 保存）、`loudness`（コンテナデコード対応）、`animexport`（RIFF `VP8X`/`ANIM`/`ANMF` アニメーション WebP + 内蔵 VP8L フォールバック）、`multicam`（`MultiCamDialog` 音声クロス相関同期結線）、`colormatch`（選択クリップへの LUT 自動適用）、`import` / `blender`（画像・メッシュ・EXR 先頭フレームのタイムライン取込結線）。
 > - **設定トグル / UX 案内整備**: `VEDITOR_GPU_COMPOSITE` / `VEDITOR_GPU_SHADER_PIPE` の UI 設定トグル、`WhisperTranscribeDialog` / `SubtitleTranslatorDialog` / 配信系ダイアログ（YouTube / Vimeo / Instagram / CloudRender / Twitch）の外部エンジン・クレデンシャル案内および Vimeo Authenticate 結線。
-> - **GPU FX 拡充（Phase 3–5）**: `GpuShaderPipeline`（D3D11 HLSL Compute Shader）に `GaussianBlur` / `Bloom` / `RadialBlur`（Spin & Zoom）/ `Sharpen` / `Vignette` / `Glow` / `BoxBlur` / `Mosaic` の 8 種を CPU パリティ（8bit 誤差 ≤ 2、`BoxBlur`/`Mosaic` は 0）で実装し `TimelineFrameRenderer` へ結線（`gpu-chain-parity` 12/12 PASS）。
-> - **未解消（外部依存・ライセンス制約）**: クラウド/SNS 配信の外部クレデンシャル必須項目、Dolby Vision RPU（ライセンス対象外）、16-bit HDR オーバーレイデコードプール。
+> - **GPU FX 拡充（Phase 3–9・累計 32 種）& GPU トランジション（17 種）**: `GpuShaderPipeline`（D3D11 HLSL Compute Shader）に空間・歪み・キーヤー・色調系 32 エフェクトと 17 トランジション（フェザー/ボーダー対応）を CPU パリティ（8bit 誤差 ≤ 2）で実装し、`TimelineFrameRenderer` / `OverlayRenderer` へ結線。Grade + 複数 FX の VRAM ゼロコピー融合（`applyGradeAndEffectChain`）により RTX 5090 4K で **263.0 ms → 12.2 ms（21.5x）**、4K トランジション **12.9 ms** を達成（`gpu-chain-parity` 32/32 PASS）。
+> - **16-bit HDR ネイティブパイプライン & 4K HW エクスポート高速化**: `SsotDecodeCache` の 10bit+ ソース向けネイティブ 16-bit RGBA64 デコードプール（`hdr-export16` 11/11 PASS）および `R16G16B16A16_UNORM` 16-bit GPU Grade+FX パイプライン（4K 33.5 ms）を実装。さらに `RenderQueue` のインプレース黒合成 RGBA 直渡しと Media Foundation ハードウェア MFT（`hw_encoding=1`, `NVIDIA H.264 Encoder MFT`）により 4K 60f E2E エクスポートを **19.2 s (3.12 fps) → 3.30 s (18.16 fps / 5.81x)** へ高速化（`--bench=export4k`）。
+> - **未解消（外部依存・ライセンス制約）**: クラウド/SNS 配信の外部クレデンシャル必須項目、Dolby Vision RPU（ライセンス対象外）。
 
 > **Scope & denominator caveat (revision note).** The first pass anchored on the **90 selftest-registered engines** plus their flags, which silently SKIPPED older, pre-"selftest-split-campaign" core subsystems that never got a selftest (transitions, undo/redo, color grading, scopes, markers, etc.). Those are added in **§3.1b**. This is a **feature-level** catalog (110 entries); MainWindow.cpp actually has **~251 `addAction` calls**, so many sub-actions of these features are not separately counted. Treat the percentages as a feature-level estimate, not an action-level census — and read them as a **lower bound on "usable"**, since the items most likely to be missing are WIRED core features.
 
