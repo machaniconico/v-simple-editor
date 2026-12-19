@@ -60,6 +60,7 @@
 #include "TextOverlayBake.h"
 
 #include <QApplication>
+#include <QByteArrayView>
 #include <QColor>
 #include <QDebug>
 #include <QDir>
@@ -376,6 +377,171 @@ int runAnimExportSelftest()
         if (!requireSelftest(cfg.fps > 0 && cfg.width > 0,
                              QStringLiteral("ANIMEXPORT: ExportConfig round-trip failed"),
                              &error))
+            return 1;
+
+        QTemporaryDir temp;
+        if (!requireSelftest(temp.isValid(), QStringLiteral("ANIMEXPORT: temporary directory"), &error))
+            return 1;
+
+        QVector<QImage> frames;
+        for (const QColor &color : {QColor(Qt::red), QColor(Qt::green), QColor(0, 0, 255, 128)}) {
+            QImage frame(64, 64, QImage::Format_ARGB32);
+            frame.fill(color);
+            frames.append(frame);
+        }
+
+        const auto readBytes = [](const QString &path) {
+            QFile file(path);
+            return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray{};
+        };
+        const auto readU24 = [](const char *data) {
+            return qFromLittleEndian<quint16>(data) | (quint32(quint8(data[2])) << 16);
+        };
+        const auto visitChunks = [](QByteArrayView bytes, const auto &visit) {
+            while (!bytes.empty()) {
+                if (bytes.size() < 8)
+                    return false;
+                const quint32 size = qFromLittleEndian<quint32>(bytes.data() + 4);
+                const quint64 paddedSize = quint64(size) + (size & 1);
+                if (paddedSize > quint64(bytes.size() - 8))
+                    return false;
+                if ((size & 1) && bytes[8 + qsizetype(size)] != 0)
+                    return false;
+                if (!visit(bytes.first(4), bytes.sliced(8, size)))
+                    return false;
+                bytes = bytes.sliced(8 + qsizetype(paddedSize));
+            }
+            return true;
+        };
+        const auto validRiff = [](QByteArrayView bytes) {
+            return bytes.size() >= 12 && bytes.first(4) == "RIFF" &&
+                   bytes.sliced(8, 4) == "WEBP" &&
+                   qFromLittleEndian<quint32>(bytes.data() + 4) == bytes.size() - 8;
+        };
+
+        cfg.format = animexport::Format::WebP;
+        cfg.fps = 10;
+        cfg.loop = 2;
+        const QString webpPath = temp.filePath(QStringLiteral("animated.webp"));
+        if (!requireSelftest(animexport::exportFrames(frames, webpPath, cfg),
+                             QStringLiteral("ANIMEXPORT: write animated WebP"), &error))
+            return 1;
+        const QByteArray webp = readBytes(webpPath);
+        int extendedHeaders = 0;
+        int animationHeaders = 0;
+        int animationFrames = 0;
+        const bool validAnimation = validRiff(webp) && visitChunks(QByteArrayView(webp).sliced(12),
+            [&](QByteArrayView tag, QByteArrayView payload) {
+                if (tag == "VP8X") {
+                    ++extendedHeaders;
+                    return payload.size() == 10 && (payload[0] & 0x12) == 0x12 &&
+                           readU24(payload.data() + 4) == 63 && readU24(payload.data() + 7) == 63;
+                }
+                if (tag == "ANIM") {
+                    ++animationHeaders;
+                    return extendedHeaders == 1 && payload.size() == 6 &&
+                           qFromLittleEndian<quint16>(payload.data() + 4) == 2;
+                }
+                if (tag == "ANMF") {
+                    ++animationFrames;
+                    if (animationHeaders != 1 || payload.size() < 16 ||
+                        readU24(payload.data()) != 0 || readU24(payload.data() + 3) != 0 ||
+                        readU24(payload.data() + 6) != 63 || readU24(payload.data() + 9) != 63 ||
+                        readU24(payload.data() + 12) != 100 || payload[15] != 0x03)
+                        return false;
+                    int bitstreams = 0;
+                    const bool validChunks = visitChunks(payload.sliced(16),
+                        [&](QByteArrayView frameTag, QByteArrayView frameData) {
+                            if (frameTag == "VP8 " || frameTag == "VP8L") {
+                                ++bitstreams;
+                                return !frameData.empty();
+                            }
+                            return frameTag == "ALPH" && !frameData.empty();
+                        });
+                    return validChunks && bitstreams == 1;
+                }
+                return false;
+            });
+        if (!requireSelftest(validAnimation && extendedHeaders == 1 && animationHeaders == 1 &&
+                             animationFrames == 3,
+                             QStringLiteral("ANIMEXPORT: WebP canvas, loop and three 100 ms frames"),
+                             &error))
+            return 1;
+
+        const QString stillPath = temp.filePath(QStringLiteral("still.webp"));
+        if (!requireSelftest(animexport::exportFrames({frames.first()}, stillPath, cfg),
+                             QStringLiteral("ANIMEXPORT: write single-frame WebP"), &error))
+            return 1;
+        const QByteArray still = readBytes(stillPath);
+        int stillBitstreams = 0;
+        const bool validStill = validRiff(still) && visitChunks(QByteArrayView(still).sliced(12),
+            [&](QByteArrayView tag, QByteArrayView payload) {
+                if (tag == "VP8X")
+                    return payload.size() == 10 && (payload[0] & 0x02) == 0;
+                if (tag == "VP8 " || tag == "VP8L") {
+                    ++stillBitstreams;
+                    return !payload.empty();
+                }
+                return tag == "ALPH" && !payload.empty();
+            });
+        if (!requireSelftest(validStill && stillBitstreams == 1,
+                             QStringLiteral("ANIMEXPORT: valid still WebP without animation"), &error))
+            return 1;
+
+        if (!requireSelftest(!animexport::exportFrames({}, webpPath, cfg) &&
+                             !animexport::exportFrames({QImage{}}, webpPath, cfg) &&
+                             !animexport::exportFrames(frames, QString{}, cfg) &&
+                             readBytes(webpPath) == webp,
+                             QStringLiteral("ANIMEXPORT: reject empty inputs and preserve output"),
+                             &error))
+            return 1;
+
+        cfg.format = animexport::Format::Gif;
+        // The GIF encoder builds its global palette from the first frame.
+        frames.first().setPixelColor(62, 63, Qt::green);
+        frames.first().setPixelColor(63, 63, Qt::blue);
+        const QString gifPath = temp.filePath(QStringLiteral("animated.gif"));
+        if (!requireSelftest(animexport::exportFrames(frames, gifPath, cfg),
+                             QStringLiteral("ANIMEXPORT: write animated GIF"), &error))
+            return 1;
+        const QByteArray gif = readBytes(gifPath);
+        const auto countGifFrames = [](const QByteArray &bytes) {
+            if (bytes.size() < 13 || !bytes.startsWith("GIF89a"))
+                return -1;
+            const auto tableSize = [](quint8 packed) {
+                return packed & 0x80 ? 3 * (2 << (packed & 7)) : 0;
+            };
+            qsizetype pos = 13 + tableSize(bytes[10]);
+            int count = 0;
+            while (pos < bytes.size()) {
+                const quint8 marker = bytes[pos++];
+                if (marker == 0x3b)
+                    return pos == bytes.size() ? count : -1;
+                if (marker == 0x2c) {
+                    if (bytes.size() - pos < 9)
+                        return -1;
+                    pos += 9 + tableSize(bytes[pos + 8]); // Descriptor and optional local palette.
+                    if (pos >= bytes.size())
+                        return -1;
+                    ++pos; // LZW minimum code size.
+                    ++count;
+                } else if (marker == 0x21 && pos < bytes.size()) {
+                    ++pos; // Extension label.
+                } else {
+                    return -1;
+                }
+                // Both image data and extensions end with a zero-length sub-block.
+                while (pos < bytes.size()) {
+                    const quint8 size = bytes[pos++];
+                    if (size == 0)
+                        break;
+                    pos += size;
+                }
+            }
+            return -1;
+        };
+        if (!requireSelftest(countGifFrames(gif) == 3,
+                             QStringLiteral("ANIMEXPORT: GIF89a has three image blocks"), &error))
             return 1;
     }
 #endif
