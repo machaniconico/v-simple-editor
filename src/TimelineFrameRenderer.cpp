@@ -27,6 +27,7 @@
 #include "ClipGeometry.h"       // G3 — canonical clip-placement SSOT (clipgeom)
 #include "LayerStyle.h"         // Per-clip layer style at the rendered-layer seam
 #include "clipanim/ClipAnim.h"  // S1 — motion/opacity keyframe evaluation
+#include "VideoEffectKeyers.h"
 #include "TrackMatteKey.h"      // RM-1.1 — single shared clip-key formula
 #include "RotoApply.h"          // US-908 — roto stage shared with the preview
 #include "VfxFootageLibrary.h"  // VFX-C source-side black level + intensity
@@ -695,6 +696,7 @@ QImage gradeClipNativeFrame(const QImage &native,
 gpupipe::GpuEffectOp gpuEffectOp(const VideoEffect &effect)
 {
     gpupipe::GpuEffectOp op{effect.type, effect.param1, effect.param2, effect.param3};
+    op.keyColor = effect.keyColor;
     if (effect.type == VideoEffectType::LensDistortion) {
         op.centerX = effectctrl::paramValue(effect, QStringLiteral("centerX"));
         op.centerY = effectctrl::paramValue(effect, QStringLiteral("centerY"));
@@ -748,7 +750,9 @@ QImage tryFusedClipFx(const QImage &native, const ClipInfo &clip, double seconds
     for (const auto &effect : effects) {
         if (!effect.enabled) continue;
         auto op = gpuEffectOp(effect);
-        if (effect.hasActiveEffectMask() || !gpupipe::canGpuApplyEffect(native.size(), op))
+        // A grade can move a byte across a key or skin-hue boundary.
+        if (videoeffect::isKeyer(op.type) || (op.type == VideoEffectType::Vibrance && op.param1 > 0)
+            || effect.hasActiveEffectMask() || !gpupipe::canGpuApplyEffect(native.size(), op))
             return {};
         // Grade preserves input alpha. The fused pipeline also detects
         // translucent native frames before dispatch, as applyClipFxPack does.
@@ -824,9 +828,7 @@ QImage applyClipFxPack(const QImage &graded, const ClipInfo &clip,
     // the alpha it cuts survives the non-geometric effects after it. Geometric
     // effects still restart the carry (unchanged).
     const bool hasKeyer = std::any_of(effects.begin(), effects.end(), [](const VideoEffect &e) {
-        return e.enabled && (e.type == VideoEffectType::ChromaKey
-                             || e.type == VideoEffectType::LumaKey
-                             || e.type == VideoEffectType::ColorKey);
+        return e.enabled && videoeffect::isKeyer(e.type);
     });
     const bool carry = hasKeyer || roto::hasTranslucentPixel(graded) || transparentEdge;
     if (carry)
@@ -847,13 +849,15 @@ QImage applyClipFxPack(const QImage &graded, const ClipInfo &clip,
             auto op = gpuEffectOp(effect);
             if (effect.hasActiveEffectMask() || !gpupipe::canGpuApplyEffect(graded.size(), op))
                 break;
-            // G6: only byte-exact passes may precede a bright extraction.
+            // G6: bright extraction, keying and skin protection have hard thresholds.
             // A one-byte error can put a pixel on the other side of its threshold.
             if (thresholdPending && effect.type != VideoEffectType::RGBSplit
                 && effect.type != VideoEffectType::Blur && effect.type != VideoEffectType::Mosaic)
                 break;
             if ((effect.type == VideoEffectType::Bloom || effect.type == VideoEffectType::Glow)
                 && op.param3 > 0)
+                thresholdPending = true;
+            if (videoeffect::isKeyer(op.type) || (op.type == VideoEffectType::Vibrance && op.param1 > 0))
                 thresholdPending = true;
             op.carryAlpha = carry;
             tail.push_back(op);
@@ -879,7 +883,7 @@ QImage applyClipFxPack(const QImage &graded, const ClipInfo &clip,
             // A CPU prefix can leave two different alpha planes. A later lens
             // needs both unless the suffix begins by restoring or resetting alpha.
             const bool separate = carry && in.cacheKey() != alphaCarrier.cacheKey();
-            // RGBSplit, WaveWarp and Ripple consume raw pixels and reset
+            // Bulge, Twirl and other non-lens movers consume raw pixels and reset
             // the carrier. Only a later lens needs both planes.
             const bool needsCarrier = firstMove != tail.end() && firstMove->type == VideoEffectType::LensDistortion;
             if (!separate || restoreCarried || !needsCarrier) {

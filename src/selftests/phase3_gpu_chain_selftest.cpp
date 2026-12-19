@@ -1,5 +1,5 @@
 // Phase 3 Track B: VRAM 常駐 GPU チェーンと本番耐性の R3 受け入れセルフテスト。
-//   runGpuChainParitySelftest        (--selftest=gpu-chain-parity, 22 gates)
+//   runGpuChainParitySelftest        (--selftest=gpu-chain-parity, 28 gates)
 //     G1: identity チェーンの bit-exact (maxChannelDiff == 0)
 //     G2: 非 identity の Grade / FX で alpha を保持 (alphaDiff == 0)
 //     G3: runFullClipChain vs processGrade -> processFx (maxDiff <= 2, MSE <= 1.0)
@@ -19,6 +19,7 @@
 //     G10-G12: Glow, 3-pass BoxBlur, Mosaic の CPU parity と境界条件。
 //     G13-G16: RGBSplit, FindEdges, LensDistortion and VRAM effect chains.
 //     G17-G20: DirectionalBlur, Emboss, WaveWarp and Ripple CPU parity.
+//     G23-G28: Keyers, Bulge, Twirl and Vibrance CPU and timeline parity.
 //     G22: Native RGBA64 precision, alpha, RAW parity and 4K timing.
 //     G21: LGG / LUT and effect-chain fusion, alpha carry and device removal.
 //   runGpuFallbackRobustnessSelftest (--selftest=gpu-fallback-robustness, 7 gates)
@@ -1639,6 +1640,154 @@ int runGpuChainParitySelftest()
         gate("G22_Rgba64GpuGradeAndFxPrecision16", ok,
              QStringLiteral("minRedLevels=%1 maxRawDiff16=%2 4K RGBA64 Grade+FX=%3 ms")
                  .arg(minLevels).arg(worst).arg(ms, 0, 'f', 2));
+    }
+
+    // Compare the renderer and the explicit VRAM chain independently, so a
+    // renderer fallback cannot conceal a missing pass or a broken carrier.
+    auto carried = [&](const QImage &input, QVector<VideoEffect> effects, int alphaTolerance = 0) {
+        ClipInfo clip;
+        clip.isAdjustment = true;
+        clip.outPoint = clip.duration = 2;
+        clip.effects = effects;
+        std::vector<gpupipe::GpuEffectOp> ops;
+        for (const auto &e : effects) {
+            gpupipe::GpuEffectOp op{e.type, e.param1, e.param2, e.param3};
+            op.keyColor = e.keyColor;
+            op.carryAlpha = true;
+            ops.push_back(op);
+        }
+        qputenv(kPipeEnv, "0");
+        const QImage cpu = tlrender::applyClipFxStackFromSource(input, clip, 1);
+        qputenv(kPipeEnv, "1");
+        const QImage timeline = tlrender::applyClipFxStackFromSource(input, clip, 1);
+        const QImage chain = gpu.applyEffectChain(input, ops);
+        for (const auto &out : {timeline, chain}) {
+            const auto d = compareRgba(cpu, out);
+            if (out.format() != QImage::Format_RGBA8888 || d.maxRgb > 2 || d.maxAlpha > alphaTolerance) {
+                std::cout << "  carry maxRgb=" << d.maxRgb << " alpha=" << d.maxAlpha << "\n";
+                return false;
+            }
+        }
+        return !gpupipe::gpuConsecutiveFailureCount();
+    };
+    const QColor green(10, 245, 20);
+    QImage screen = src.copy();
+    for (int y = 0; y < screen.height(); ++y) {
+        for (int x = 0; x < screen.width() / 2; ++x) {
+            const int spill = (x / 16) * 10;
+            screen.setPixelColor(x, y, QColor(10 + spill, 245, 20, (y % 4) * 85));
+        }
+    }
+    const auto chroma = VideoEffect::createChromaKey(green, 20, 40);
+    const auto vignette = VideoEffect::createVignette(0.6, 0.4);
+    {
+        bool ok = checkEffect("ChromaKey", screen, chroma,
+            [&](double *ms, QString *err) { return gpu.applyChromaKey(screen, green, 20, 40, ms, err); },
+            [&](double *ms) { return gpupipe::tryGpuApplyChromaKey(screen, green, 20, 40, ms); }, 1);
+        for (const auto &input : {screen, makeOpaqueCopy(screen)})
+            ok &= carried(input, {chroma, VideoEffect::createGaussianBlur(2), vignette}, 1);
+        ok &= carried(screen, {chroma, vignette});
+        ok &= carried(screen, {chroma, vignette, VideoEffect::createLensDistortion(0.3)}, 2);
+        ok &= declined(gpupipe::tryGpuApplyChromaKey(src, green, nanParam, 10));
+        ok &= checkFallback(chroma);
+        gate("G23_ChromaKeyCpuParity", ok);
+    }
+    {
+        bool ok = true;
+        for (double soft : {0.0, 0.15, 0.8}) {
+            const auto key = VideoEffect::createLumaKey(0.72, 0.23, soft);
+            ok &= checkEffect("LumaKey", src, key,
+                [&](double *ms, QString *err) { return gpu.applyLumaKey(src, 0.72, 0.23, soft, ms, err); },
+                [&](double *ms) { return gpupipe::tryGpuApplyLumaKey(src, 0.72, 0.23, soft, ms); }, 1);
+            ok &= carried(makeOpaqueCopy(src), {key, VideoEffect::createBlur(2)}, soft == 0 ? 0 : 1);
+        }
+        QImage ramp(256, 1, QImage::Format_ARGB32);
+        for (int x = 0; x < 256; ++x)
+            ramp.setPixel(x, 0, qRgba(x, x, x, 127));
+        ok &= checkEffect("LumaKey hard endpoints", ramp, VideoEffect::createLumaKey(0.2, 0.6, 0),
+            [&](double *ms, QString *err) { return gpu.applyLumaKey(ramp, 0.2, 0.6, 0, ms, err); },
+            [&](double *ms) { return gpupipe::tryGpuApplyLumaKey(ramp, 0.2, 0.6, 0, ms); }, 0);
+        VideoEffectProcessor::setKeyersEnabledForTesting(false);
+        ok &= gpu.applyLumaKey(src, 0, 1, 0).cacheKey() == src.cacheKey();
+        ok &= gpupipe::tryGpuApplyColorKey(src, green, 1, 0).cacheKey() == src.cacheKey();
+        VideoEffectProcessor::setKeyersEnabledForTesting(true);
+        ok &= declined(gpupipe::tryGpuApplyLumaKey(src, 0, 1, infParam));
+        ok &= checkFallback(VideoEffect::createLumaKey());
+        gate("G24_LumaKeyCpuParity", ok);
+    }
+    {
+        bool ok = true;
+        for (double soft : {0.0, 0.12}) {
+            const auto key = VideoEffect::createColorKey(green, 0.06, soft);
+            ok &= checkEffect("ColorKey", screen, key,
+                [&](double *ms, QString *err) { return gpu.applyColorKey(screen, green, 0.06, soft, ms, err); },
+                [&](double *ms) { return gpupipe::tryGpuApplyColorKey(screen, green, 0.06, soft, ms); }, 1);
+            ok &= carried(screen, {key, vignette}, soft == 0 ? 0 : 1);
+        }
+        ok &= declined(gpupipe::tryGpuApplyColorKey(src, green, 0, nanParam));
+        ok &= checkFallback(VideoEffect::createColorKey(green, 0.1, 0.2));
+        gate("G25_ColorKeyCpuParity", ok);
+    }
+    const QImage oddWarp = makeTestImage(129, 97);
+    {
+        bool ok = true;
+        for (const auto &input : {src, oddWarp}) {
+            for (double value : {-120.0, 70.0}) {
+                ok &= checkEffect("Bulge", input, VideoEffect::createBulge(value, 0.9),
+                    [&](double *ms, QString *err) { return gpu.applyBulge(input, value, 0.9, ms, err); },
+                    [&](double *ms) { return gpupipe::tryGpuApplyBulge(input, value, 0.9, ms); }, 0);
+            }
+        }
+        const auto warp = VideoEffect::createBulge(75, 1);
+        ok &= carried(screen, {chroma, warp, vignette});
+        ok &= carried(screen, {chroma, vignette, warp});
+        ok &= gpu.applyBulge(src, 0, 1).cacheKey() == src.cacheKey();
+        ok &= gpupipe::tryGpuApplyBulge(src, 20, 0).cacheKey() == src.cacheKey();
+        ok &= declined(gpupipe::tryGpuApplyBulge(src, nanParam, 1));
+        ok &= checkFallback(warp);
+        gate("G26_BulgeCpuParity", ok);
+    }
+    {
+        bool ok = true;
+        for (const auto &input : {src, oddWarp}) {
+            for (double value : {-135.0, 270.0}) {
+                ok &= checkEffect("Twirl", input, VideoEffect::createTwirl(value, 0.9),
+                    [&](double *ms, QString *err) { return gpu.applyTwirl(input, value, 0.9, ms, err); },
+                    [&](double *ms) { return gpupipe::tryGpuApplyTwirl(input, value, 0.9, ms); }, 0);
+            }
+        }
+        const auto warp = VideoEffect::createTwirl(75, 1);
+        ok &= carried(screen, {chroma, warp, vignette});
+        ok &= carried(screen, {chroma, vignette, warp});
+        ok &= gpu.applyTwirl(src, 0, 1).cacheKey() == src.cacheKey();
+        ok &= gpupipe::tryGpuApplyTwirl(src, 20, 0).cacheKey() == src.cacheKey();
+        ok &= declined(gpupipe::tryGpuApplyTwirl(src, nanParam, 1));
+        ok &= checkFallback(warp);
+        gate("G27_TwirlCpuParity", ok);
+    }
+    {
+        bool ok = true;
+        for (double value : {-120.0, 40.0, 100.0}) {
+            ok &= checkEffect("Vibrance", src, VideoEffect::createVibrance(value),
+                [&](double *ms, QString *err) { return gpu.applyVibrance(src, value, ms, err); },
+                [&](double *ms) { return gpupipe::tryGpuApplyVibrance(src, value, ms); }, 1);
+            ok &= compareRgba(src, gpu.applyVibrance(src, value)).maxAlpha == 0;
+        }
+        const QImage rgb = src.convertToFormat(QImage::Format_RGB888);
+        ok &= gpu.applyVibrance(rgb, 0).cacheKey() == rgb.cacheKey();
+        ok &= gpupipe::tryGpuApplyVibrance(rgb, 0).cacheKey() == rgb.cacheKey();
+        ok &= gpu.applyVibrance(rgb, 50).format() == QImage::Format_ARGB32;
+        ok &= declined(gpupipe::tryGpuApplyVibrance(src, infParam));
+        ok &= checkFallback(VideoEffect::createVibrance(80));
+        gpupipe::GpuClipChainParams grade;
+        grade.hasGrade = true;
+        grade.grade.lift[0] = 0.1f;
+        using Fx = VideoEffectType;
+        for (const auto type : {Fx::LumaKey, Fx::ChromaKey, Fx::ColorKey, Fx::Vibrance})
+            ok &= declined(gpupipe::tryGpuApplyGradeAndEffectChain(src, grade, {{type, 0.5, 0.1}}));
+        ok &= !gpu.applyGradeAndEffectChain(src, grade, {{Fx::Bulge, 75, 1}, {Fx::Twirl, -90, 0.8},
+                                                       {Fx::Vibrance, -40}}).isNull();
+        gate("G28_VibranceCpuParity", ok);
     }
 
     return gate.finish("gpu-chain-parity");

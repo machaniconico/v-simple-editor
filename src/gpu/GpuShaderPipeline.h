@@ -2,6 +2,7 @@
 
 #include "../color/CameraRawDevelop.h"
 
+#include <QColor>
 #include <QImage>
 #include <QString>
 #include <array>
@@ -19,6 +20,7 @@ struct GpuEffectOp {
     double centerX = 0, centerY = 0;
     bool transparentEdge = false;
     bool carryAlpha = false; // Timeline only: maintain a separate alpha carrier.
+    QColor keyColor = QColor(0, 255, 0);
 };
 
 bool canGpuApplyEffect(const QSize &size, const GpuEffectOp &op);
@@ -157,6 +159,18 @@ public:
     QImage applyLensDistortion(const QImage &src, double k1, double k2, double scale, double centerX,
                                double centerY, bool transparentEdge = false, double *gpuMsOut = nullptr,
                                QString *errorOut = nullptr);
+    QImage applyChromaKey(const QImage &src, QColor keyColor, double tolerance, double softness,
+                          double *gpuMsOut = nullptr, QString *errorOut = nullptr);
+    QImage applyLumaKey(const QImage &src, double lower, double upper, double softness,
+                        double *gpuMsOut = nullptr, QString *errorOut = nullptr);
+    QImage applyColorKey(const QImage &src, QColor keyColor, double tolerance, double softness,
+                         double *gpuMsOut = nullptr, QString *errorOut = nullptr);
+    QImage applyBulge(const QImage &src, double amount, double radius,
+                      double *gpuMsOut = nullptr, QString *errorOut = nullptr);
+    QImage applyTwirl(const QImage &src, double angleDegrees, double radius,
+                      double *gpuMsOut = nullptr, QString *errorOut = nullptr);
+    QImage applyVibrance(const QImage &src, double vibrance,
+                         double *gpuMsOut = nullptr, QString *errorOut = nullptr);
     // Timeline semantics: preserve carried alpha and return RGBA8888.
     // Active bright thresholds and legacy fx params decline fusion.
     QImage applyGradeAndEffectChain(const QImage &src, const GpuClipChainParams &gradeChain,
@@ -225,6 +239,18 @@ QImage tryGpuApplyRGBSplit(const QImage &src, double offsetX, double offsetY, do
 QImage tryGpuApplyFindEdges(const QImage &src, double intensity, double *gpuMsOut = nullptr);
 QImage tryGpuApplyLensDistortion(const QImage &src, double k1, double k2, double scale, double centerX,
                                  double centerY, bool transparentEdge = false, double *gpuMsOut = nullptr);
+QImage tryGpuApplyChromaKey(const QImage &src, QColor keyColor, double tolerance, double softness,
+                            double *gpuMsOut = nullptr);
+QImage tryGpuApplyLumaKey(const QImage &src, double lower, double upper, double softness,
+                          double *gpuMsOut = nullptr);
+QImage tryGpuApplyColorKey(const QImage &src, QColor keyColor, double tolerance, double softness,
+                           double *gpuMsOut = nullptr);
+QImage tryGpuApplyBulge(const QImage &src, double amount, double radius,
+                        double *gpuMsOut = nullptr);
+QImage tryGpuApplyTwirl(const QImage &src, double angleDegrees, double radius,
+                        double *gpuMsOut = nullptr);
+QImage tryGpuApplyVibrance(const QImage &src, double vibrance,
+                           double *gpuMsOut = nullptr);
 QImage tryGpuApplyGradeAndEffectChain(const QImage &src, const GpuClipChainParams &gradeChain,
                                       const std::vector<GpuEffectOp> &ops, double *gpuMsOut = nullptr);
 QImage tryGpuApplyEffectChain(const QImage &src, const std::vector<GpuEffectOp> &ops,
