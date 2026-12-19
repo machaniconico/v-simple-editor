@@ -1,4 +1,5 @@
 #include "VideoEffect.h"
+#include "VideoEffectKeyers.h"
 #include "EffectParamSchema.h"
 #include "FractalNoise.h"
 #include "WarpDistortion.h"
@@ -2682,6 +2683,16 @@ double keyerBound(double value, double maximum)
 }
 }
 
+bool videoeffect::keyersEnabledForTest()
+{
+    return keyersEnabledForTesting;
+}
+
+void videoeffect::recordKeyerInvocation()
+{
+    if (keyersCallsForTesting < INT_MAX) ++keyersCallsForTesting;
+}
+
 void VideoEffectProcessor::setKeyersEnabledForTesting(bool enabled)
 {
     keyersEnabledForTesting = enabled;
@@ -2697,7 +2708,7 @@ QImage VideoEffectProcessor::applyLumaKey(const QImage &input, double lower,
                                          double upper, double softness)
 {
     if (!keyersEnabledForTesting || input.isNull()) return input;
-    if (keyersCallsForTesting < 2147483647) ++keyersCallsForTesting;
+    videoeffect::recordKeyerInvocation();
     lower = keyerBound(lower, 1.0);
     upper = keyerBound(upper, 1.0);
     if (lower > upper) std::swap(lower, upper);
@@ -2723,7 +2734,7 @@ QImage VideoEffectProcessor::applyColorKey(const QImage &input, QColor color,
                                           double tolerance, double softness)
 {
     if (!keyersEnabledForTesting || input.isNull()) return input;
-    if (keyersCallsForTesting < 2147483647) ++keyersCallsForTesting;
+    videoeffect::recordKeyerInvocation();
     tolerance = keyerBound(tolerance, 1.0);
     softness = keyerBound(softness, 0.5);
     QImage img = argb32Copy(input);
