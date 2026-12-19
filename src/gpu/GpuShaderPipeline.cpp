@@ -1,5 +1,6 @@
 #include "GpuShaderPipeline.h"
 #include "../LutImporter.h"
+#include "../RotoApply.h"
 #include "../VideoEffect.h"
 
 #include <QCache>
@@ -17,6 +18,7 @@
 #include <cstring>
 #include <filesystem>
 #include <new>
+#include <string>
 
 #ifdef Q_OS_WIN
 #ifndef NOMINMAX
@@ -33,7 +35,8 @@ using Microsoft::WRL::ComPtr;
 namespace gpupipe {
 
 namespace {
-enum SingleEffect { Spin = 0, Zoom = 1, Sharpen = 2, Vignette = 3, BoxBlur = 4, Mosaic = 5, Split = 6, Edges = 7, Lens = 8, Carry = 9 };
+enum SingleEffect { Spin = 0, Zoom = 1, Sharpen = 2, Vignette = 3, BoxBlur = 4, Mosaic = 5, Split = 6, Edges = 7, Lens = 8, Carry = 9,
+                    Directional, Relief, Wave, Ripple };
 }
 
 bool GpuGradeParams::isDefault() const
@@ -60,7 +63,7 @@ struct alignas(16) GradeCB {
     uint32_t width;
     uint32_t height;
     uint32_t rawEnabled;
-    uint32_t lutEnabled;
+    uint32_t gradeFlags; // bit 0: LUT enabled, bit 1: timeline byte quantization
 
     float evGain;
     float wbR;
@@ -109,7 +112,7 @@ cbuffer GradeCB : register(b0) {
     uint width;
     uint height;
     uint rawEnabled;
-    uint lutEnabled;
+    uint gradeFlags;
     float evGain;
     float wbR;
     float wbG;
@@ -213,13 +216,22 @@ void main(uint3 tid : SV_DispatchThreadID) {
     rgb = saturate(rgb * gainV + liftV * (1.0 - rgb));
     rgb = pow(max(rgb, 0.0), 1.0 / gammaV);
 
-    // 3D LUT hardware trilinear interpolation
-    if (lutEnabled != 0 && lutIntensity > 0.0 && lutGridSize >= 2.0) {
+    // Fused timeline LGG truncates to bytes before LUT sampling, just
+    // like applyColorCorrection. Keep the legacy float grade path intact.
+    if ((gradeFlags & 2u) != 0)
+        rgb = floor(saturate(rgb) * 255.0 + 0.0001) / 255.0;
+    if ((gradeFlags & 1u) != 0 && lutIntensity > 0.0 && lutGridSize >= 2.0) {
         float scale = (lutGridSize - 1.0) / lutGridSize;
         float offset = 0.5 / lutGridSize;
         float3 uvw = saturate(rgb) * scale + offset;
         float3 lutRgb = lutTex.SampleLevel(lutSampler, uvw, 0).rgb;
-        rgb = lerp(rgb, lutRgb, saturate(lutIntensity));
+        if ((gradeFlags & 2u) != 0) {
+            // LutImporter quantizes both the mapped color and intensity mix.
+            float3 mapped = floor(saturate(lutRgb) * 255.0);
+            rgb = floor(lerp(round(rgb * 255.0), mapped, saturate(lutIntensity))) / 255.0;
+        } else {
+            rgb = lerp(rgb, lutRgb, saturate(lutIntensity));
+        }
     }
 
     dstTex[tid.xy] = float4(saturate(rgb), px.a);
@@ -362,7 +374,7 @@ struct alignas(16) SingleEffectCB {
 };
 static_assert(sizeof(SingleEffectCB) == 209 * 16);
 
-constexpr const char *kSingleEffectHlsl = R"(
+constexpr const char *kEffectCommonHlsl = R"(
 cbuffer SingleEffectCB : register(b0) {
     int2 sizePx;
     int fxKind;
@@ -410,6 +422,117 @@ float2 pairMul(float2 a, float2 b) {
     return float2(hi, lo);
 }
 
+// The low byte stores a signed displacement biased by 100. At an
+// almost-half tie, adding a large pixel index can round up to exactly .5.
+int displaced(int p, int code) {
+    return p + (code & 255) - 100 + (p >= (code >> 8) ? 1 : 0);
+}
+
+// WaveWarp offsets and Ripple center-axis coordinates, four per register.
+cbuffer WarpCB : register(b1) {
+    int4 warpTable[2048];
+};
+int warpValue(int i) {
+    return warpTable[i >> 2][i & 3];
+}
+)";
+
+constexpr const char *kDirectionalBlurHlsl = R"(
+[numthreads(16,16,1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    int2 p = int2(id.xy);
+    if (any(p >= sizePx)) return;
+    uint4 sums = 0;
+    [loop] for (int i = -steps; i <= steps; ++i) {
+        int4 offsets = rotation[abs(i)];
+        int2 d = i < 0 ? offsets.xy : offsets.zw;
+        int2 q = int2(displaced(p.x, d.x), displaced(p.y, d.y));
+        uint4 rgba = uint4(round(src[clamp(q, int2(0,0), sizePx-1)] * 255));
+        sums += uint4(rgba.rgb * rgba.a, rgba.a);
+    }
+    uint count = uint(2 * steps + 1);
+    uint4 result = 0;
+    if (sums.a > 0) {
+        result.rgb = (sums.rgb + sums.a / 2u) / sums.a;
+        result.a = (sums.a + count / 2u) / count;
+    }
+    dst[p] = float4(result) / 255;
+}
+)";
+
+constexpr const char *kEmbossHlsl = R"(
+[numthreads(16,16,1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    int2 p = int2(id.xy);
+    if (any(p >= sizePx)) return;
+    int2 d = int2(splitOffset);
+    float relief = saturate(128.0/255 + (sampleLuma(p+d) - sampleLuma(p-d)) * amount);
+    float4 c = src[p];
+    dst[p] = float4(lerp(c.rgb, relief.xxx, saturate(amount)), c.a);
+}
+)";
+
+constexpr const char *kWaveWarpHlsl = R"(
+[numthreads(16,16,1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    int2 p = int2(id.xy);
+    if (any(p >= sizePx)) return;
+    int2 q = int2(displaced(p.x, warpValue(p.y)), displaced(p.y, warpValue(p.x)));
+    dst[p] = src[clamp(q, int2(0,0), sizePx-1)];
+}
+)";
+
+constexpr const char *kRippleHlsl = R"(
+// Reduce the angle in high/low precision before evaluating sine. Even a
+// small phase error at 4K can select a completely different nearest texel.
+float2 rippleSine(float2 angle) {
+    float2 pi = float2(3.141592653589793, -8.742277657347586e-8);
+    float turns = round(angle.x / pi.x);
+    float2 x = pairAdd(angle, pairMul(pi, float2(-turns,0)));
+    if ((int(turns) & 1) != 0) x = -x;
+    float2 xx = pairMul(x,x);
+    // sin(x) on [-pi/2, pi/2], retaining residuals near half-pixel ties.
+    float2 f = float2(1.0/355687428096000.0,0);
+    f = pairAdd(float2(-1.0/1307674368000.0,0), pairMul(xx,f));
+    f = pairAdd(float2(1.0/6227020800.0,0), pairMul(xx,f));
+    f = pairAdd(float2(-1.0/39916800.0,-4.41762318e-16), pairMul(xx,f));
+    f = pairAdd(float2(1.0/362880.0,3.79357139e-14), pairMul(xx,f));
+    f = pairAdd(float2(-1.0/5040.0, 2.72559682e-12), pairMul(xx,f));
+    f = pairAdd(float2(1.0/120.0, -4.34617201e-10), pairMul(xx,f));
+    f = pairAdd(float2(-1.0/6.0, 4.96705373e-9), pairMul(xx,f));
+    return pairMul(x, pairAdd(float2(1,0), pairMul(xx,f)));
+}
+int rippleOffset(float v, float2 factor) {
+    float2 d = pairMul(float2(v,0), factor);
+    float base = floor(d.x);
+    return int(base) + (d.x - base == 0.5 ? (d.y >= 0 ? 1 : 0) : (d.x - base > 0.5 ? 1 : 0));
+}
+[numthreads(16,16,1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    int2 p = int2(id.xy);
+    if (any(p >= sizePx)) return;
+    float2 v = float2(p) - centerPx;
+    // Odd dimensions can have exact half ties all along a center axis.
+    if (v.y == 0) { dst[p] = src[int2(warpValue(p.x) & 65535, p.y)]; return; }
+    if (v.x == 0) { dst[p] = src[int2(p.x, warpValue(p.y) >> 16)]; return; }
+    int2 twice = int2(v * 2);
+    int squared = twice.x*twice.x + twice.y*twice.y;
+    float hi = float(squared);
+    float2 d2 = float2(hi, float(squared - int(hi))) * 0.25;
+    float d = sqrt(d2.x);
+    float2 remainder = pairAdd(d2, -pairMul(float2(d,0), float2(d,0)));
+    float2 dist = pairAdd(float2(d,0), float2(remainder.x / (2*d),0));
+    float2 angle = pairAdd(pairMul(dist,lensLinear.xy),lensLinear.zw);
+    float2 shift = pairMul(rippleSine(angle),lensQuartic.xy);
+    float ratio = shift.x / dist.x;
+    remainder = pairAdd(shift, -pairMul(dist, float2(ratio,0)));
+    float2 factor = pairAdd(float2(ratio,0), float2(remainder.x / dist.x,0));
+    int2 q = p + int2(rippleOffset(v.x,factor), rippleOffset(v.y,factor));
+    dst[p] = src[clamp(q, int2(0,0), sizePx-1)];
+}
+)";
+
+constexpr const char *kSingleEffectHlsl = R"(
 bool lensOutside(int2 p) {
     float2 x = pairAdd(float2(p.x, 0), -lensCenter.xy);
     float2 y = pairAdd(float2(p.y, 0), -lensCenter.zw);
@@ -890,8 +1013,12 @@ bool rgbOutput(Fx type)
 bool inactive(const GpuEffectOp &op)
 {
     switch (op.type) {
+    case Fx::DirectionalBlur: return std::round(op.param2) <= 0;
+    case Fx::Emboss: return op.param2 <= 0;
     case Fx::GaussianBlur:
     case Fx::RadialBlur:
+    case Fx::WaveWarp:
+    case Fx::Ripple:
     case Fx::FindEdges: return op.param1 <= 0;
     case Fx::Bloom:
     case Fx::Glow: return op.param3 <= 0;
@@ -916,8 +1043,10 @@ struct PreparedClip {
     bool gradeActive = false;
     bool fxActive = false;
     PreparedLut lut;
+    const std::vector<GpuEffectOp> *effects = nullptr;
+    bool carryAlpha = false;
 
-    bool identity() const { return !gradeActive && !fxActive; }
+    bool identity() const { return !gradeActive && !fxActive && !effects; }
 };
 } // namespace
 
@@ -933,11 +1062,15 @@ bool canGpuApplyEffect(const QSize &size, const GpuEffectOp &op)
     case Fx::Sharpen:
         return size.width() >= 3 && size.height() >= 3 && std::isfinite(float(op.param1));
     case Fx::Vignette: return std::isfinite(float(op.param1)) && std::isfinite(float(op.param2));
+    case Fx::DirectionalBlur:
+    case Fx::Emboss: return std::isfinite(op.param1 * 3.14159265358979323846);
     case Fx::Bloom:
     case Fx::Glow:
     case Fx::RadialBlur:
     case Fx::RGBSplit:
     case Fx::FindEdges:
+    case Fx::WaveWarp:
+    case Fx::Ripple:
     case Fx::LensDistortion: return true;
     default: return false;
     }
@@ -946,7 +1079,7 @@ bool canGpuApplyEffect(const QSize &size, const GpuEffectOp &op)
 struct GpuShaderPipeline::Impl {
     QImage runPrepared(const PreparedClip &clip, double *gpuMsOut, QString *errorOut);
     QImage runEffects(const QImage &src, const std::vector<GpuEffectOp> &ops,
-                      double *gpuMsOut, QString *errorOut);
+                      double *gpuMsOut, QString *errorOut, const PreparedClip *grade = nullptr);
 
     bool initialized = false;
     bool isWarp = false;
@@ -1018,12 +1151,18 @@ struct GpuShaderPipeline::Impl {
     mutable ComPtr<ID3D11ShaderResourceView> cachedFloatBSrv;
     mutable ComPtr<ID3D11UnorderedAccessView> cachedFloatBUav;
 
-    ComPtr<ID3D11ComputeShader> singleEffectCS;
-    ComPtr<ID3D11Buffer> singleEffectCB;
+    ComPtr<ID3D11ComputeShader> singleEffectCS, directionalCS, embossCS, waveCS, rippleCS;
+    ComPtr<ID3D11Buffer> singleEffectCB, warpCB;
+
+    bool compileEffect(const char *body, ComPtr<ID3D11ComputeShader> &shader, QString *errorOut)
+    {
+        return shader || compileComputeShader(device.Get(), (std::string(kEffectCommonHlsl) + body).c_str(),
+                                              shader, errorOut);
+    }
 
     bool createEffectShaders(QString *errorOut)
     {
-        if (!compileComputeShader(device.Get(), kSingleEffectHlsl, singleEffectCS, errorOut)
+        if (!compileEffect(kSingleEffectHlsl, singleEffectCS, errorOut)
             || !compileComputeShader(device.Get(), kGaussHComputeHlsl, gaussHCS, nullptr)
             || !compileComputeShader(device.Get(), kGaussVComputeHlsl, gaussVCS, nullptr)
             || !compileComputeShader(device.Get(), kBloomBrightComputeHlsl, bloomBrightCS, nullptr)
@@ -1231,13 +1370,14 @@ struct GpuShaderPipeline::Impl {
 
     void dispatchGradePass(ID3D11ShaderResourceView *srcSrv,
                            ID3D11UnorderedAccessView *dstUav,
-                           int w, int h, const GpuGradeParams &params) const
+                           int w, int h, const GpuGradeParams &params, bool truncateLgg = false) const
     {
         GradeCB cb{};
         cb.width = static_cast<uint32_t>(w);
         cb.height = static_cast<uint32_t>(h);
         cb.rawEnabled = (params.raw.enabled && !params.raw.isDefault()) ? 1u : 0u;
-        cb.lutEnabled = (lutSrv && lutGridSize >= 2 && params.lutIntensity > 0.0f) ? 1u : 0u;
+        cb.gradeFlags = (lutSrv && lutGridSize >= 2 && params.lutIntensity > 0.0f) ? 1u : 0u;
+        if (truncateLgg) cb.gradeFlags |= 2u;
         const double isoRatio = static_cast<double>(std::max(1, params.raw.iso))
                               / static_cast<double>(std::max(1, params.raw.baseIso));
         cb.evGain = static_cast<float>(std::pow(2.0, std::clamp(params.raw.exposureEv, -5.0, 5.0)) * isoRatio);
@@ -1792,7 +1932,8 @@ PreparedLut prepareLut(const QString &path)
     return result;
 }
 
-PreparedClip prepareClip(const QImage &src, const GpuClipChainParams &params, QString *errorOut)
+PreparedClip prepareClip(const QImage &src, const GpuClipChainParams &params, QString *errorOut,
+                         const std::vector<GpuEffectOp> *effects = nullptr)
 {
     PreparedClip clip;
     if (params.hasGrade) {
@@ -1816,6 +1957,16 @@ PreparedClip prepareClip(const QImage &src, const GpuClipChainParams &params, QS
     // 呼び出し側は有効な src だけを渡すので、null は確保失敗。QImage は投げないのでここで投げる。
     if (clip.rgba.isNull())
         throw std::bad_alloc();
+    // Do the alpha scan outside the shared device lock. Fusion always
+    // starts with one plane because grade preserves the input alpha.
+    if (effects) {
+        clip.effects = effects;
+        clip.carryAlpha = effects->front().carryAlpha || roto::hasTranslucentPixel(clip.rgba)
+            || std::any_of(effects->begin(), effects->end(), [](const auto &op) {
+                return op.type == Fx::LensDistortion
+                    && (op.transparentEdge || VideoEffectProcessor::isTransparentEdgeFillActive());
+            });
+    }
     return clip;
 }
 
@@ -1874,6 +2025,9 @@ QImage GpuShaderPipeline::Impl::runPrepared(const PreparedClip &clip, double *gp
             uploadedLuts.insert(clip.lut.key, new ComPtr<ID3D11ShaderResourceView>(lutSrv));
         }
     }
+
+    if (clip.effects)
+        return runEffects(clip.rgba, *clip.effects, gpuMsOut, errorOut, &clip);
 
     QElapsedTimer timer;
     timer.start();
@@ -2047,6 +2201,28 @@ bool GpuShaderPipeline::Impl::dispatchBloom(const QSize &size, ID3D11ShaderResou
 }
 
 namespace {
+// For nonnegative sample coordinates, std::round(p + delta) is p plus
+// floor(delta) or its successor. Just below a half tie the addition itself
+// can round to the tie once p is large enough. Store that transition too.
+// Negative sample coordinates clamp to zero regardless of the tie direction.
+int packedOffset(double delta)
+{
+    const int base = int(std::floor(delta));
+    int lo = std::max(0, -base), hi = 8192;
+    if (delta - base >= 0.5)
+        hi = lo;
+    else if (std::round(8191 + delta) == 8191 + base)
+        lo = hi;
+    while (lo < hi) {
+        const int mid = (lo + hi) / 2;
+        if (std::round(mid + delta) > mid + base)
+            hi = mid;
+        else
+            lo = mid + 1;
+    }
+    return (lo << 8) | (base + 100);
+}
+
 // Zoom is separable. Compute only (w+h)*(steps+1) coordinates in double,
 // preserving std::round at half pixels even for fractional amounts.
 QImage zoomCoordinates(int w, int h, int steps, double amount)
@@ -2108,7 +2284,32 @@ bool GpuShaderPipeline::Impl::dispatchSingle(const QSize &size, ID3D11ShaderReso
     double amount = op.param1;
     const double radius = op.type == Fx::Vignette ? op.param2 : 0;
     SingleEffect effect;
+    auto *shader = singleEffectCS.Get();
     switch (op.type) {
+    case Fx::DirectionalBlur:
+        if (!compileEffect(kDirectionalBlurHlsl, directionalCS, errorOut)) return false;
+        shader = directionalCS.Get();
+        effect = Directional;
+        amount = std::min(op.param2, 100.0);
+        break;
+    case Fx::Emboss:
+        if (!compileEffect(kEmbossHlsl, embossCS, errorOut)) return false;
+        shader = embossCS.Get();
+        effect = Relief;
+        amount = std::min(op.param2, 5.0);
+        break;
+    case Fx::WaveWarp:
+        if (!compileEffect(kWaveWarpHlsl, waveCS, errorOut)) return false;
+        shader = waveCS.Get();
+        effect = Wave;
+        amount = std::min(amount, 100.0);
+        break;
+    case Fx::Ripple:
+        if (!compileEffect(kRippleHlsl, rippleCS, errorOut)) return false;
+        shader = rippleCS.Get();
+        effect = Ripple;
+        amount = std::min(amount, 100.0);
+        break;
     case Fx::Blur: effect = BoxBlur; amount = std::max(amount, 1.0); break;
     case Fx::Mosaic: effect = Mosaic; amount = std::max(amount, 2.0); break;
     case Fx::Sharpen: effect = Sharpen; break;
@@ -2132,7 +2333,68 @@ bool GpuShaderPipeline::Impl::dispatchSingle(const QSize &size, ID3D11ShaderReso
     // Preserve the radius < 1 test even when the double rounds up to 1.0f.
     cb.radius = radius < 1.0 ? std::min(float(radius), std::nextafter(1.0f, 0.0f)) : 1.0f;
     cb.invFalloff = radius < 1.0 ? float(1.0 / (1.0 - radius)) : 0.0f;
-    if (effect == Split) {
+    constexpr double pi = 3.14159265358979323846;
+    ComPtr<ID3D11Texture2D> tableTex;
+    ComPtr<ID3D11ShaderResourceView> tableSrv;
+    auto storePair = [](float *pair, double value) {
+        pair[0] = float(value);
+        pair[1] = float(value - pair[0]);
+    };
+    if (effect == Directional || effect == Relief) {
+        const double angle = op.param1 * pi / 180.0;
+        const double dx = std::cos(angle), dy = std::sin(angle);
+        if (effect == Relief) {
+            cb.dx = float(std::round(dx));
+            cb.dy = float(std::round(dy));
+        } else {
+            cb.steps = int(std::round(amount));
+            for (int i = 0; i <= cb.steps; ++i) {
+                int *d = cb.rotation[i];
+                d[0] = packedOffset(-dx * i);
+                d[1] = packedOffset(-dy * i);
+                d[2] = packedOffset(dx * i);
+                d[3] = packedOffset(dy * i);
+            }
+        }
+    } else if (effect == Wave || effect == Ripple) {
+        const double frequency = 2 * pi / std::clamp(op.param2, 1.0, 500.0);
+        const double phase = std::clamp(op.param3, 0.0, 360.0) * pi / 180.0;
+        // Keep the separable coordinates in a reusable constant buffer,
+        // avoiding a second image texture allocation/upload per frame.
+        using WarpTable = std::array<int, 8192>;
+        if (!warpCB) {
+            D3D11_BUFFER_DESC desc{};
+            desc.ByteWidth = sizeof(WarpTable);
+            desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+            if (FAILED(device->CreateBuffer(&desc, nullptr, warpCB.GetAddressOf()))) {
+                if (errorOut) *errorOut = QStringLiteral("GPU warp buffer allocation failed");
+                return false;
+            }
+        }
+        if (effect == Wave || (w & 1) || (h & 1)) {
+            WarpTable table{};
+            auto axisSample = [&](int i, int length) {
+                const double v = i - (length - 1) * 0.5;
+                if (v == 0 || i >= length) return i;
+                const double shift = std::sin(std::abs(v) * frequency + phase) * amount;
+                return std::clamp(int(std::round(i + (v < 0 ? -shift : shift))), 0, length - 1);
+            };
+            for (int i = 0; i < std::max(w, h); ++i) {
+                if (effect == Wave)
+                    table[i] = packedOffset(std::sin(i * frequency + phase) * amount);
+                else
+                    table[i] = axisSample(i, w) | (axisSample(i, h) << 16);
+            }
+            context->UpdateSubresource(warpCB.Get(), 0, nullptr, table.data(), 0, 0);
+        }
+        if (effect == Ripple) {
+            cb.cx = (w - 1) * 0.5f;
+            cb.cy = (h - 1) * 0.5f;
+            storePair(cb.lensLinear, frequency);
+            storePair(cb.lensLinear + 2, phase);
+            storePair(cb.lensQuartic, amount);
+        }
+    } else if (effect == Split) {
         cb.dx = float(std::clamp(std::round(op.param1), -50.0, 50.0));
         cb.dy = float(std::clamp(std::round(op.param2), -50.0, 50.0));
     } else if (effect == Lens) {
@@ -2151,10 +2413,6 @@ bool GpuShaderPipeline::Impl::dispatchSingle(const QSize &size, ID3D11ShaderReso
         cb.scale = float(scale);
         // Re-express the displacement as (p - center) * (c0 + c1*d + c2*d*d)
         // with squared pixel distance d. This avoids division in lensOutside.
-        auto storePair = [](float *pair, double value) {
-            pair[0] = float(value);
-            pair[1] = float(value - pair[0]);
-        };
         storePair(cb.lensCenter, cx);
         storePair(cb.lensCenter + 2, cy);
         storePair(cb.lensLinear, 1.0 / scale - 1.0);
@@ -2165,8 +2423,6 @@ bool GpuShaderPipeline::Impl::dispatchSingle(const QSize &size, ID3D11ShaderReso
         cb.horizontal = repairSpin;
     }
     const double arc = effect == Spin ? amount * 3.14159265358979323846 / 180.0 : 0.0;
-    ComPtr<ID3D11Texture2D> tableTex;
-    ComPtr<ID3D11ShaderResourceView> tableSrv;
     if (effect == Spin || effect == Zoom) {
         cb.steps = std::clamp(int(std::ceil(amount)), 1, 50);
         if (effect == Zoom) {
@@ -2196,9 +2452,10 @@ bool GpuShaderPipeline::Impl::dispatchSingle(const QSize &size, ID3D11ShaderReso
     auto dispatch = [&](ID3D11ShaderResourceView *source, ID3D11UnorderedAccessView *target,
                         int width, int height) {
         context->UpdateSubresource(singleEffectCB.Get(), 0, nullptr, &cb, 0, 0);
-        ID3D11Buffer *cbs[] = {singleEffectCB.Get()};
+        ID3D11Buffer *cbs[] = {singleEffectCB.Get(), warpCB.Get()};
         ID3D11ShaderResourceView *srvs[] = {source, tableSrv.Get()};
-        dispatchEffectPass(singleEffectCS.Get(), cbs, 1, srvs, 2, target, width, height);
+        const UINT cbCount = effect == Wave || effect == Ripple ? 2u : 1u;
+        dispatchEffectPass(shader, cbs, cbCount, srvs, 2, target, width, height);
     };
     if (effect == BoxBlur) {
         // Each H/V pass stores the truncated byte average in RGBA8 UNORM.
@@ -2217,40 +2474,47 @@ bool GpuShaderPipeline::Impl::dispatchSingle(const QSize &size, ID3D11ShaderReso
 #endif
 
 QImage GpuShaderPipeline::Impl::runEffects(const QImage &src, const std::vector<GpuEffectOp> &ops,
-                                           double *gpuMsOut, QString *errorOut)
+                                           double *gpuMsOut, QString *errorOut, const PreparedClip *grade)
 {
 #ifdef Q_OS_WIN
     QElapsedTimer timer;
     timer.start();
     const QSize size = src.size();
     const int w = size.width(), h = size.height();
-    const QImage rgba = src.convertToFormat(QImage::Format_RGBA8888);
-    const bool multi = ops.size() > 1;
+    const QImage rgba = grade ? grade->rgba : src.convertToFormat(QImage::Format_RGBA8888);
+    const bool multi = grade || ops.size() > 1;
+    const bool carry = grade ? grade->carryAlpha : multi && ops.front().carryAlpha;
     if (rgba.isNull() || !ensureGradeTextures(rgba)
         || ((multi || ops.front().type == Fx::Blur) && !ensureAuxTextures(size))) {
         if (errorOut) *errorOut = QStringLiteral("Failed to allocate GPU effect textures");
         return {};
     }
     Surface current{cachedSrcTex.Get(), cachedSrcSrv.Get(), nullptr};
-    Surface carrier = current;
+
     const Surface dst{cachedDstTex.Get(), cachedDstSrv.Get(), cachedDstUav.Get()};
     const Surface mid{cachedMidHTex.Get(), cachedMidHSrv.Get(), cachedMidHUav.Get()};
     const Surface ping{cachedTopTex.Get(), cachedTopSrv.Get(), cachedTopUav.Get()};
     const Surface pong{cachedBlurTex.Get(), cachedBlurSrv.Get(), cachedBlurUav.Get()};
+    if (grade && grade->gradeActive) {
+        dispatchGradePass(current.srv, ping.uav, w, h, grade->grade, true);
+        current = ping;
+    }
+    Surface carrier = current;
     QImage::Format format = src.format();
     for (const auto &op : ops) {
         if (inactive(op)) {
             // A bypassed lens still receives the restored carrier in the renderer.
-            if (multi && op.carryAlpha && op.type == Fx::LensDistortion)
+            if (carry && op.type == Fx::LensDistortion)
                 current = carrier;
-            if (!multi || !op.carryAlpha || op.type != Fx::RGBSplit)
-                continue;
+            if (carry && roto::effectMovesPixels(op.type))
+                carrier = current;
+            continue;
         }
         const Surface target = !multi ? dst : current.tex == ping.tex ? pong : ping;
         // BoxBlur can borrow the idle carrier texture for its horizontal pass.
         const Surface scratch = carrier.tex == mid.tex ? dst : mid;
         const bool lens = op.type == Fx::LensDistortion;
-        auto *input = lens && op.carryAlpha ? carrier.srv : current.srv;
+        auto *input = lens && carry ? carrier.srv : current.srv;
         if (op.type == Fx::GaussianBlur) {
             if (!dispatchGaussian(size, input, target.uav, std::min(op.param1, 50.0), errorOut))
                 return {};
@@ -2262,7 +2526,12 @@ QImage GpuShaderPipeline::Impl::runEffects(const QImage &src, const std::vector<
         }
         current = target;
         format = rgbOutput(op.type) ? QImage::Format_RGB888 : QImage::Format_ARGB32;
-        if (multi && op.carryAlpha) {
+        if (carry) {
+            format = QImage::Format_RGBA8888;
+            if (roto::effectMovesPixels(op.type)) {
+                carrier = current;
+                continue;
+            }
             // Keep the raw result for the next effect. Only Lens and the final
             // renderer output consume the separately clamped alpha.
             SingleEffectCB cb{};
@@ -2271,14 +2540,13 @@ QImage GpuShaderPipeline::Impl::runEffects(const QImage &src, const std::vector<
             cb.effect = Carry;
             context->UpdateSubresource(singleEffectCB.Get(), 0, nullptr, &cb, 0, 0);
             ID3D11Buffer *cbs[] = {singleEffectCB.Get()};
-            const bool moves = lens || op.type == Fx::RGBSplit;
-            ID3D11ShaderResourceView *srvs[] = {current.srv, moves ? current.srv : carrier.srv};
+            ID3D11ShaderResourceView *srvs[] = {current.srv, carrier.srv};
             dispatchEffectPass(singleEffectCS.Get(), cbs, 1, srvs, 2, scratch.uav, w, h);
             carrier = scratch;
-            format = QImage::Format_RGBA8888;
         }
     }
-    const Surface result = multi && ops.back().carryAlpha ? carrier : current;
+    const Surface result = carry ? carrier : current;
+    if (grade) format = QImage::Format_RGBA8888;
     QImage out = readbackTexture2D(result.tex, w, h).convertToFormat(format);
     if (out.isNull() && errorOut) *errorOut = QStringLiteral("GPU effect readback failed");
     if (!multi && ops.front().type == Fx::RadialBlur && std::trunc(ops.front().param2) != 1 && !out.isNull()) {
@@ -2288,7 +2556,7 @@ QImage GpuShaderPipeline::Impl::runEffects(const QImage &src, const std::vector<
     if (gpuMsOut) *gpuMsOut = double(timer.nsecsElapsed()) / 1e6;
     return out;
 #else
-    Q_UNUSED(src); Q_UNUSED(ops); Q_UNUSED(gpuMsOut); Q_UNUSED(errorOut);
+    Q_UNUSED(grade); Q_UNUSED(src); Q_UNUSED(ops); Q_UNUSED(gpuMsOut); Q_UNUSED(errorOut);
     return {};
 #endif
 }
@@ -2307,6 +2575,24 @@ bool validateEffects(const QImage &src, const std::vector<GpuEffectOp> &ops, boo
     return true;
 }
 
+bool validFusion(const QImage &src, const GpuClipChainParams &params, const std::vector<GpuEffectOp> &ops)
+{
+    bool active;
+    const auto &grade = params.grade;
+    if (!params.hasGrade || params.hasFx || !grade.raw.isDefault()
+        || !std::isfinite(grade.lutIntensity) || (grade.lutIntensity > 0 && params.lutCubePath.isEmpty())
+        || !validateEffects(src, ops, active) || !active)
+        return false;
+    for (int i = 0; i < 3; ++i)
+        if (!std::isfinite(grade.lift[i]) || !std::isfinite(grade.gamma[i]) || !std::isfinite(grade.gain[i]))
+            return false;
+    // G6: even an exact intervening effect can propagate a one-byte grade
+    // difference to a bright extraction. Leave that boundary on the CPU.
+    return std::none_of(ops.begin(), ops.end(), [](const auto &op) {
+        return (op.type == Fx::Bloom || op.type == Fx::Glow) && !inactive(op);
+    });
+}
+
 void recordLenses(const std::vector<GpuEffectOp> &ops)
 {
     for (const auto &op : ops)
@@ -2314,6 +2600,27 @@ void recordLenses(const std::vector<GpuEffectOp> &ops)
             VideoEffectProcessor::recordLensDistortionInvocation();
 }
 } // namespace
+
+QImage GpuShaderPipeline::applyGradeAndEffectChain(const QImage &src, const GpuClipChainParams &params,
+                                                   const std::vector<GpuEffectOp> &ops,
+                                                   double *gpuMsOut, QString *errorOut)
+{
+    if (gpuMsOut) *gpuMsOut = 0;
+    if (!isInitialized() || !validFusion(src, params, ops)) {
+        if (errorOut) *errorOut = QStringLiteral("GPU grade/effect fusion unavailable or unsupported");
+        return {};
+    }
+    try {
+        const PreparedClip clip = prepareClip(src, params, errorOut, &ops);
+        if (clip.rgba.isNull()) return {};
+        const QImage out = m_impl->runPrepared(clip, gpuMsOut, errorOut);
+        if (!out.isNull()) recordLenses(ops);
+        return out;
+    } catch (const std::bad_alloc &) {
+        if (errorOut) *errorOut = QStringLiteral("GPU grade/effect allocation failed");
+        return {};
+    }
+}
 
 QImage GpuShaderPipeline::applyEffectChain(const QImage &src, const std::vector<GpuEffectOp> &ops,
                                            double *gpuMsOut, QString *errorOut)
@@ -2382,6 +2689,30 @@ QImage GpuShaderPipeline::applyVignette(const QImage &src, double intensity, dou
     return applyEffectChain(src, {{Fx::Vignette, intensity, radius}}, gpuMsOut, errorOut);
 }
 
+QImage GpuShaderPipeline::applyDirectionalBlur(const QImage &src, double angleDegrees, double lengthPx,
+                                               double *gpuMsOut, QString *errorOut)
+{
+    return applyEffectChain(src, {{Fx::DirectionalBlur, angleDegrees, lengthPx}}, gpuMsOut, errorOut);
+}
+
+QImage GpuShaderPipeline::applyEmboss(const QImage &src, double angleDegrees, double amount,
+                                      double *gpuMsOut, QString *errorOut)
+{
+    return applyEffectChain(src, {{Fx::Emboss, angleDegrees, amount}}, gpuMsOut, errorOut);
+}
+
+QImage GpuShaderPipeline::applyWaveWarp(const QImage &src, double amplitude, double wavelength, double phase,
+                                        double *gpuMsOut, QString *errorOut)
+{
+    return applyEffectChain(src, {{Fx::WaveWarp, amplitude, wavelength, phase}}, gpuMsOut, errorOut);
+}
+
+QImage GpuShaderPipeline::applyRipple(const QImage &src, double amplitude, double wavelength, double phase,
+                                      double *gpuMsOut, QString *errorOut)
+{
+    return applyEffectChain(src, {{Fx::Ripple, amplitude, wavelength, phase}}, gpuMsOut, errorOut);
+}
+
 QImage GpuShaderPipeline::applyRGBSplit(const QImage &src, double offsetX, double offsetY, double *gpuMsOut,
                                         QString *errorOut)
 {
@@ -2430,8 +2761,22 @@ void setAllowWarpInProductionForTest(bool allow)
 
 QImage tryGpuRunFullClipChain(const QImage &src, const GpuClipChainParams &params, double *gpuMsOut)
 {
+    return GpuShaderPipeline::runSharedClip(src, params, nullptr, gpuMsOut);
+}
+
+QImage tryGpuApplyGradeAndEffectChain(const QImage &src, const GpuClipChainParams &params,
+                                      const std::vector<GpuEffectOp> &ops, double *gpuMsOut)
+{
+    return GpuShaderPipeline::runSharedClip(src, params, &ops, gpuMsOut);
+}
+
+QImage GpuShaderPipeline::runSharedClip(const QImage &src, const GpuClipChainParams &params,
+                                        const std::vector<GpuEffectOp> *ops, double *gpuMsOut)
+{
     g_lastCallTransientFailure = false;
     if (gpuMsOut) *gpuMsOut = 0.0;
+    if (ops && (!gpuShaderPipeEnabled() || !validFusion(src, params, *ops)))
+        return {};
     if ((params.hasGrade && !std::isfinite(params.grade.lutIntensity))
         || (params.hasFx && (!std::isfinite(params.fx.blurRadius) || !std::isfinite(params.fx.sharpenAmount)
             || !std::isfinite(params.fx.vignetteStrength) || !std::isfinite(params.fx.vignetteRadius))))
@@ -2445,7 +2790,7 @@ QImage tryGpuRunFullClipChain(const QImage &src, const GpuClipChainParams &param
     // 一過性の失敗として遮断器に数える。
     PreparedClip clip;
     try {
-        clip = prepareClip(src, params, nullptr);
+        clip = prepareClip(src, params, nullptr, ops);
     } catch (const std::bad_alloc &) {
         g_lastCallTransientFailure = true;
         QMutexLocker lock(&g_gpuMutex);
@@ -2494,6 +2839,7 @@ QImage tryGpuRunFullClipChain(const QImage &src, const GpuClipChainParams &param
     g_consecutiveFailures = 0;
     if (clip.lut.gridSize)
         g_lastLutPath = params.lutCubePath;
+    if (ops) recordLenses(*ops);
     return out;
 }
 
@@ -2625,6 +2971,30 @@ QImage tryGpuApplySharpen(const QImage &src, double amount, double *gpuMsOut)
 QImage tryGpuApplyVignette(const QImage &src, double intensity, double radius, double *gpuMsOut)
 {
     return tryGpuApplyEffectChain(src, {{Fx::Vignette, intensity, radius}}, gpuMsOut);
+}
+
+QImage tryGpuApplyDirectionalBlur(const QImage &src, double angleDegrees, double lengthPx,
+                                  double *gpuMsOut)
+{
+    return tryGpuApplyEffectChain(src, {{Fx::DirectionalBlur, angleDegrees, lengthPx}}, gpuMsOut);
+}
+
+QImage tryGpuApplyEmboss(const QImage &src, double angleDegrees, double amount,
+                         double *gpuMsOut)
+{
+    return tryGpuApplyEffectChain(src, {{Fx::Emboss, angleDegrees, amount}}, gpuMsOut);
+}
+
+QImage tryGpuApplyWaveWarp(const QImage &src, double amplitude, double wavelength, double phase,
+                           double *gpuMsOut)
+{
+    return tryGpuApplyEffectChain(src, {{Fx::WaveWarp, amplitude, wavelength, phase}}, gpuMsOut);
+}
+
+QImage tryGpuApplyRipple(const QImage &src, double amplitude, double wavelength, double phase,
+                         double *gpuMsOut)
+{
+    return tryGpuApplyEffectChain(src, {{Fx::Ripple, amplitude, wavelength, phase}}, gpuMsOut);
 }
 
 QImage tryGpuApplyRGBSplit(const QImage &src, double offsetX, double offsetY, double *gpuMsOut)

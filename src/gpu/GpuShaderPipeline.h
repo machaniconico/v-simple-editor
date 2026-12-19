@@ -135,6 +135,14 @@ public:
                         double *gpuMsOut = nullptr, QString *errorOut = nullptr);
 
     // ARGB32 effects. A chain returns the last active effect's format.
+    QImage applyDirectionalBlur(const QImage &src, double angleDegrees, double lengthPx,
+                                double *gpuMsOut = nullptr, QString *errorOut = nullptr);
+    QImage applyEmboss(const QImage &src, double angleDegrees, double amount,
+                       double *gpuMsOut = nullptr, QString *errorOut = nullptr);
+    QImage applyWaveWarp(const QImage &src, double amplitude, double wavelength, double phase,
+                         double *gpuMsOut = nullptr, QString *errorOut = nullptr);
+    QImage applyRipple(const QImage &src, double amplitude, double wavelength, double phase,
+                       double *gpuMsOut = nullptr, QString *errorOut = nullptr);
     QImage applyRGBSplit(const QImage &src, double offsetX, double offsetY, double *gpuMsOut = nullptr,
                          QString *errorOut = nullptr);
     QImage applyFindEdges(const QImage &src, double intensity, double *gpuMsOut = nullptr,
@@ -142,11 +150,20 @@ public:
     QImage applyLensDistortion(const QImage &src, double k1, double k2, double scale, double centerX,
                                double centerY, bool transparentEdge = false, double *gpuMsOut = nullptr,
                                QString *errorOut = nullptr);
+    // Timeline semantics: preserve carried alpha and return RGBA8888.
+    // Active bright thresholds and legacy fx params decline fusion.
+    QImage applyGradeAndEffectChain(const QImage &src, const GpuClipChainParams &gradeChain,
+                                    const std::vector<GpuEffectOp> &ops,
+                                    double *gpuMsOut = nullptr, QString *errorOut = nullptr);
     QImage applyEffectChain(const QImage &src, const std::vector<GpuEffectOp> &ops,
                             double *gpuMsOut = nullptr, QString *errorOut = nullptr);
 
 private:
+    static QImage runSharedClip(const QImage &, const GpuClipChainParams &,
+                                const std::vector<GpuEffectOp> *, double *);
     friend QImage tryGpuRunFullClipChain(const QImage &, const GpuClipChainParams &, double *);
+    friend QImage tryGpuApplyGradeAndEffectChain(const QImage &, const GpuClipChainParams &,
+                                                 const std::vector<GpuEffectOp> &, double *);
     friend QImage tryGpuApplyEffectChain(const QImage &, const std::vector<GpuEffectOp> &, double *);
     // 共有パイプラインでエフェクトを実行する (g_gpuMutex・遮断器・device removed の扱いは
     // tryGpuRunFullClipChain と同じ)。入力の適格性は呼び出し側が先に確かめる。
@@ -186,10 +203,20 @@ QImage tryGpuApplyMosaic(const QImage &src, double blockSize, double *gpuMsOut =
 QImage tryGpuApplyRadialBlur(const QImage &src, double amount, int mode, double *gpuMsOut = nullptr);
 QImage tryGpuApplySharpen(const QImage &src, double amount, double *gpuMsOut = nullptr);
 QImage tryGpuApplyVignette(const QImage &src, double intensity, double radius, double *gpuMsOut = nullptr);
+QImage tryGpuApplyDirectionalBlur(const QImage &src, double angleDegrees, double lengthPx,
+                                  double *gpuMsOut = nullptr);
+QImage tryGpuApplyEmboss(const QImage &src, double angleDegrees, double amount,
+                         double *gpuMsOut = nullptr);
+QImage tryGpuApplyWaveWarp(const QImage &src, double amplitude, double wavelength, double phase,
+                           double *gpuMsOut = nullptr);
+QImage tryGpuApplyRipple(const QImage &src, double amplitude, double wavelength, double phase,
+                         double *gpuMsOut = nullptr);
 QImage tryGpuApplyRGBSplit(const QImage &src, double offsetX, double offsetY, double *gpuMsOut = nullptr);
 QImage tryGpuApplyFindEdges(const QImage &src, double intensity, double *gpuMsOut = nullptr);
 QImage tryGpuApplyLensDistortion(const QImage &src, double k1, double k2, double scale, double centerX,
                                  double centerY, bool transparentEdge = false, double *gpuMsOut = nullptr);
+QImage tryGpuApplyGradeAndEffectChain(const QImage &src, const GpuClipChainParams &gradeChain,
+                                      const std::vector<GpuEffectOp> &ops, double *gpuMsOut = nullptr);
 QImage tryGpuApplyEffectChain(const QImage &src, const std::vector<GpuEffectOp> &ops,
                               double *gpuMsOut = nullptr);
 bool isGpuCircuitBroken();

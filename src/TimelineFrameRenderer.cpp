@@ -500,34 +500,19 @@ void recordTransientGpuFallback()
 // で、GPU シェーダ (GpuShaderPipeline.cpp) は v' = clamp01(v * gainV + liftV * (1 - v))^(1/gammaV)。
 // gammaV = g, gainV = G^g * (1 + l), liftV = G^g * l と置くと線形部が G^g * (v + l) になり、
 // pow は単調なので clamp と順序を入れ替えられ、実数演算では両者が一致する (違うのは 8bit の丸めだけ)。
-// FX (Blur / Sharpen / Vignette) は GPU のカーネルが CPU の applyGaussianBlur / applySharpen /
-// applyVignette と別の式なので載せない (FX は従来どおり applyClipFxPack が CPU で処理する)。
-// RAW が非既定、LGG / offset 以外の色補正項目、gamma が GPU の下限 0.05 未満、LUT 強度が
-// (1e-4, 1] の外、GPU が null を返した場合は null を返し、呼び出し側は従来の経路に落ちる。
-// GPU が null を返し、かつ一過性の GPU 失敗 (失敗回数の増加か遮断器の閉→開) だった場合だけ
-// gpuFallbackOccurred を立ててフレームをキャッシュ不可にする。パラメータ拒否・遮断器が既に開いている・
-// RGBA64 / 8192px 超・LUT 読込失敗・ハードウェア D3D デバイスなしは決定的なので立てない。
-QImage tryGpuFullClipChainStage(const QImage &native, const ClipInfo &clip,
-                                const ColorCorrection &cc)
+bool buildGpuGrade(const ClipInfo &clip, const ColorCorrection &cc, gpupipe::GpuClipChainParams &chain)
 {
-    // 呼び出し側の条件が緩められても RAW と LGG を融合しないための防御。
     if (!clip.cameraRaw.isDefault())
-        return QImage();
-    // 有効なエフェクトが 1 つでもあると、GPU / CPU の LGG の ±1 LSB が後段で増幅される
-    // (閾値系で 0 / 255、Exposure +4 で 16 倍など) ので、LGG は CPU に回す
-    // (決定的な辞退。一過性の失敗には数えない)。全て無効か空なら GPU LGG を使う。
-    // 後ろに調整クリップ / 調整レイヤーが控えているとき (gpuDownstreamPending) も同じ理由で辞退する。
-    if (clipHasEnabledEffect(&clip) || gpuDownstreamPending)
-        return QImage();
+        return false;
     ColorCorrection rest = cc;
     rest.offsetR = rest.offsetG = rest.offsetB = 0.0;
     rest.liftR = rest.liftG = rest.liftB = 0.0;
     rest.gammaR = rest.gammaG = rest.gammaB = 0.0;
     rest.gainR = rest.gainG = rest.gainB = 0.0;
     if (!rest.isDefault())
-        return QImage();
+        return false;
 
-    gpupipe::GpuClipChainParams chain;
+    chain = {};
     chain.hasGrade = true;
     chain.grade.raw = clip.cameraRaw;
     const double liftIn[3] = {cc.liftR + cc.offsetR, cc.liftG + cc.offsetG, cc.liftB + cc.offsetB};
@@ -537,22 +522,33 @@ QImage tryGpuFullClipChainStage(const QImage &native, const ClipInfo &clip,
         const double l = liftIn[c] * 0.5;
         const double g = std::max(std::pow(2.0, gammaIn[c]), 1e-3);
         if (!(g >= 0.05) || !std::isfinite(g))
-            return QImage();
+            return false;
         const double scale = std::pow(std::pow(2.0, gainIn[c] * 2.0), g);
         const float gainV = static_cast<float>(scale * (1.0 + l));
         const float liftV = static_cast<float>(scale * l);
         if (!std::isfinite(gainV) || !std::isfinite(liftV))
-            return QImage();
+            return false;
         chain.grade.lift[c] = liftV;
         chain.grade.gamma[c] = static_cast<float>(g);
         chain.grade.gain[c] = gainV;
     }
     if (clip.hasLut()) {
         if (!(clip.lutIntensity > 1e-4 && clip.lutIntensity <= 1.0))
-            return QImage();
+            return false;
         chain.grade.lutIntensity = static_cast<float>(clip.lutIntensity);
         chain.lutCubePath = clip.lutFilePath;
     }
+    return true;
+}
+
+QImage tryGpuFullClipChainStage(const QImage &native, const ClipInfo &clip,
+                                const ColorCorrection &cc)
+{
+    // Outside the validated fused path, a rounding difference can be
+    // amplified by later effects (especially threshold and exposure).
+    gpupipe::GpuClipChainParams chain;
+    if (clipHasEnabledEffect(&clip) || gpuDownstreamPending || !buildGpuGrade(clip, cc, chain))
+        return {};
     const QImage out = gpupipe::tryGpuRunFullClipChain(native, chain);
     if (out.isNull())
         recordTransientGpuFallback();
@@ -697,6 +693,50 @@ QImage applyClipEffect(const QImage &input, const VideoEffect &effect, bool late
     return VideoEffectProcessor::applyEffect(input, effect);
 }
 
+bool usesTransparentLensEdge(const ClipInfo &clip, const QVector<VideoEffect> &effects)
+{
+    const bool hasLensDistortion = std::any_of(effects.begin(), effects.end(), [](const VideoEffect &e) {
+        return e.enabled && e.type == VideoEffectType::LensDistortion;
+    });
+    // The transparent edge also routes every frame of such a clip through the
+    // carry loop below, so an alpha-dropping effect after the lens keeps the
+    // edge transparent on opaque frames too (no per-frame switch).
+    return hasLensDistortion && roto::probeMediaHasAlpha(clip.filePath);
+}
+
+QImage tryFusedClipFx(const QImage &native, const ClipInfo &clip, double seconds)
+{
+    if (native.isNull() || gpuDownstreamPending || clip.effects.isEmpty()
+        || !gpupipe::gpuShaderPipeEnabled() || gpupipe::isGpuCircuitBroken()
+        || !clip.cameraRaw.isDefault() || clip.colorCurves.hasCurves()
+        || clipanim::effectiveHslSecondaryAt(clip, seconds).isActive())
+        return {};
+    const auto cc = clipanim::effectiveColorCorrectionAt(clip, seconds);
+    gpupipe::GpuClipChainParams grade;
+    if ((cc.isDefault() && !clip.hasLut()) || !buildGpuGrade(clip, cc, grade))
+        return {};
+
+    const auto effects = clipanim::effectiveEffectsAt(clip, seconds);
+    const bool transparentEdge = usesTransparentLensEdge(clip, effects);
+    const VideoEffectProcessor::TransparentEdgeFillScope edgeFill(transparentEdge);
+    std::vector<gpupipe::GpuEffectOp> ops;
+    for (const auto &effect : effects) {
+        if (!effect.enabled) continue;
+        auto op = gpuEffectOp(effect);
+        if (effect.hasActiveEffectMask() || !gpupipe::canGpuApplyEffect(native.size(), op))
+            return {};
+        // Grade preserves input alpha. The fused pipeline also detects
+        // translucent native frames before dispatch, as applyClipFxPack does.
+        op.carryAlpha = transparentEdge;
+        ops.push_back(op);
+    }
+    if (ops.empty()) return {};
+    const QImage out = gpupipe::tryGpuApplyGradeAndEffectChain(native, grade, ops);
+    if (out.isNull())
+        recordTransientGpuFallback();
+    return out;
+}
+
 // S5 — FX PACK stage. Apply the clip's per-clip video-effect stack exactly
 // where the GPU preview shader applies it, so an export pixel-matches the
 // preview whenever a clip carries effects.
@@ -745,13 +785,7 @@ QImage applyClipFxPack(const QImage &graded, const ClipInfo &clip,
     // US-1301: LensDistortion's out-of-frame fill follows the clip's media
     // (alpha media -> transparent, otherwise the opaque black of before), never
     // the frame content. The media is probed only when the stack has one.
-    const bool hasLensDistortion = std::any_of(effects.begin(), effects.end(), [](const VideoEffect &e) {
-        return e.enabled && e.type == VideoEffectType::LensDistortion;
-    });
-    // The transparent edge also routes every frame of such a clip through the
-    // carry loop below, so an alpha-dropping effect after the lens keeps the
-    // edge transparent on opaque frames too (no per-frame switch).
-    const bool transparentEdge = hasLensDistortion && roto::probeMediaHasAlpha(clip.filePath);
+    const bool transparentEdge = usesTransparentLensEdge(clip, effects);
     const VideoEffectProcessor::TransparentEdgeFillScope edgeFill(transparentEdge);
 
     // US-1004: a layer whose input carries alpha < 255 (roto exterior, alpha
@@ -820,8 +854,10 @@ QImage applyClipFxPack(const QImage &graded, const ClipInfo &clip,
             // A CPU prefix can leave two different alpha planes. A later lens
             // needs both unless the suffix begins by restoring or resetting alpha.
             const bool separate = carry && in.cacheKey() != alphaCarrier.cacheKey();
-            if (!separate || restoreCarried || firstMove == tail.end()
-                || firstMove->type == VideoEffectType::RGBSplit) {
+            // RGBSplit, WaveWarp and Ripple consume raw pixels and reset
+            // the carrier. Only a later lens needs both planes.
+            const bool needsCarrier = firstMove != tail.end() && firstMove->type == VideoEffectType::LensDistortion;
+            if (!separate || restoreCarried || !needsCarrier) {
                 QImage gpu = gpupipe::tryGpuApplyEffectChain(in, tail);
                 if (!gpu.isNull()) {
                     if (separate && firstMove == tail.end())
@@ -4280,9 +4316,14 @@ QImage prepareClipSourceForEcho(const QImage &source, const ClipInfo &clip,
 QImage applyClipFxStackFromSource(const QImage &source, const ClipInfo &clip,
                                   double clipLocalSeconds)
 {
-    return applyClipMeshWarp(applyClipFxPack(
-        prepareClipSourceForEcho(source, clip, clipLocalSeconds),
-        clip, clipLocalSeconds), clip, clipLocalSeconds);
+    if (source.isNull()) return source;
+    const QImage native = applyVfxFootageControls(source, clip);
+    QImage result = tryFusedClipFx(native, clip, clipLocalSeconds);
+    if (result.isNull()) {
+        const QImage graded = native.isNull() ? native : gradeClipNativeFrame(native, clip, clipLocalSeconds);
+        result = applyClipFxPack(graded, clip, clipLocalSeconds);
+    }
+    return applyClipMeshWarp(result, clip, clipLocalSeconds);
 }
 
 QImage applyClipFxStackWithEchoFromSource(
