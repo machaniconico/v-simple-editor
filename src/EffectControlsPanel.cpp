@@ -1,3 +1,4 @@
+#include "EffectKeyframeEdits.h"
 #include "EffectControlsPanel.h"
 #include "EffectControlsToolbar.h"
 #include "EffectKeyframeToggle.h"
@@ -207,6 +208,8 @@ bool copyKeyframeTrack(KeyframeManager &keyframes,
     return true;
 }
 
+} // namespace
+
 void shiftEffectKeyframeTracks(KeyframeManager &keyframes, int firstEffectIndex, int delta)
 {
     auto refs = effectKeyframeTracksFrom(keyframes, firstEffectIndex);
@@ -225,6 +228,8 @@ void shiftEffectKeyframeTracks(KeyframeManager &keyframes, int firstEffectIndex,
                               effectTrackName(ref.effectIndex + delta, ref.paramName));
     }
 }
+
+namespace {
 
 void swapEffectKeyframeTracks(KeyframeManager &keyframes, int firstEffectIndex, int secondEffectIndex)
 {
@@ -253,6 +258,8 @@ void swapEffectKeyframeTracks(KeyframeManager &keyframes, int firstEffectIndex, 
     }
 }
 
+} // namespace
+
 void removeEffectKeyframeTracks(KeyframeManager &keyframes, int removedEffectIndex)
 {
     const auto removedRefs = effectKeyframeTracksAt(keyframes, removedEffectIndex);
@@ -261,6 +268,8 @@ void removeEffectKeyframeTracks(KeyframeManager &keyframes, int removedEffectInd
     }
     shiftEffectKeyframeTracks(keyframes, removedEffectIndex + 1, -1);
 }
+
+namespace {
 
 void duplicateEffectKeyframeTracks(KeyframeManager &keyframes, int sourceEffectIndex)
 {

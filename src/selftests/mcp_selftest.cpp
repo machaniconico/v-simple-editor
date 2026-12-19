@@ -1273,7 +1273,7 @@ int runMcpSelftest()
             rpcRequest(73, QStringLiteral("tools/list")))))
         .value(QStringLiteral("result")).toObject()
         .value(QStringLiteral("tools")).toArray();
-    constexpr int kExpectedProjectInfoToolCount = 36 + 1 + 2 + 2 + 1 + 2 + 3 + 1 + 2 + 1 + 1 + 2 + 3 /* US-1711 */ + 4 /* US-1911 */ + 2 /* Wave 32: get/set_clip_puppet */ + 3 /* Wave 36: ripple_delete_range / blade_all_tracks / ripple_insert_clip */ + 6 /* Wave 63: camera_raw / surround / external_plugin_chains */ + 4 /* Wave 70: gpu_pipeline / dng_cache / audit_shortcuts / measure_surround_preview */ + 1 /* Wave 74: audit_project_health */ + 5 /* Wave 90: sandboxed_plugins / gpu_cache / pro_raw / templates / transcript_cuts */ + 1 /* Wave 93: get_local_ai_status */ + 2 /* Wave 94: get_blender_status / export_blender_camera_script */ + 1 /* Wave 95: render_cel_animation */ + 3 /* import_xmeml / import_prproj / import_drp */;
+    constexpr int kExpectedProjectInfoToolCount = 36 + 1 + 2 + 2 + 1 + 2 + 3 + 1 + 2 + 1 + 1 + 2 + 3 /* US-1711 */ + 4 /* US-1911 */ + 2 /* Wave 32: get/set_clip_puppet */ + 3 /* Wave 36: ripple_delete_range / blade_all_tracks / ripple_insert_clip */ + 6 /* Wave 63: camera_raw / surround / external_plugin_chains */ + 4 /* Wave 70: gpu_pipeline / dng_cache / audit_shortcuts / measure_surround_preview */ + 1 /* Wave 74: audit_project_health */ + 5 /* Wave 90: sandboxed_plugins / gpu_cache / pro_raw / templates / transcript_cuts */ + 1 /* Wave 93: get_local_ai_status */ + 2 /* Wave 94: get_blender_status / export_blender_camera_script */ + 1 /* Wave 95: render_cel_animation */ + 3 /* import_xmeml / import_prproj / import_drp */ + 8 /* effects, analysis and storyboard */;
     // These existing tools were registered without the optional outputSchema.
     // All other descriptors must advertise an object schema, including the XML import tools.
     const QSet<QString> toolsWithOptionalSchema{
@@ -8498,6 +8498,212 @@ int runMcpSelftest()
         projectInfoWindow.applyTimecodeBurnInSettings(burnInBefore208);
         resetBaseline();
         tallyObserved(208, g208, "a burn-in commit was not an undo point back to clean, or a control did not hold");
+    }
+
+    // Use the public JSON-RPC path for every edit and readback.
+    if (!projectTimeline) {
+        for (int gate = 209; gate <= 216; ++gate)
+            tallyObserved(gate, false, "Missing timeline");
+    } else {
+        int requestId = 20900;
+        const auto call = [&](const QString &name, const QJsonObject &args = {}) {
+            return callProjectInfoTool(++requestId, name, args);
+        };
+        const auto success = [&](const QString &name, const QJsonObject &args = {}) {
+            const auto response = call(name, args);
+            const auto payload = toolPayload(response);
+            if (toolResult(response).value("isError").toBool(true)
+                || !payload.value("ok").toBool() || !requiredOutputFieldsPresent(name, payload)) {
+                qWarning() << name << "unexpected response" << response;
+                return QJsonObject{};
+            }
+            return payload;
+        };
+        const auto rejected = [&](const QString &name, const QJsonObject &args) {
+            const auto response = call(name, args);
+            return toolResult(response).value("isError").toBool() && !toolErrorText(response).isEmpty();
+        };
+        const auto catalog = success("list_effects");
+        const auto gpu = success("list_effects", {{"gpuOnly", true}});
+        QSet<QString> gpuNames;
+        for (const auto &entry : gpu.value("effects").toArray())
+            if (entry.toObject().value("gpuAccelerated").toBool())
+                gpuNames.insert(entry.toObject().value("name").toString());
+        const QSet<QString> expectedGpu{"GaussianBlur", "Bloom", "Glow", "BoxBlur", "Mosaic",
+            "RadialBlur", "Sharpen", "Vignette", "DirectionalBlur", "Emboss", "WaveWarp", "Ripple",
+            "RGBSplit", "FindEdges", "LensDistortion", "ChromaKey", "LumaKey", "ColorKey", "Bulge",
+            "Twirl", "Vibrance", "Exposure", "BrightnessContrast", "HueSaturation", "Levels",
+            "BlackWhite", "Sepia", "Grayscale", "Invert", "Posterize", "Threshold", "Tint"};
+        QSet<QString> names;
+        bool metadata = true;
+        for (const auto &entry : catalog.value("effects").toArray()) {
+            const auto row = entry.toObject();
+            const auto name = row.value("name").toString();
+            names.insert(name);
+            metadata &= !name.isEmpty() && name != "None" && row.value("defaultParam1").isDouble()
+                && row.value("defaultParam2").isDouble() && row.value("defaultParam3").isDouble()
+                && !row.value("paramDescription").toString().isEmpty()
+                && row.value("gpuAccelerated") == expectedGpu.contains(name);
+        }
+        tallyObserved(209, observeTerm(209, "all types", metadata && names.size() == int(VideoEffectType::LeaveColor)
+                && catalog.value("count").toInt() == names.size())
+            && observeTerm(209, "exact GPU set", gpuNames == expectedGpu && catalog.value("gpuCount") == 32
+                && gpu.value("count") == 32 && gpu.value("effects").toArray().size() == 32)
+            && rejected("list_effects", {{"gpuOnly", 1}}), "Incorrect effect catalog");
+
+        ClipInfo video;
+        video.filePath = frameAssetPath;
+        video.duration = video.outPoint = 5;
+        video.effects.append(VideoEffect::createGaussianBlur());
+        KeyframeTrack radius("effect.0.radius", 5);
+        radius.addKeyframe(0, 5);
+        video.keyframes.addTrack(radius);
+        ClipInfo audioClip;
+        audioClip.filePath = musicRemixWav.fileName();
+        audioClip.duration = 8;
+        audioClip.inPoint = 1;
+        audioClip.outPoint = 7;
+        audioClip.leadInSec = 2;
+        audioClip.speed = 2;
+        projectTimeline->restoreFromProject(QVector<QVector<ClipInfo>>{{video}},
+            QVector<QVector<ClipInfo>>{{audioClip}}, 0, -1, -1, 100);
+        projectTimeline->applyTrackFlagsFromJson({});
+        auto *undo = projectTimeline->undoManager();
+        undo->clear();
+        undo->saveState(projectTimeline->currentState(), "FX baseline");
+        const int baseline = undo->currentIndex();
+        const auto stack = [&]() {
+            return success("get_clip_effects", {{"clipIndex", 0}}).value("effects").toArray();
+        };
+        const auto hasRadius = [&](int index) {
+            return projectTimeline->trackAt(false, 0)->clips().first().keyframes
+                .hasTrack(QStringLiteral("effect.%1.radius").arg(index));
+        };
+        const auto before = stack();
+        const auto added = success("add_clip_effect", {{"clipIndex", 0}, {"type", "LeNs_dis-tortion"},
+            {"insertIndex", 0}, {"centerX", 0.125}, {"centerY", -0.25}, {"transparentEdge", true}});
+        const auto afterAdd = stack();
+        const auto lens = added.value("effect").toObject();
+        const bool inserted = added.value("effectIndex") == 0 && added.value("effects").toArray() == afterAdd
+            && afterAdd.size() == 2 && afterAdd.first().toObject() == lens && lens.value("type") == "LensDistortion"
+            && lens.value("centerX") == 0.125 && lens.value("centerY") == -0.25 && lens.value("transparentEdge").toBool()
+            && lens.value("param3") == 1 && undo->currentIndex() == baseline + 1 && hasRadius(1);
+        call("undo");
+        const bool undone = stack() == before && hasRadius(0);
+        call("redo");
+        tallyObserved(210, observeTerm(210, "insert and defaults", inserted) && undone && stack() == afterAdd
+            && hasRadius(1), "Effect insertion or keyframe undo/redo failed");
+
+        const auto updated = success("update_clip_effect", {{"clipIndex", 0}, {"effectIndex", 0},
+            {"enabled", false}, {"param1", 0.2}, {"param2", -0.1}, {"param3", 1.25}, {"transparentEdge", false}});
+        const auto afterUpdate = stack();
+        const auto changed = updated.value("effect").toObject();
+        const bool patched = afterUpdate.size() == 2 && afterUpdate.first().toObject() == changed
+            && !changed.value("enabled").toBool(true) && !changed.value("transparentEdge").toBool(true)
+            && changed.value("param1") == 0.2 && changed.value("param2") == -0.1
+            && changed.value("param3") == 1.25 && changed.value("centerY") == -0.25
+            && undo->currentIndex() == baseline + 2;
+        call("undo");
+        const bool reverted = stack() == afterAdd;
+        call("redo");
+        tallyObserved(211, patched && reverted && stack() == afterUpdate, "Partial update or undo/redo failed");
+
+        const int prior = undo->currentIndex();
+        const bool invalid = rejected("add_clip_effect", {{"clipIndex", 0}, {"type", "None"}})
+            && rejected("add_clip_effect", {{"clipIndex", 0}, {"type", "Tint"}, {"keyColor", "red"}})
+            && rejected("add_clip_effect", {{"clipIndex", 0}, {"type", "Tint"}, {"insertIndex", 3}})
+            && rejected("update_clip_effect", {{"clipIndex", 0}, {"effectIndex", 0}, {"param1", 1}, {"param2", "NaN"}})
+            && rejected("update_clip_effect", {{"clipIndex", 0}, {"effectIndex", 2}})
+            && rejected("remove_clip_effect", {{"clipIndex", 0}, {"all", true}, {"effectIndex", 0}})
+            && rejected("remove_clip_effect", {{"clipIndex", 0}})
+            && rejected("remove_clip_effect", {{"clipIndex", 0}, {"all", true}, {"extra", 1}})
+            && rejected("get_clip_effects", {{"kind", "audio"}, {"clipIndex", 0}})
+            && rejected("add_clip_effect", {{"kind", "audio"}, {"clipIndex", 0}, {"type", "Bloom"}});
+        projectTimeline->trackAt(false, 0)->setLocked(true);
+        const bool locked = rejected("add_clip_effect", {{"clipIndex", 0}, {"type", "Bloom"}})
+            && rejected("update_clip_effect", {{"clipIndex", 0}, {"effectIndex", 0}, {"param1", 2}})
+            && rejected("remove_clip_effect", {{"clipIndex", 0}, {"all", true}}) && stack() == afterUpdate;
+        projectTimeline->trackAt(false, 0)->setLocked(false);
+        tallyObserved(212, invalid && locked && undo->currentIndex() == prior, "Rejected edit mutated state");
+
+        const auto removed = success("remove_clip_effect", {{"clipIndex", 0}, {"effectIndex", 0}});
+        const bool single = removed.value("removedCount") == 1 && removed.value("remainingCount") == 1
+            && stack() == before && hasRadius(0);
+        call("undo");
+        const bool restored = stack() == afterUpdate;
+        const auto tint = success("add_clip_effect", {{"clipIndex", 0}, {"type", "Tint"}, {"keyColor", "#80ABCDEF"}});
+        const auto three = stack();
+        const auto cleared = success("remove_clip_effect", {{"clipIndex", 0}, {"all", true}});
+        const bool empty = stack().isEmpty() && !hasRadius(1) && cleared.value("removedCount") == 3
+            && cleared.value("remainingCount") == 0;
+        call("undo");
+        const bool allRestored = stack() == three && hasRadius(1);
+        call("redo");
+        tallyObserved(213, single && restored && tint.value("effect").toObject().value("keyColor") == "#80abcdef"
+            && empty && allRestored && stack().isEmpty(), "Indexed removal or clear undo/redo failed");
+
+        const int readBaseline = undo->currentIndex();
+        const auto board = call("get_storyboard", {{"startSec", 1}, {"endSec", 5},
+            {"count", 5}, {"columns", 2}, {"maxWidth", 480}});
+        const auto payload = toolPayload(board);
+        const auto image = toolResult(board).value("content").toArray().at(0).toObject();
+        const auto encoded = image.value("data").toString().toLatin1();
+        const auto png = QByteArray::fromBase64(encoded);
+        const auto decoded = QImage::fromData(png, "PNG");
+        const auto times = payload.value("timestamps").toArray();
+        bool sampled = times.size() == 5;
+        for (int i = 0; i < times.size(); ++i)
+            sampled &= qAbs(times.at(i).toDouble() - (1.4 + i * 0.8)) < 1e-9;
+        const auto &config = projectInfoWindow.m_projectConfig;
+        tallyObserved(214, observeTerm(214, "grid", requiredOutputFieldsPresent("get_storyboard", payload)
+                && payload.value("count") == 5 && payload.value("rows") == 3 && payload.value("columns") == 2
+                && decoded.size() == QSize(480, 3 * qRound(240.0 * config.height / config.width))
+                && payload.value("width") == decoded.width() && payload.value("height") == decoded.height())
+            && observeTerm(214, "PNG and budget", image.value("type") == "image" && image.value("mimeType") == "image/png"
+                && payload.value("byteSize").toInt() == png.size() && payload.value("base64Bytes").toInt() == encoded.size()
+                && compact(board).size() <= 1024 * 1024 && sampled)
+            && rejected("get_storyboard", {{"count", 1}}) && rejected("get_storyboard", {{"count", 17}})
+            && rejected("get_storyboard", {{"columns", 9}}) && rejected("get_storyboard", {{"maxWidth", 63}})
+            && rejected("get_storyboard", {{"endSec", 6}}), "Invalid storyboard PNG, timing, or validation");
+
+        const auto checkSegments = [&](const QJsonObject &result, bool cuts, bool mapped) {
+            const auto segments = result.value(cuts ? "suggestions" : "highlights").toArray();
+            if (segments.isEmpty() || segments.size() != result.value("count").toInt()) return false;
+            for (const auto &value : segments) {
+                const auto item = value.toObject();
+                const double start = item.value("startSec").toDouble(-1);
+                const double end = item.value("endSec").toDouble(-1);
+                if (start < 0 || end < start || qAbs(item.value("durationSec").toDouble(-1) - (end - start)) > 1e-6
+                    || !item.value(cuts ? "confidence" : "score").isDouble()
+                    || item.value(cuts ? "reason" : "type").toString().isEmpty()
+                    || (!cuts && item.value("description").toString().isEmpty())) return false;
+                if (mapped) {
+                    if (start < 1 || end > 7 || qAbs(item.value("timelineStartSec").toDouble() - (2 + (start - 1) / 2)) > 1e-6
+                        || qAbs(item.value("timelineEndSec").toDouble() - (2 + (end - 1) / 2)) > 1e-6) return false;
+                } else if (item.contains("timelineStartSec") || item.contains("timelineEndSec")) return false;
+            }
+            return true;
+        };
+        const QString missing = frameAssetPath + ".missing";
+        const auto cuts = success("analyze_clip_cuts", {{"kind", "audio"}, {"clipIndex", 0}, {"minSilenceMs", 100}});
+        const auto directCuts = success("analyze_clip_cuts", {{"filePath", frameAssetPath}, {"silenceThreshold", 1}});
+        tallyObserved(215, observeTerm(215, "trimmed silences", musicRemixWavReady && checkSegments(cuts, true, true)
+                && cuts.value("silenceCount").toInt() > 0 && cuts.value("filePath") == musicRemixWav.fileName())
+            && observeTerm(215, "file cuts", checkSegments(directCuts, true, false))
+            && rejected("analyze_clip_cuts", {{"filePath", missing}})
+            && rejected("analyze_clip_cuts", {{"clipIndex", 0}, {"silenceThreshold", 1.1}})
+            && rejected("analyze_clip_cuts", {{"clipIndex", 0}, {"minSilenceMs", 49}}),
+            "Cut analysis, timeline mapping or validation failed");
+        const auto hits = success("detect_highlights", {{"kind", "audio"}, {"clipIndex", 0}, {"targetCount", 1}});
+        const auto directHits = success("detect_highlights", {{"filePath", frameAssetPath}, {"motionSampleFps", 2}});
+        tallyObserved(216, observeTerm(216, "trimmed highlights", checkSegments(hits, false, true) && hits.value("count") == 1)
+            && observeTerm(216, "file highlights", checkSegments(directHits, false, false))
+            && rejected("detect_highlights", {{"filePath", missing}})
+            && rejected("detect_highlights", {{"filePath", frameAssetPath}, {"clipIndex", 0}})
+            && rejected("detect_highlights", {{"clipIndex", 0}, {"targetCount", 51}})
+            && rejected("detect_highlights", {{"clipIndex", 0}, {"motionSampleFps", 0}})
+            && rejected("detect_highlights", {{"clipIndex", 0}, {"minDurationSec", 5}, {"maxDurationSec", 2}})
+            && undo->currentIndex() == readBaseline, "Highlight analysis, mapping or read-only behavior failed");
     }
 
     server.stop();
