@@ -40,7 +40,9 @@ namespace gpupipe {
 namespace {
 enum SingleEffect { Spin = 0, Zoom = 1, Sharpen = 2, Vignette = 3, BoxBlur = 4, Mosaic = 5, Split = 6, Edges = 7, Lens = 8, Carry = 9,
                     Directional, Relief, Wave, Ripple, Chroma = 14, Luma, Color, Bulge, Twirl, Vibrance,
-                    ToneLut = 20, HueSat, Mono, SepiaTone, Gray, Negative, Cutoff, TintTone };
+                    ToneLut = 20, HueSat, Mono, SepiaTone, Gray, Negative, Cutoff, TintTone,
+                    Mixer = 28, ThreeTone, Photo, Solar, Broadcast, Leave, Scan, Dots, Reflect, FlipAxes,
+                    SolidFill, Ramp };
 }
 
 bool GpuGradeParams::isDefault() const
@@ -635,6 +637,53 @@ void main(uint3 id : SV_DispatchThreadID) {
 constexpr const char *kToneHlsl = R"(
 float lookupByte(int i) { return toneLut[i >> 2][i & 3]; }
 
+// QColor rounds HSV hue to hundredths of a degree. Near either
+// tolerance boundary the host has classified the possible RGB ties.
+bool keepHue(float3 rgb, int hi) {
+    int lo = int(min(rgb.r,min(rgb.g,rgb.b)));
+    int span = hi-lo;
+    if (!span) return true;
+    float h = hi == rgb.r ? (rgb.g-rgb.b)/span :
+              hi == rgb.g ? (rgb.b-rgb.r)/span+2 : (rgb.r-rgb.g)/span+4;
+    float delta = h*60-radius;
+    delta -= 360*floor((delta+180)/360);
+    if (abs(abs(delta)-invFalloff) < 0.01) {
+        int edge = delta < 0 ? 0 : 1;
+        int word = warpValue((edge*256+span)*8+(lo >> 5));
+        return (uint(word) & (1u << (lo & 31))) != 0;
+    }
+    return abs(delta) <= invFalloff;
+}
+
+// Keep the rotation residual through the binary dot test. Subtracting
+// large cell coordinates in float alone moves edges at UHD resolutions.
+float2 cellOffset(float a, float b) {
+    float2 u = pairAdd(pairMul(float2(a,0),lensLinear.xy),
+                       pairMul(float2(b,0),lensLinear.zw));
+    float cell = (floor(u.x/steps)+0.5)*steps;
+    float2 d = pairAdd(u,float2(-cell,0));
+    if (d.x > steps*0.5 || (d.x == steps*0.5 && d.y > 0))
+        d = pairAdd(d,float2(-steps,0));
+    if (d.x < -steps*0.5 || (d.x == -steps*0.5 && d.y < 0))
+        d = pairAdd(d,float2(steps,0));
+    return d;
+}
+
+float halftoneByte(float2 pos, float y, int red) {
+    float2 dx = cellOffset(pos.x,pos.y);
+    float2 dy = cellOffset(pos.y,-pos.x);
+    float2 dist2 = pairAdd(pairMul(dx,dx),pairMul(dy,dy));
+    float2 diff = pairAdd(pairMul(dist2,float2(5100000,0)),
+                          pairMul(float2(y-2550000,0),float2(steps*steps,0)));
+    if (horizontal && diff.x == 0) {
+        int2 a = int2(abs(float2(dx.x,dy.x))*2);
+        int i = max(a.x,a.y)*31+min(a.x,a.y);
+        uint word = uint(warpValue(i*8+(red >> 5)));
+        return (word & (1u << (red & 31))) != 0 ? 255 : 0;
+    }
+    return diff.x <= 0 ? 0 : 255;
+}
+
 float3 adjustHsl(float3 rgb) {
     float hi = max(rgb.r, max(rgb.g, rgb.b));
     float lo = min(rgb.r, min(rgb.g, rgb.b));
@@ -657,6 +706,15 @@ float3 adjustHsl(float3 rgb) {
 void main(uint3 id : SV_DispatchThreadID) {
     int2 p = int2(id.xy);
     if (any(p >= sizePx)) return;
+    if (fxKind == 36 || fxKind == 37) {
+        int2 q = sizePx-1-p;
+        bool mx = fxKind == 37 ? steps != 1 :
+            (steps == 0 && p.x >= sizePx.x/2) || (steps == 1 && p.x < sizePx.x/2);
+        bool my = fxKind == 37 ? steps != 0 :
+            (steps == 2 && p.y >= sizePx.y/2) || (steps == 3 && p.y < sizePx.y/2);
+        dst[p] = src[int2(mx ? q.x : p.x,my ? q.y : p.y)];
+        return;
+    }
     float4 c = src[p];
     float3 rgb = round(c.rgb*255);
     float y = dot(rgb, float3(2126,7152,722));
@@ -671,11 +729,47 @@ void main(uint3 id : SV_DispatchThreadID) {
         v = lerp(rgb,min(255,floor(sepia/1000)),amount);
     } else if (fxKind == 24) v = floor(y/10000);
     else if (fxKind == 25) v = 255-rgb;
-    else if (fxKind == 26) {
+    else if (fxKind == 26 || fxKind == 31) {
         uint r = uint(rgb.r);
         bool tie = (lumaTies[r >> 7][(r >> 5) & 3] & (1u << (r & 31))) != 0;
-        v = (y > amount || (y == amount && tie)) ? 255 : 0;
-    } else v = lerp(rgb,keyRgb*(y/2550000),amount);
+        bool above = y > amount || (y == amount && tie);
+        if (fxKind == 31) v = above ? 255-rgb : rgb;
+        else v = above ? 255 : 0;
+    } else if (fxKind == 27) v = lerp(rgb,keyRgb*(y/2550000),amount);
+    else if (fxKind == 28) v = rgb*keyRgb;
+    else if (fxKind == 29) {
+        float l = y/2550000;
+        float3 tone = l <= 0.5 ? lerp(keyRgb,128,smoothstep(0,0.5,l)) :
+                                  128+127*smoothstep(0.5,1,l);
+        v = lerp(rgb,tone,amount);
+    } else if (fxKind == 30) {
+        float lum = y/10000;
+        float filterLum = dot(keyRgb,float3(0.2126,0.7152,0.0722));
+        float3 filtered = filterLum > 0 ? min(255,keyRgb*(lum/filterLum)) : lum;
+        v = lerp(rgb,filtered,amount);
+        v += lum-dot(floor(v+0.5),float3(0.2126,0.7152,0.0722));
+    } else if (fxKind == 32) {
+        float lum = y/10000;
+        float legal = clamp(lum,16,235);
+        float2 limit = amount*float2(1.5748,1.8556);
+        v.rb = legal+clamp(rgb.rb-lum,-limit,limit);
+        v.g = (legal-0.2126*v.r-0.0722*v.b)/0.7152;
+    } else if (fxKind == 33) {
+        int hi = int(max(rgb.r,max(rgb.g,rgb.b)));
+        // Reducing HSV saturation moves each channel towards V.
+        v = keepHue(rgb,hi) ? rgb : lerp(rgb,float(hi),amount);
+    } else if (fxKind == 34) {
+        int stripe = p.x%3;
+        float3 mask = float3(stripe == 0 ? 1 : -1, stripe == 1 ? 1 : -1, stripe == 2 ? 1 : -1);
+        v = rgb*(p.y%steps == 0 ? 1-amount : 1)*(1+mask*(amount*0.08));
+    } else if (fxKind == 35) v = halftoneByte(p-centerPx,y,int(rgb.r));
+    else {
+        float blend = amount;
+        if (fxKind == 39)
+            blend *= steps == 1 ? saturate(1-length(p-centerPx)*invFalloff) :
+                                  saturate((dot(float2(p),splitOffset)-radius)*invFalloff);
+        v = lerp(rgb,keyRgb,blend);
+    }
     dst[p] = float4(floor(v+0.5)/255, fxKind >= 23 && fxKind <= 25 ? 1 : c.a);
 }
 )";
@@ -1246,6 +1340,17 @@ bool inactive(const GpuEffectOp &op)
     case Fx::Levels: return op.param1 <= 0 && op.param2 >= 255 && op.param3 == 1;
     case Fx::HueSaturation: return op.param1 == 0 && op.param2 == 0 && op.param3 == 0;
     case Fx::BrightnessContrast: return op.param1 == 0 && op.param2 == 0;
+    case Fx::ChannelMixer: return op.param1 == 100 && op.param2 == 100 && op.param3 == 100;
+    case Fx::Solarize: return op.param1 >= 255;
+    case Fx::BroadcastSafe: return !videoeffect::safeLeaveColorEnabledForTest() || op.param1 >= 0.5;
+    case Fx::LeaveColor: return !videoeffect::safeLeaveColorEnabledForTest() || op.param2 <= 0;
+    case Fx::Scanlines: return op.param2 <= 0 || op.param3 <= 0;
+    case Fx::Mirror: return std::round(op.param1) < 0 || std::round(op.param1) > 3;
+    case Fx::Flip: return !videoeffect::flipEnabledForTest();
+    case Fx::GradientRamp: return op.param3 <= 0;
+    case Fx::Tritone:
+    case Fx::PhotoFilter:
+    case Fx::Fill:
     case Fx::Tint: return op.param1 <= 0;
     case Fx::Exposure:
     case Fx::Vibrance: return op.param1 == 0;
@@ -1289,14 +1394,29 @@ struct PreparedClip {
 
 bool canGpuApplyEffect(const QSize &size, const GpuEffectOp &op)
 {
-    if (!std::isfinite(op.param1) || !std::isfinite(op.param2) || !std::isfinite(op.param3)
-        || !std::isfinite(op.centerX) || !std::isfinite(op.centerY))
+    // Validate every parameter before checking effect-specific ranges or eligibility.
+    const bool finiteParams = std::isfinite(op.param1) && std::isfinite(op.param2)
+        && std::isfinite(op.param3);
+    if (!finiteParams || !std::isfinite(op.centerX) || !std::isfinite(op.centerY))
         return false;
     switch (op.type) {
     case Fx::BlackWhite:
         return std::isfinite(float(op.param1)) && std::isfinite(float(op.param2)) && std::isfinite(float(op.param3));
     case Fx::Sepia: return std::isfinite(float(op.param1));
     case Fx::ChromaKey: return std::isfinite(float(op.param1)) && std::isfinite(float(op.param2));
+    case Fx::Halftone:
+    case Fx::GradientRamp: return std::isfinite(op.param2 * 3.14159265358979323846);
+    case Fx::ChannelMixer:
+    case Fx::Tritone:
+    case Fx::PhotoFilter:
+    case Fx::Solarize:
+    case Fx::BroadcastSafe:
+    case Fx::LeaveColor:
+    case Fx::Scanlines:
+    case Fx::Mirror:
+    case Fx::Flip:
+    case Fx::Fill:
+        return true;
     case Fx::Twirl: return std::abs(op.param1) <= 36000; // bounded sine range reduction
     case Fx::LumaKey:
     case Fx::ColorKey:
@@ -2795,12 +2915,28 @@ void repairSpinTies(QImage &out, const QImage &rgba, int steps, double arc)
     }
 }
 
-// A hard luma edge can fall on an integer Rec.709 sum. CPU double
-// rounding then decides whether to cut all alpha. For a fixed red byte
-// there is at most one matching (green, blue), so one bit per red suffices.
+// For an even integer Rec.709 sum and fixed red byte there is at most
+// one matching (green, blue), so one bit per red resolves CPU double ties.
+template<class F>
+void forLumaTie(int y, F visit)
+{
+    for (int r = 0; r < 256; ++r) {
+        // 3576*g + 361*b = y/2 - 1063*r. 138 is the inverse
+        // of 3576 modulo 361, whose period exceeds the byte range.
+        const int gb = y / 2 - 1063 * r;
+        if (gb < 0) break;
+        const int g = (gb * 138) % 361;
+        const int b = (gb - 3576 * g) / 361;
+        if (g > 255 || b < 0 || b > 255) continue;
+        const double luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        visit(r, luma);
+    }
+}
+
 void packLumaBounds(SingleEffectCB &cb, const GpuEffectOp &op)
 {
-    const bool threshold = op.type == Fx::Threshold;
+    const bool solar = op.type == Fx::Solarize;
+    const bool threshold = op.type == Fx::Threshold || solar;
     constexpr double units = 2550000;
     const double lower = std::clamp(std::min(op.param1, op.param2), 0.0, 1.0);
     const double upper = std::clamp(std::max(op.param1, op.param2), 0.0, 1.0);
@@ -2815,18 +2951,62 @@ void packLumaBounds(SingleEffectCB &cb, const GpuEffectOp &op)
     for (int edge = 0; edge < (threshold ? 1 : 2); ++edge) {
         const float y = edge == 0 ? cb.amount : cb.radius;
         if (y != std::floor(y) || (int(y) & 1)) continue;
-        for (int r = 0; r < 256; ++r) {
-            // 3576*g + 361*b = y/2 - 1063*r. 138 is the inverse
-            // of 3576 modulo 361, whose period exceeds the byte range.
-            const int gb = int(y) / 2 - 1063 * r;
-            if (gb < 0) break;
-            const int g = (gb * 138) % 361;
-            const int b = (gb - 3576 * g) / 361;
-            if (g > 255 || b < 0 || b > 255) continue;
-            const double luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-            if (threshold ? luma >= std::clamp(op.param1, 0.0, 255.0)
-                          : luma / 255.0 >= lower && luma / 255.0 <= upper)
+        forLumaTie(int(y), [&](int r, double luma) {
+            const double cutoff = std::clamp(op.param1, 0.0, 255.0);
+            const bool selected = threshold ? (solar ? luma > cutoff : luma >= cutoff)
+                                            : luma / 255.0 >= lower && luma / 255.0 <= upper;
+            if (selected)
                 cb.lumaTies[edge][r / 32] |= 1u << (r % 32);
+        });
+    }
+}
+
+using WarpTable = std::array<int, 8192>;
+
+// On the unrotated half-pixel grid a squared-distance equality can
+// round either way in the CPU's two square roots. Index exceptions by
+// twice the absolute X/Y offsets (0..30) and the red byte.
+void packDotTies(int size, WarpTable &table)
+{
+    const double maxRadius = size * 0.7071067811865476;
+    for (int x = 0; x <= size; ++x) {
+        for (int y = 0; y <= x; ++y) {
+            const double d2 = (x*x + y*y)*0.25;
+            const double sum = 2550000 - 5100000*d2/(size*size);
+            if (sum != std::floor(sum) || (int(sum) & 1)) continue;
+            forLumaTie(int(sum), [&](int r, double luma) {
+                if (std::sqrt(d2) > std::sqrt(std::clamp(1-luma/255, 0.0, 1.0))*maxRadius)
+                    table[(x*31+y)*8+r/32] |= 1u << (r%32);
+            });
+        }
+    }
+}
+
+// At fixed chroma the HSV wheel has 6*span distinct RGB triples per
+// minimum channel value. Their spacing is >= 60/255 degrees, so at most
+// one triple can be within 0.01 degrees of each boundary. Ask Qt about
+// just those candidates, including the wrap at red and inclusive ties.
+void packLeaveColor(SingleEffectCB &cb, const GpuEffectOp &op, WarpTable &table)
+{
+    const double hue = std::max(0.0, double(op.keyColor.hsvHueF()) * 360);
+    const double tolerance = std::clamp(op.param1, 0.0, 1.0) * 180;
+    cb.radius = float(hue);
+    cb.invFalloff = float(tolerance);
+    cb.amount = float(std::clamp(op.param2, 0.0, 1.0));
+    for (int edge = 0; edge < 2; ++edge) {
+        const double boundary = hue + (edge ? tolerance : -tolerance) + 360;
+        for (int span = 1; span < 256; ++span) {
+            const int index = int(std::round(boundary * span / 60));
+            if (std::abs(index * 60.0 / span - boundary) > 0.011) continue;
+            const int sector = (index / span) % 6;
+            const int t = index % span;
+            const int wheel[] = {span, span-t, 0, 0, t, span};
+            for (int lo = 0; lo + span <= 255; ++lo) {
+                const QColor c(lo + wheel[sector], lo + wheel[(sector+4)%6], lo + wheel[(sector+2)%6]);
+                const double d = std::abs(double(c.hsvHueF())*360 - hue);
+                if (std::min(d, 360-d) <= tolerance)
+                    table[(edge*256+span)*8+lo/32] |= 1u << (lo%32);
+            }
         }
     }
 }
@@ -2835,6 +3015,10 @@ void packLumaBounds(SingleEffectCB &cb, const GpuEffectOp &op)
 // identical even when several tone operations are chained.
 void packTone(SingleEffectCB &cb, const GpuEffectOp &op)
 {
+    const auto unit = [](double v) { return std::clamp(v, 0.0, 1.0); };
+    cb.keyRgb[0] = float(op.keyColor.red());
+    cb.keyRgb[1] = float(op.keyColor.green());
+    cb.keyRgb[2] = float(op.keyColor.blue());
     const auto percent = [](double v) { return std::clamp(v, -100.0, 100.0); };
     auto curve = [&](auto value) {
         for (int i = 0; i < 256; ++i)
@@ -2884,9 +3068,34 @@ void packTone(SingleEffectCB &cb, const GpuEffectOp &op)
     case Fx::Tint:
         cb.effect = TintTone;
         cb.amount = float(std::clamp(op.param1, 0.0, 1.0));
-        cb.keyRgb[0] = float(op.keyColor.red());
-        cb.keyRgb[1] = float(op.keyColor.green());
-        cb.keyRgb[2] = float(op.keyColor.blue());
+        break;
+    case Fx::ChannelMixer:
+        cb.effect = Mixer;
+        cb.keyRgb[0] = float(std::clamp(op.param1, 0.0, 200.0)/100);
+        cb.keyRgb[1] = float(std::clamp(op.param2, 0.0, 200.0)/100);
+        cb.keyRgb[2] = float(std::clamp(op.param3, 0.0, 200.0)/100);
+        break;
+    case Fx::Tritone: cb.effect = ThreeTone; cb.amount = float(unit(op.param1)); break;
+    case Fx::PhotoFilter: cb.effect = Photo; cb.amount = float(unit(op.param1/100)); break;
+    case Fx::Solarize: cb.effect = Solar; packLumaBounds(cb, op); break;
+    case Fx::BroadcastSafe: cb.effect = Broadcast; cb.amount = float(112*unit(op.param2)); break;
+    case Fx::LeaveColor: cb.effect = Leave; break;
+    case Fx::Scanlines:
+        cb.effect = Scan;
+        cb.steps = int(std::clamp(std::round(op.param1), 2.0, 20.0));
+        cb.amount = float(unit(op.param2)*unit(op.param3));
+        break;
+    case Fx::Halftone:
+        cb.effect = Dots;
+        cb.steps = int(std::clamp(std::round(op.param1), 2.0, 30.0));
+        break;
+    case Fx::Mirror: cb.effect = Reflect; cb.steps = int(std::round(op.param1)); break;
+    case Fx::Flip: cb.effect = FlipAxes; cb.steps = int(std::round(std::clamp(op.param1, 0.0, 2.0))); break;
+    case Fx::Fill: cb.effect = SolidFill; cb.amount = float(unit(op.param1)); break;
+    case Fx::GradientRamp:
+        cb.effect = Ramp;
+        cb.steps = std::trunc(op.param1) == 1;
+        cb.amount = float(unit(op.param3));
         break;
     default: break;
     }
@@ -2913,6 +3122,18 @@ bool GpuShaderPipeline::Impl::dispatchSingle(const QSize &size, ID3D11ShaderReso
     case Fx::Invert:
     case Fx::Posterize:
     case Fx::Threshold:
+    case Fx::ChannelMixer:
+    case Fx::Tritone:
+    case Fx::PhotoFilter:
+    case Fx::Solarize:
+    case Fx::BroadcastSafe:
+    case Fx::LeaveColor:
+    case Fx::Scanlines:
+    case Fx::Mirror:
+    case Fx::Flip:
+    case Fx::Fill:
+    case Fx::Halftone:
+    case Fx::GradientRamp:
     case Fx::Tint:
         if (!compileEffect(kToneHlsl, toneCS, errorOut)) return false;
         shader = toneCS.Get();
@@ -2991,8 +3212,8 @@ bool GpuShaderPipeline::Impl::dispatchSingle(const QSize &size, ID3D11ShaderReso
         pair[0] = float(value);
         pair[1] = float(value - pair[0]);
     };
-    const bool usesTable = effect == Wave || effect == Ripple || (effect == Vibrance && amount > 0);
-    using WarpTable = std::array<int, 8192>;
+    const bool usesTable = effect == Wave || effect == Ripple || (effect == Vibrance && amount > 0)
+        || op.type == Fx::LeaveColor || (op.type == Fx::Halftone && op.param2 == 0);
     if (usesTable && !warpCB) {
         D3D11_BUFFER_DESC desc{};
         desc.ByteWidth = sizeof(WarpTable);
@@ -3004,6 +3225,34 @@ bool GpuShaderPipeline::Impl::dispatchSingle(const QSize &size, ID3D11ShaderReso
     }
     if (effect == ToneLut) {
         packTone(cb, op);
+        if (cb.effect == Leave) {
+            WarpTable ties{};
+            packLeaveColor(cb, op, ties);
+            context->UpdateSubresource(warpCB.Get(), 0, nullptr, ties.data(), 0, 0);
+        } else if (cb.effect == Dots || cb.effect == Ramp) {
+            const double angle = op.param2 * pi / 180.0;
+            const double dx = std::cos(angle), dy = std::sin(angle);
+            cb.cx = (w-1)*0.5f;
+            cb.cy = (h-1)*0.5f;
+            if (cb.effect == Dots) {
+                storePair(cb.lensLinear, dx);
+                storePair(cb.lensLinear+2, dy);
+                if (op.param2 == 0) {
+                    cb.horizontal = 1;
+                    WarpTable ties{};
+                    packDotTies(cb.steps, ties);
+                    context->UpdateSubresource(warpCB.Get(), 0, nullptr, ties.data(), 0, 0);
+                }
+            } else if (cb.steps == 1) {
+                cb.invFalloff = float(1/std::max(1e-9, std::hypot(double(cb.cx), double(cb.cy))));
+            } else {
+                const double x = (w-1)*dx, y = (h-1)*dy;
+                cb.dx = float(dx);
+                cb.dy = float(dy);
+                cb.radius = float(std::min(0.0,x)+std::min(0.0,y));
+                cb.invFalloff = float(1/std::max(1e-9, std::abs(x)+std::abs(y)));
+            }
+        }
     } else if (effect == Chroma || effect == Color) {
         cb.keyRgb[0] = float(op.keyColor.red());
         cb.keyRgb[1] = float(op.keyColor.green());
@@ -3230,7 +3479,8 @@ QImage GpuShaderPipeline::Impl::runEffects(const QImage &src, const std::vector<
             return {};
         }
         current = target;
-        format = rgbOutput(op.type) ? QImage::Format_RGB888 : QImage::Format_ARGB32;
+        if (op.type != Fx::Flip) // QImage::mirrored preserves its input format.
+            format = rgbOutput(op.type) ? QImage::Format_RGB888 : QImage::Format_ARGB32;
         if (carry) {
             format = QImage::Format_RGBA8888;
             if (roto::effectMovesPixels(op.type)) {
@@ -3302,8 +3552,14 @@ bool validFusion(const QImage &src, const GpuClipChainParams &params, const std:
 void recordEffectInvocations(const std::vector<GpuEffectOp> &ops)
 {
     for (const auto &op : ops) {
+        // The CPU counts these calls even for a neutral parameter.
+        if ((op.type == Fx::BroadcastSafe || op.type == Fx::LeaveColor)
+            && videoeffect::safeLeaveColorEnabledForTest())
+            videoeffect::recordSafeLeaveColorInvocation();
         if (inactive(op)) continue;
-        if (op.type == Fx::LensDistortion)
+        if (op.type == Fx::Flip)
+            videoeffect::recordFlipInvocation();
+        else if (op.type == Fx::LensDistortion)
             VideoEffectProcessor::recordLensDistortionInvocation();
         else if (op.type == Fx::LumaKey || op.type == Fx::ColorKey)
             videoeffect::recordKeyerInvocation();
@@ -3341,8 +3597,10 @@ QImage GpuShaderPipeline::applyEffectChain(const QImage &src, const std::vector<
         if (errorOut) *errorOut = QStringLiteral("Unsupported GPU effect or image");
         return {};
     }
-    if (!active)
+    if (!active) {
+        recordEffectInvocations(ops);
         return src;
+    }
     if (!isInitialized()) {
         if (errorOut) *errorOut = QStringLiteral("GpuShaderPipeline not initialized");
         return {};
@@ -3690,8 +3948,10 @@ QImage tryGpuApplyEffectChain(const QImage &src, const std::vector<GpuEffectOp> 
     bool active;
     if (!validateEffects(src, ops, active) || !gpuShaderPipeEnabled() || isGpuCircuitBroken())
         return {};
-    if (!active)
+    if (!active) {
+        recordEffectInvocations(ops);
         return src;
+    }
     const QImage out = GpuShaderPipeline::runSharedEffect([&](GpuShaderPipeline &pipe) {
         return pipe.m_impl->runEffects(src, ops, gpuMsOut, nullptr);
     });

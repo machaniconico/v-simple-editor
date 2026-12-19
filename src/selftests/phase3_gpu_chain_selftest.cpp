@@ -1,5 +1,5 @@
 // Phase 3 Track B: VRAM 常駐 GPU チェーンと本番耐性の R3 受け入れセルフテスト。
-//   runGpuChainParitySelftest        (--selftest=gpu-chain-parity, 32 gates)
+//   runGpuChainParitySelftest        (--selftest=gpu-chain-parity, 35 gates)
 //     G1: identity チェーンの bit-exact (maxChannelDiff == 0)
 //     G2: 非 identity の Grade / FX で alpha を保持 (alphaDiff == 0)
 //     G3: runFullClipChain vs processGrade -> processFx (maxDiff <= 2, MSE <= 1.0)
@@ -19,6 +19,7 @@
 //     G10-G12: Glow, 3-pass BoxBlur, Mosaic の CPU parity と境界条件。
 //     G13-G16: RGBSplit, FindEdges, LensDistortion and VRAM effect chains.
 //     G17-G20: DirectionalBlur, Emboss, WaveWarp and Ripple CPU parity.
+//     G33-G35: Phase 10 effects, grade fusion, exact-input guards and 4K timing.
 //     G29-G32: Color/tone, fused spatial chain, transitions and 4K timing.
 //     G23-G28: Keyers, Bulge, Twirl and Vibrance CPU and timeline parity.
 //     G22: Native RGBA64 precision, alpha, RAW parity and 4K timing.
@@ -1953,6 +1954,116 @@ int runGpuChainParitySelftest()
             ok &= transitionMs[1] < 50 && chainMs[1] < 50;
         gate("G32_4KTransitionAndToneTiming", ok, QStringLiteral("median transitionMs=%1 chainMs=%2 rgb=%3")
              .arg(transitionMs[1]).arg(chainMs[1]).arg(d.maxRgb));
+    }
+
+    const auto colored = [](Op op, QColor color) {
+        op.keyColor = color;
+        return op;
+    };
+    const auto fill = colored({Fx::Fill, 0.28}, QColor(23, 185, 71, 0));
+    const auto ramp = colored({Fx::GradientRamp, 0, -137, 0.65}, QColor(240, 49, 117));
+    const auto leave = colored({Fx::LeaveColor, 0.15, 0.9}, QColor(252, 0, 15));
+    const auto photo = colored({Fx::PhotoFilter, 65}, QColor(255, 127, 33));
+    const std::vector<Op> phase10Chain{{Fx::Flip, 2}, {Fx::Mirror, 1}, {Fx::ChannelMixer, 75, 90, 100},
+                                      {Fx::Scanlines, 4, 0.45, 0.8}, fill, ramp};
+    {
+        QImage input = makeTestImage(257, 145);
+        // Strict solarization ties and inclusive HSV boundaries on both sides of red.
+        for (int i = 0; i < 256; ++i) {
+            input.setPixelColor(i, 0, QColor(i,i,i,i));
+            input.setPixelColor(i, 1, QColor(240,i,0,64));
+            input.setPixelColor(i, 2, QColor(240,0,i,128));
+        }
+        bool ok = true;
+        // Identity grading exercises the fused alpha carrier without
+        // introducing a grade rounding difference before a hard cutoff.
+        gpupipe::GpuClipChainParams identity;
+        identity.hasGrade = true;
+        auto check = [&](const QImage &image, const Op &op) {
+            const auto cpu = VideoEffectProcessor::applyEffect(image, toEffect(op));
+            QString err;
+            double ms = 0;
+            const auto direct = gpu.applyEffectChain(image, {op}, &ms, &err);
+            const auto shared = gpupipe::tryGpuApplyEffectChain(image, {op});
+            const auto fused = gpu.applyGradeAndEffectChain(image, identity, {op});
+            ok &= fused == direct.convertToFormat(QImage::Format_RGBA8888);
+            const auto d = compareRgba(cpu, direct);
+            std::cout << "  phase10=" << int(op.type) << " p1=" << op.param1
+                      << " rgb/alpha=" << d.maxRgb << "/" << d.maxAlpha
+                      << " ms=" << ms << " err=" << err.toStdString() << "\n";
+            ok &= d.maxRgb <= 2 && d.maxAlpha == 0 && direct.format() == cpu.format()
+               && direct == shared && ms > 0;
+        };
+        for (const auto &op : phase10Chain) check(input, op);
+        for (const auto &op : std::vector<Op>{
+                 {Fx::ChannelMixer, 210, -10, 113.5}, colored({Fx::Tritone, 0.8}, QColor(44,11,91)),
+                 photo, colored({Fx::PhotoFilter, 120}, Qt::black), {Fx::Solarize, 128},
+                 {Fx::Solarize, 54.213}, {Fx::BroadcastSafe, 0, 0.62}, {Fx::BroadcastSafe, 0, 0},
+                 leave, colored({Fx::LeaveColor, 1.0/6, 1}, Qt::red),
+                 {Fx::Scanlines, 2.5, 1.2, 0.75}, {Fx::Halftone, 6.5, 27},
+                 {Fx::Halftone, 4, 0}, {Fx::Mirror, 0}, {Fx::Mirror, 2}, {Fx::Mirror, 3},
+                 {Fx::Flip, -1}, {Fx::Flip, 0.5}, colored({Fx::GradientRamp, 1, 90, 1}, Qt::blue)})
+            check(input, op);
+        QImage dotTie = makeTestImage(4, 5);
+        dotTie.setPixelColor(0, 0, QColor(180, 248, 192, 64));
+        check(dotTie, {Fx::Halftone, 5, 0});
+        check(src.convertToFormat(QImage::Format_RGB888), {Fx::Flip, 5});
+        check(makeTestImage(1,1), {Fx::GradientRamp, 1, 0, 1});
+        for (const auto &op : std::vector<Op>{{Fx::ChannelMixer, 100, 100, 100}, {Fx::Tritone},
+                 {Fx::PhotoFilter}, {Fx::Solarize, 255}, {Fx::BroadcastSafe, 0.5, 1},
+                 {Fx::LeaveColor, 0.1, 0}, {Fx::Scanlines, 3, 0, 1}, {Fx::Mirror, -1},
+                 {Fx::Mirror, 4}, {Fx::Fill, -1}, {Fx::GradientRamp, 1, 0, 0}})
+            ok &= gpu.applyEffectChain(input, {op}).cacheKey() == input.cacheKey();
+        for (const Op &op : {Op{Fx::Fill, nanParam}, Op{Fx::Mirror, nanParam}}) {
+            ok &= !gpupipe::canGpuApplyEffect(input.size(), op);
+            ok &= gpu.applyEffectChain(input, {op}).isNull();
+        }
+        gate("G33_Phase10CpuParity", ok);
+    }
+    {
+        ClipInfo clip;
+        clip.isAdjustment = true;
+        clip.outPoint = clip.duration = 2;
+        clip.colorCorrection.gainB = -0.5;
+        for (const auto &op : phase10Chain) clip.effects.push_back(toEffect(op));
+        gpupipe::GpuClipChainParams grade;
+        grade.hasGrade = true;
+        grade.grade.gain[2] = 0.5f;
+        auto timeline = [&](bool enabled) {
+            qputenv(kPipeEnv, enabled ? "1" : "0");
+            return tlrender::applyClipFxStackFromSource(src, clip, 1);
+        };
+        const auto cpu = timeline(false);
+        const auto rendered = timeline(true);
+        const auto fused = gpu.applyGradeAndEffectChain(src, grade, phase10Chain);
+        const auto d = compareRgba(cpu, fused);
+        bool ok = d.maxRgb <= 2 && d.maxAlpha == 0 && fused == rendered;
+        clip.colorCorrection.liftR = 2.0 * (1.0 - 1e-7) / 255.0;
+        for (const auto &op : std::vector<Op>{{Fx::Solarize, 128}, leave, {Fx::Halftone, 7, 19}, photo}) {
+            clip.effects = {toEffect(fill), toEffect({Fx::Flip, 1}), toEffect(op)};
+            const auto reference = timeline(false);
+            const auto diff = compareRgba(reference, timeline(true));
+            ok &= diff.maxRgb <= 2 && diff.maxAlpha == 0;
+        }
+        gate("G34_Phase10GradeAndExactInput", ok, QStringLiteral("rgb=%1 alpha=%2")
+             .arg(d.maxRgb).arg(d.maxAlpha));
+    }
+    {
+        const auto uhd = makeTestImage(3840, 2160);
+        auto reference = uhd;
+        for (const auto &op : phase10Chain)
+            reference = VideoEffectProcessor::applyEffect(reference, toEffect(op));
+        const auto d = compareRgba(reference, gpu.applyEffectChain(uhd, phase10Chain));
+        bool ok = d.maxRgb <= 2 && d.maxAlpha == 0;
+        double samples[3]{};
+        for (double &ms : samples) {
+            const auto result = gpu.applyEffectChain(uhd, phase10Chain, &ms);
+            ok &= !result.isNull() && ms > 0;
+        }
+        std::sort(samples, samples+3);
+        if (gpu.adapterName().contains(QStringLiteral("5090"))) ok &= samples[1] < 50;
+        gate("G35_Phase10_4KChainTiming", ok, QStringLiteral("median chainMs=%1 rgb=%2 alpha=%3")
+             .arg(samples[1]).arg(d.maxRgb).arg(d.maxAlpha));
     }
 
     return gate.finish("gpu-chain-parity");

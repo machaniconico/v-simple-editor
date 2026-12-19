@@ -14,4 +14,10 @@ inline bool isKeyer(VideoEffectType type)
 bool keyersEnabledForTest();
 void recordKeyerInvocation();
 
+// GPU chains observe the same thread-local test switches as the CPU path.
+bool flipEnabledForTest();
+bool safeLeaveColorEnabledForTest();
+void recordFlipInvocation();
+void recordSafeLeaveColorInvocation();
+
 } // namespace videoeffect
