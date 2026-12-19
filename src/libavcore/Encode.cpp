@@ -752,42 +752,53 @@ bool FrameEncoder::openEncoderWithFallback(const EncodeRequest& req)
         const AVCodec* encoder = findAllowedEncoderByName(req, candidateName);
         if (!encoder) continue;
 
-        m_encCtx = avcodec_alloc_context3(encoder);
-        if (!m_encCtx) return false;
         m_activeEncoderName = encoder->name ? encoder->name : candidateName;
+        const bool tryHardwareMft = req.useHardwareAccel
+            && (m_activeEncoderName == "h264_mf" || m_activeEncoderName == "hevc_mf");
 
-        // Reset per-candidate HDR10 state so a rejected candidate cannot leak
-        // its metadata flag into the next one.
-        m_attachHdr10Metadata = false;
-
-        AVDictionary* opts = nullptr;
-        if (!configureEncoderContext(req, encoder, &opts)) {
-            // configureEncoderContext now fails (rather than silently
-            // downgrading) when an encoder cannot satisfy the request — e.g.
-            // an HDR10 export landing on the 8-bit-only h264_mf. Skip this
-            // candidate and continue the fallback chain instead of aborting
-            // the whole open, so a 10-bit-capable encoder further down the
-            // list (hevc_mf, hevc_nvenc, …) still gets its turn.
-            av_dict_free(&opts);
-            avcodec_free_context(&m_encCtx);
-            m_encCtx = nullptr;
-            m_activeEncoderName.clear();
+        for (bool hardwareMft = tryHardwareMft;; hardwareMft = false) {
+            m_encCtx = avcodec_alloc_context3(encoder);
+            if (!m_encCtx) return false;
             m_attachHdr10Metadata = false;
-            continue;
-        }
 
-        const int rc = avcodec_open2(m_encCtx, encoder, &opts);
-        av_dict_free(&opts);
-        if (rc >= 0) {
-            m_hwInUse = isVendorHardwareEncoderName(m_activeEncoderName);
-            return true;
+            AVDictionary* opts = nullptr;
+            // Advance to the next candidate if this codec cannot satisfy the
+            // request (for example, HDR10 on an 8-bit-only encoder).
+            if (!configureEncoderContext(req, encoder, &opts)) {
+                av_dict_free(&opts);
+                break;
+            }
+            if (hardwareMft) {
+                // Hardware MFTs typically accept NV12 for 8-bit video.
+                if (m_pixFmt == AV_PIX_FMT_YUV420P
+                    && encoderSupportsPixelFormat(encoder, AV_PIX_FMT_NV12)) {
+                    m_encCtx->pix_fmt = AV_PIX_FMT_NV12;
+                    m_pixFmt = AV_PIX_FMT_NV12;
+                }
+                av_dict_set(&opts, "hw_encoding", "1", 0);
+            }
+
+            const int rc = avcodec_open2(m_encCtx, encoder, &opts);
+            const bool hardwareOptionUnused = hardwareMft
+                && av_dict_get(opts, "hw_encoding", nullptr, 0);
+            av_dict_free(&opts);
+            if (rc >= 0 && !hardwareOptionUnused) {
+                m_hwInUse = hardwareMft || isVendorHardwareEncoderName(m_activeEncoderName);
+                std::fprintf(stderr, "FrameEncoder: active_encoder=%s hw_in_use=%d\n",
+                             m_activeEncoderName.c_str(), m_hwInUse ? 1 : 0);
+                return true;
+            }
+            if (!hardwareMft)
+                break;
+
+            // Retry the same codec with a fresh context and its standard
+            // software options before advancing to another encoder.
+            avcodec_free_context(&m_encCtx);
         }
 
         avcodec_free_context(&m_encCtx);
-        m_encCtx = nullptr;
         m_activeEncoderName.clear();
         m_attachHdr10Metadata = false;
-        m_hwInUse = false;
     }
 
     return false;

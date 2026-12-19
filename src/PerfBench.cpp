@@ -435,8 +435,8 @@ QJsonObject benchExport4k()
     request.fps = request.fpsNum = fps;
     request.fpsDen = 1;
     request.videoBitrateBits = bitrate;
+    // Keep the source on software Media Foundation, as in the baseline run.
     request.videoCodecName = "h264_mf";
-    request.useHardwareAccel = true;
 
     // Keep the Media Foundation fallback off QApplication's STA thread.
     QString fixtureError;
