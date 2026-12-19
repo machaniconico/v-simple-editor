@@ -680,6 +680,15 @@ QImage applyClipEffect(const QImage &input, const VideoEffect &effect, bool late
         case VideoEffectType::Bloom:
             gpu = gpupipe::tryGpuApplyBloom(input, effect.param1, effect.param2, effect.param3);
             break;
+        case VideoEffectType::Glow:
+            gpu = gpupipe::tryGpuApplyGlow(input, effect.param1, effect.param2, effect.param3);
+            break;
+        case VideoEffectType::Blur:
+            gpu = gpupipe::tryGpuApplyBoxBlur(input, effect.param1);
+            break;
+        case VideoEffectType::Mosaic:
+            gpu = gpupipe::tryGpuApplyMosaic(input, effect.param1);
+            break;
         case VideoEffectType::RadialBlur:
             gpu = gpupipe::tryGpuApplyRadialBlur(input, effect.param1, static_cast<int>(effect.param2));
             break;

@@ -1,6 +1,13 @@
 # NLE Feature Audit — v-simple-editor
 
-_Audit date: 2026-06-02 · 110 features classified · status independently spot-verified against source._
+_Audit date: 2026-06-02 (updated 2026-12-19) · 110 features classified · status independently spot-verified against source._
+
+> **2026-12-19 改訂サマリー（Wave 90–95 + PR #103/#104 + Phase 5 反映）**:
+> 初回監査（2026-06-02）以降に以下のギャップが解消・昇格済みです:
+> - **REAL / WIRED 昇格**: `audiorestore`（`libavcore::MediaDecoder` 実ファイル I/O + STFT オーバーラップ加算スペクトル減算 + 原子的 WAV 保存）、`loudness`（コンテナデコード対応）、`animexport`（RIFF `VP8X`/`ANIM`/`ANMF` アニメーション WebP + 内蔵 VP8L フォールバック）、`multicam`（`MultiCamDialog` 音声クロス相関同期結線）、`colormatch`（選択クリップへの LUT 自動適用）、`import` / `blender`（画像・メッシュ・EXR 先頭フレームのタイムライン取込結線）。
+> - **設定トグル / UX 案内整備**: `VEDITOR_GPU_COMPOSITE` / `VEDITOR_GPU_SHADER_PIPE` の UI 設定トグル、`WhisperTranscribeDialog` / `SubtitleTranslatorDialog` / 配信系ダイアログ（YouTube / Vimeo / Instagram / CloudRender / Twitch）の外部エンジン・クレデンシャル案内および Vimeo Authenticate 結線。
+> - **GPU FX 拡充（Phase 3–5）**: `GpuShaderPipeline`（D3D11 HLSL Compute Shader）に `GaussianBlur` / `Bloom` / `RadialBlur`（Spin & Zoom）/ `Sharpen` / `Vignette` / `Glow` / `BoxBlur` / `Mosaic` の 8 種を CPU パリティ（8bit 誤差 ≤ 2、`BoxBlur`/`Mosaic` は 0）で実装し `TimelineFrameRenderer` へ結線（`gpu-chain-parity` 12/12 PASS）。
+> - **未解消（外部依存・ライセンス制約）**: クラウド/SNS 配信の外部クレデンシャル必須項目、Dolby Vision RPU（ライセンス対象外）、16-bit HDR オーバーレイデコードプール。
 
 > **Scope & denominator caveat (revision note).** The first pass anchored on the **90 selftest-registered engines** plus their flags, which silently SKIPPED older, pre-"selftest-split-campaign" core subsystems that never got a selftest (transitions, undo/redo, color grading, scopes, markers, etc.). Those are added in **§3.1b**. This is a **feature-level** catalog (110 entries); MainWindow.cpp actually has **~251 `addAction` calls**, so many sub-actions of these features are not separately counted. Treat the percentages as a feature-level estimate, not an action-level census — and read them as a **lower bound on "usable"**, since the items most likely to be missing are WIRED core features.
 

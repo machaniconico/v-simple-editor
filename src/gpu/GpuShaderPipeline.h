@@ -96,7 +96,7 @@ public:
     QImage runFullClipChain(const QImage &src, const GpuClipChainParams &params,
                             double *gpuMsOut = nullptr, QString *errorOut = nullptr);
 
-    // CPU の VideoEffectProcessor::applyGaussianBlur / applyBloom と同じ式の GPU 版 (8bit 出力の差は 2 以内)。
+    // CPU の VideoEffectProcessor::applyGaussianBlur / applyBloom / applyGlow と同じ式の GPU 版 (8bit 出力の差は 2 以内)。
     // 入力は RGBA8888 / ARGB32 / RGB32 / RGBX8888、最大 8192px。出力は CPU と同じ Format_ARGB32
     // (非前乗算)。半径 / 強度が 0 以下の no-op は CPU と同じく入力をそのまま返す。
     // 不適格な入力・非有限のパラメータ・失敗時は null を返す。
@@ -104,6 +104,15 @@ public:
                              double *gpuMsOut = nullptr, QString *errorOut = nullptr);
     QImage applyBloom(const QImage &src, double threshold, double radius, double intensity,
                       double *gpuMsOut = nullptr, QString *errorOut = nullptr);
+
+    QImage applyGlow(const QImage &src, double threshold, double radius, double intensity,
+                     double *gpuMsOut = nullptr, QString *errorOut = nullptr);
+
+    // BoxBlur and Mosaic return RGB888. Integer radii and block sizes above 64 fall back to CPU.
+    QImage applyBoxBlur(const QImage &src, double radius,
+                        double *gpuMsOut = nullptr, QString *errorOut = nullptr);
+    QImage applyMosaic(const QImage &src, double blockSize,
+                       double *gpuMsOut = nullptr, QString *errorOut = nullptr);
 
     // RadialBlur returns ARGB32 (or the original for a no-op), Sharpen and Vignette RGB888.
     QImage applyRadialBlur(const QImage &src, double amount, int mode,
@@ -117,6 +126,9 @@ private:
     friend QImage tryGpuRunFullClipChain(const QImage &, const GpuClipChainParams &, double *);
     friend QImage tryGpuApplyGaussianBlur(const QImage &, double, double *);
     friend QImage tryGpuApplyBloom(const QImage &, double, double, double, double *);
+    friend QImage tryGpuApplyGlow(const QImage &, double, double, double, double *);
+    friend QImage tryGpuApplyBoxBlur(const QImage &, double, double *);
+    friend QImage tryGpuApplyMosaic(const QImage &, double, double *);
     friend QImage tryGpuApplyRadialBlur(const QImage &, double, int, double *);
     friend QImage tryGpuApplySharpen(const QImage &, double, double *);
     friend QImage tryGpuApplyVignette(const QImage &, double, double, double *);
@@ -150,6 +162,10 @@ QImage tryGpuRunFullClipChain(const QImage &src, const GpuClipChainParams &param
 QImage tryGpuApplyGaussianBlur(const QImage &src, double radius, double *gpuMsOut = nullptr);
 QImage tryGpuApplyBloom(const QImage &src, double threshold, double radius, double intensity,
                         double *gpuMsOut = nullptr);
+QImage tryGpuApplyGlow(const QImage &src, double threshold, double radius, double intensity,
+                       double *gpuMsOut = nullptr);
+QImage tryGpuApplyBoxBlur(const QImage &src, double radius, double *gpuMsOut = nullptr);
+QImage tryGpuApplyMosaic(const QImage &src, double blockSize, double *gpuMsOut = nullptr);
 QImage tryGpuApplyRadialBlur(const QImage &src, double amount, int mode, double *gpuMsOut = nullptr);
 QImage tryGpuApplySharpen(const QImage &src, double amount, double *gpuMsOut = nullptr);
 QImage tryGpuApplyVignette(const QImage &src, double intensity, double radius, double *gpuMsOut = nullptr);
