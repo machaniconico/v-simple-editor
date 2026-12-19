@@ -1,5 +1,5 @@
 // Phase 3 Track B: VRAM 常駐 GPU チェーンと本番耐性の R3 受け入れセルフテスト。
-//   runGpuChainParitySelftest        (--selftest=gpu-chain-parity, 21 gates)
+//   runGpuChainParitySelftest        (--selftest=gpu-chain-parity, 22 gates)
 //     G1: identity チェーンの bit-exact (maxChannelDiff == 0)
 //     G2: 非 identity の Grade / FX で alpha を保持 (alphaDiff == 0)
 //     G3: runFullClipChain vs processGrade -> processFx (maxDiff <= 2, MSE <= 1.0)
@@ -19,6 +19,7 @@
 //     G10-G12: Glow, 3-pass BoxBlur, Mosaic の CPU parity と境界条件。
 //     G13-G16: RGBSplit, FindEdges, LensDistortion and VRAM effect chains.
 //     G17-G20: DirectionalBlur, Emboss, WaveWarp and Ripple CPU parity.
+//     G22: Native RGBA64 precision, alpha, RAW parity and 4K timing.
 //     G21: LGG / LUT and effect-chain fusion, alpha carry and device removal.
 //   runGpuFallbackRobustnessSelftest (--selftest=gpu-fallback-robustness, 7 gates)
 //     G1: RGBA64 は GPU を辞退し、circuit breaker に数えない
@@ -1532,6 +1533,112 @@ int runGpuChainParitySelftest()
             ok &= !out.isNull() && d.maxAlpha == 0 && d.maxRgb <= 2 && !gpupipe::gpuConsecutiveFailureCount();
         }
         gate("G21_GradeAndEffectChainZeroCopyParity", ok);
+    }
+
+    {
+        gpupipe::resetGpuCircuitBreakerForTest();
+        QImage ramp(4097, 17, QImage::Format_RGBA64);
+        for (int y = 0; y < ramp.height(); ++y) {
+            auto *line = reinterpret_cast<QRgba64 *>(ramp.scanLine(y));
+            for (int x = 0; x < ramp.width(); ++x)
+                line[x] = QRgba64::fromRgba64(18000 + x, 12000 + y * 900, 44000 - x,
+                                              32001 + x + 100 * y);
+        }
+        gpupipe::GpuGradeParams raw;
+        raw.raw.enabled = true;
+        raw.raw.exposureEv = 0.4;
+        raw.raw.colorTempK = 6350;
+        const auto grade16 = makeChain(true, raw, false, {});
+        auto chain16 = makeChain(true, raw, true, makeFx(2, 0, 0.45f), cubePath);
+        chain16.grade.lutIntensity = 0.6f;
+        auto sharp16 = chain16;
+        sharp16.fx = makeFx(0, 0.8f, 0.45f);
+
+        int worst = 0;
+        int minLevels = 65536;
+        auto check16 = [&](const QImage &input, const QImage &out, const QImage &cpu = QImage()) {
+            if (out.size() != input.size() || out.format() != input.format())
+                return false;
+            std::vector<bool> seen(65536);
+            int levels = 0;
+            bool fine = false;
+            for (int y = 0; y < out.height(); ++y) {
+                const auto *in = reinterpret_cast<const QRgba64 *>(input.constScanLine(y));
+                const auto *line = reinterpret_cast<const QRgba64 *>(out.constScanLine(y));
+                const auto *expected = cpu.isNull() ? nullptr
+                    : reinterpret_cast<const QRgba64 *>(cpu.constScanLine(y));
+                for (int x = 0; x < out.width(); ++x) {
+                    const auto px = line[x];
+                    if (px.alpha() != in[x].alpha())
+                        return false;
+                    if (!seen[px.red()]) {
+                        seen[px.red()] = true;
+                        ++levels;
+                    }
+                    fine |= px.red() % 257 != 0;
+                    if (expected) {
+                        worst = std::max({worst, std::abs(int(px.red()) - expected[x].red()),
+                            std::abs(int(px.green()) - expected[x].green()),
+                            std::abs(int(px.blue()) - expected[x].blue())});
+                    }
+                }
+            }
+            minLevels = std::min(minLevels, levels);
+            return levels > 256 && fine && worst <= 512;
+        };
+        bool ok = true;
+        for (const auto &input : {ramp, ramp.convertToFormat(QImage::Format_RGBA64_Premultiplied)}) {
+            const QImage cpu = cameraraw::developFrame(input, raw.raw);
+            ok &= !cpu.isNull() && check16(input, gpu.processGrade16(input, raw), cpu);
+            ok &= check16(input, gpupipe::tryGpuRunFullClipChain16(input, grade16), cpu);
+            const QImage blurred = gpu.runFullClipChain16(input, chain16);
+            const QImage sharpened = gpupipe::tryGpuRunFullClipChain16(input, sharp16);
+            ok &= check16(input, blurred) && check16(input, sharpened);
+            ok &= blurred != sharpened && blurred != gpu.runFullClipChain16(input, grade16);
+        }
+
+        ClipInfo clip;
+        clip.cameraRaw = raw.raw;
+        clip.lutFilePath = cubePath;
+        clip.lutIntensity = 0.6;
+        auto timelineGrade = [&](const gpupipe::GpuClipChainParams &expected) {
+            const QImage out = tlrender::prepareClipSourceForEcho(ramp, clip, 0.0);
+            return check16(ramp, out) && out == gpu.runFullClipChain16(ramp, expected);
+        };
+        auto timelineChain = chain16;
+        timelineChain.hasFx = false;
+        ok &= timelineGrade(timelineChain);
+        clip.cameraRaw = {};
+        timelineChain.grade.raw = {};
+        ok &= timelineGrade(timelineChain);
+        clip.colorCorrection.liftR = 0.2;
+        timelineChain.grade.lift[0] = 0.1f;
+        timelineChain.grade.gain[0] = 1.1f;
+        ok &= timelineGrade(timelineChain);
+
+        for (const QImage &bad : {QImage(), src.convertToFormat(QImage::Format_RGBA8888),
+                                  QImage(8193, 1, QImage::Format_RGBA64), QImage(1, 8193, QImage::Format_RGBA64)}) {
+            ok &= gpu.processGrade16(bad, raw).isNull() && gpu.runFullClipChain16(bad, chain16).isNull();
+            ok &= declined(gpupipe::tryGpuRunFullClipChain16(bad, chain16));
+        }
+        auto invalid = chain16;
+        invalid.grade.raw.tint = nanParam;
+        ok &= gpu.processGrade16(ramp, invalid.grade).isNull() && gpu.runFullClipChain16(ramp, invalid).isNull();
+        ok &= declined(gpupipe::tryGpuRunFullClipChain16(ramp, invalid));
+        invalid = chain16;
+        invalid.grade.gamma[1] = std::numeric_limits<float>::infinity();
+        ok &= declined(gpupipe::tryGpuRunFullClipChain16(ramp, invalid));
+        invalid = chain16;
+        invalid.fx.blurRadius = std::numeric_limits<float>::quiet_NaN();
+        ok &= declined(gpupipe::tryGpuRunFullClipChain16(ramp, invalid));
+
+        const QImage uhd = ramp.scaled(3840, 2160);
+        double ms = 0;
+        const QImage result = gpu.runFullClipChain16(uhd, chain16, &ms);
+        ok &= result.size() == QSize(3840, 2160) && result.format() == QImage::Format_RGBA64 && ms > 0;
+        gate("G22_Rgba64GpuGradeAndFxPrecision16", ok,
+             QStringLiteral("minRedLevels=%1 maxRawDiff16=%2 4K RGBA64 Grade+FX=%3 ms")
+                 .arg(minLevels).arg(worst).arg(ms, 0, 'f', 2));
     }
 
     return gate.finish("gpu-chain-parity");

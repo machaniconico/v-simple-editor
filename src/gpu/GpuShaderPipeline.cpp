@@ -972,6 +972,29 @@ bool supportedImage(const QImage &src)
     return supportedImageSize(src) && src.depth() <= 32;
 }
 
+bool validClip16(const QImage &src, const GpuGradeParams &grade, const GpuFxParams &fx)
+{
+#ifndef Q_OS_WIN
+    Q_UNUSED(src); Q_UNUSED(grade); Q_UNUSED(fx);
+    return false;
+#else
+    if (!supportedImageSize(src) || (src.format() != QImage::Format_RGBA64
+        && src.format() != QImage::Format_RGBA64_Premultiplied))
+        return false;
+    for (int i = 0; i < 3; ++i)
+        if (!std::isfinite(grade.lift[i]) || !std::isfinite(grade.gamma[i]) || !std::isfinite(grade.gain[i]))
+            return false;
+    const auto &raw = grade.raw;
+    return canGpuAccelerateCameraRaw(raw) && std::isfinite(raw.exposureEv)
+        && std::isfinite(raw.colorTempK) && std::isfinite(raw.tint)
+        && std::isfinite(raw.highlightRecovery) && std::isfinite(raw.shadowLift)
+        && std::isfinite(raw.contrast) && std::isfinite(raw.saturation)
+        && std::isfinite(grade.lutIntensity) && std::isfinite(fx.blurRadius)
+        && std::isfinite(fx.sharpenAmount) && std::isfinite(fx.vignetteStrength)
+        && std::isfinite(fx.vignetteRadius);
+#endif
+}
+
 // The explicit grade APIs produce RGBA8888, including for 16-bit PNG/DNG inputs.
 bool supportedGradeImage(const QImage &src)
 {
@@ -1040,6 +1063,7 @@ struct PreparedClip {
     QImage rgba;
     GpuGradeParams grade;
     GpuFxParams fx;
+    bool premultiplied = false;
     bool gradeActive = false;
     bool fxActive = false;
     PreparedLut lut;
@@ -1114,6 +1138,18 @@ struct GpuShaderPipeline::Impl {
     ComPtr<ID3D11ShaderResourceView> lutSrv;
 
     // Reusable staging & scratch textures to prevent per-frame D3D11 deferred-free spikes
+    struct Texture16 {
+        ComPtr<ID3D11Texture2D> tex;
+        ComPtr<ID3D11ShaderResourceView> srv;
+        ComPtr<ID3D11UnorderedAccessView> uav;
+        Surface view() const { return {tex.Get(), srv.Get(), uav.Get()}; }
+    };
+    struct {
+        QSize size;
+        Texture16 src, dst, fxMid, fxTmp;
+        ComPtr<ID3D11Texture2D> staging;
+    } pool16;
+
     mutable QSize cachedStagingSize;
     mutable ComPtr<ID3D11Texture2D> cachedStagingTex;
     mutable QSize cachedGradeSize;
@@ -1235,7 +1271,8 @@ struct GpuShaderPipeline::Impl {
     }
 
     bool uploadRgbaLut(int gridSize, const float *rgba, QString *errorOut);
-    void dispatchFxPasses(ID3D11ShaderResourceView *input, int w, int h, const GpuFxParams &fx);
+    void dispatchFxPasses(ID3D11ShaderResourceView *input, int w, int h, const GpuFxParams &fx,
+                          Surface mid, Surface blur, ID3D11UnorderedAccessView *output);
 
     bool ensureGradeTextures(const QImage &rgba) const
     {
@@ -1306,14 +1343,15 @@ struct GpuShaderPipeline::Impl {
 
     bool createOutputTexture2D(int w, int h, ComPtr<ID3D11Texture2D> &tex,
                                ComPtr<ID3D11UnorderedAccessView> &uav,
-                               ComPtr<ID3D11ShaderResourceView> *srvOut = nullptr) const
+                               ComPtr<ID3D11ShaderResourceView> *srvOut = nullptr,
+                               DXGI_FORMAT format = DXGI_FORMAT_R8G8B8A8_UNORM) const
     {
         D3D11_TEXTURE2D_DESC desc{};
         desc.Width = static_cast<UINT>(w);
         desc.Height = static_cast<UINT>(h);
         desc.MipLevels = 1;
         desc.ArraySize = 1;
-        desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        desc.Format = format;
         desc.SampleDesc.Count = 1;
         desc.Usage = D3D11_USAGE_DEFAULT;
         desc.BindFlags = D3D11_BIND_UNORDERED_ACCESS | (srvOut ? D3D11_BIND_SHADER_RESOURCE : 0u);
@@ -1329,42 +1367,77 @@ struct GpuShaderPipeline::Impl {
         return true;
     }
 
+    bool uploadTexture2D16(const QImage &rgba, bool fx)
+    {
+        if (pool16.size != rgba.size()) {
+            pool16 = {};
+            pool16.size = rgba.size();
+        }
+        auto ensure = [&](Texture16 &t) {
+            if (t.srv)
+                return true;
+            Texture16 fresh;
+            if (!createOutputTexture2D(rgba.width(), rgba.height(), fresh.tex, fresh.uav,
+                                       std::addressof(fresh.srv), DXGI_FORMAT_R16G16B16A16_UNORM))
+                return false;
+            t = std::move(fresh);
+            return true;
+        };
+        if (!ensure(pool16.src) || !ensure(pool16.dst)
+            || (fx && (!ensure(pool16.fxMid) || !ensure(pool16.fxTmp))))
+            return false;
+        context->UpdateSubresource(pool16.src.tex.Get(), 0, nullptr, rgba.constBits(),
+                                   static_cast<UINT>(rgba.bytesPerLine()), 0);
+        return true;
+    }
+
+    QImage readbackTexture2D16(ID3D11Texture2D *tex, bool premultiplied)
+    {
+        QImage out = readback(tex, pool16.size, pool16.staging, QImage::Format_RGBA64);
+        if (premultiplied)
+            out.convertTo(QImage::Format_RGBA64_Premultiplied);
+        return out;
+    }
+
     QImage readbackTexture2D(ID3D11Texture2D *tex, int w, int h) const
     {
-        const QSize sz(w, h);
-        if (cachedStagingSize != sz || !cachedStagingTex) {
+        if (cachedStagingSize != QSize(w, h)) {
             cachedStagingTex.Reset();
+            cachedStagingSize = QSize(w, h);
+        }
+        return readback(tex, cachedStagingSize, cachedStagingTex, QImage::Format_RGBA8888);
+    }
+
+    QImage readback(ID3D11Texture2D *tex, const QSize &size, ComPtr<ID3D11Texture2D> &staging,
+                    QImage::Format format) const
+    {
+        if (!staging) {
             D3D11_TEXTURE2D_DESC desc{};
-            desc.Width = static_cast<UINT>(w);
-            desc.Height = static_cast<UINT>(h);
-            desc.MipLevels = 1;
-            desc.ArraySize = 1;
-            desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-            desc.SampleDesc.Count = 1;
+            tex->GetDesc(&desc);
+            desc.BindFlags = 0;
             desc.Usage = D3D11_USAGE_STAGING;
             desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-            if (FAILED(device->CreateTexture2D(&desc, nullptr, cachedStagingTex.GetAddressOf())))
+            if (FAILED(device->CreateTexture2D(&desc, nullptr, staging.GetAddressOf())))
                 return {};
-            cachedStagingSize = sz;
         }
-        context->CopyResource(cachedStagingTex.Get(), tex);
+        context->CopyResource(staging.Get(), tex);
 
         D3D11_MAPPED_SUBRESOURCE mapped{};
-        if (FAILED(context->Map(cachedStagingTex.Get(), 0, D3D11_MAP_READ, 0, &mapped)))
+        if (FAILED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)))
             return {};
 
-        QImage out(w, h, QImage::Format_RGBA8888);
+        QImage out(size, format);
         if (out.isNull()) {
-            context->Unmap(cachedStagingTex.Get(), 0);
+            context->Unmap(staging.Get(), 0);
             return {};
         }
-        const int rowBytes = w * 4;
-        for (int y = 0; y < h; ++y) {
+        const int rowBytes = size.width() * (out.depth() / 8);
+        for (int y = 0; y < size.height(); ++y) {
             std::memcpy(out.scanLine(y),
                         static_cast<const uint8_t *>(mapped.pData) + y * mapped.RowPitch,
                         static_cast<size_t>(rowBytes));
         }
-        context->Unmap(cachedStagingTex.Get(), 0);
+        context->Unmap(staging.Get(), 0);
         return out;
     }
 
@@ -1614,6 +1687,22 @@ QImage GpuShaderPipeline::processGrade(const QImage &src, const GpuGradeParams &
     return m_impl->runPrepared(clip, gpuMsOut, errorOut);
 }
 
+QImage GpuShaderPipeline::processGrade16(const QImage &src, const GpuGradeParams &params,
+                                         double *gpuMsOut, QString *errorOut)
+{
+    if (gpuMsOut) *gpuMsOut = 0.0;
+    if (!validClip16(src, params, {}) || !isInitialized())
+        return {};
+    PreparedClip clip;
+    clip.premultiplied = src.format() == QImage::Format_RGBA64_Premultiplied;
+    clip.rgba = src.convertToFormat(QImage::Format_RGBA64);
+    if (clip.rgba.isNull())
+        return {};
+    clip.grade = params;
+    clip.gradeActive = true;
+    return m_impl->runPrepared(clip, gpuMsOut, errorOut);
+}
+
 QImage GpuShaderPipeline::compositeLayers(const QImage &base, const QImage &top,
                                           GpuBlendMode mode, float opacity,
                                           double *gpuMsOut, QString *errorOut)
@@ -1742,7 +1831,8 @@ bool GpuShaderPipeline::Impl::uploadRgbaLut(int gridSize, const float *rgba, QSt
 }
 
 void GpuShaderPipeline::Impl::dispatchFxPasses(ID3D11ShaderResourceView *input, int w, int h,
-                                               const GpuFxParams &fx)
+                                               const GpuFxParams &fx, Surface mid, Surface blur,
+                                               ID3D11UnorderedAccessView *output)
 {
     // 巨大値 / inf を int にキャストすると UB なので、float のまま上限 20 (GpuFxParams の範囲、
     // 従来の int 側の上限と同じ) に丸めてから ceil / キャストする。非有限はぼかしなし。
@@ -1780,8 +1870,8 @@ void GpuShaderPipeline::Impl::dispatchFxPasses(ID3D11ShaderResourceView *input, 
     };
 
     if (radius > 0) {
-        dispatchBlur1D(input, cachedMidHUav.Get(), true);
-        dispatchBlur1D(cachedMidHSrv.Get(), cachedBlurUav.Get(), false);
+        dispatchBlur1D(input, mid.uav, true);
+        dispatchBlur1D(mid.srv, blur.uav, false);
     }
 
     FxPostCB postCb{};
@@ -1796,9 +1886,9 @@ void GpuShaderPipeline::Impl::dispatchFxPasses(ID3D11ShaderResourceView *input, 
     ID3D11Buffer *cbs[1] = {fxPostCB.Get()};
     ID3D11ShaderResourceView *srvs[2] = {
         input,
-        (radius > 0) ? cachedBlurSrv.Get() : input
+        (radius > 0) ? blur.srv : input
     };
-    ID3D11UnorderedAccessView *uavs[1] = {cachedDstUav.Get()};
+    ID3D11UnorderedAccessView *uavs[1] = {output};
     context->CSSetShader(fxPostCS.Get(), nullptr, 0);
     context->CSSetConstantBuffers(0, 1, cbs);
     context->CSSetShaderResources(0, 2, srvs);
@@ -1933,7 +2023,7 @@ PreparedLut prepareLut(const QString &path)
 }
 
 PreparedClip prepareClip(const QImage &src, const GpuClipChainParams &params, QString *errorOut,
-                         const std::vector<GpuEffectOp> *effects = nullptr)
+                         const std::vector<GpuEffectOp> *effects = nullptr, bool rgba64 = false)
 {
     PreparedClip clip;
     if (params.hasGrade) {
@@ -1953,7 +2043,8 @@ PreparedClip prepareClip(const QImage &src, const GpuClipChainParams &params, QS
         clip.fxActive = true;
         clip.fx = params.fx;
     }
-    clip.rgba = src.convertToFormat(QImage::Format_RGBA8888);
+    clip.premultiplied = rgba64 && src.format() == QImage::Format_RGBA64_Premultiplied;
+    clip.rgba = src.convertToFormat(rgba64 ? QImage::Format_RGBA64 : QImage::Format_RGBA8888);
     // 呼び出し側は有効な src だけを渡すので、null は確保失敗。QImage は投げないのでここで投げる。
     if (clip.rgba.isNull())
         throw std::bad_alloc();
@@ -2031,25 +2122,40 @@ QImage GpuShaderPipeline::Impl::runPrepared(const PreparedClip &clip, double *gp
 
     QElapsedTimer timer;
     timer.start();
-    if (!ensureGradeTextures(clip.rgba) || (clip.fxActive && !ensureAuxTextures(clip.rgba.size()))) {
+    const bool rgba64 = clip.rgba.format() == QImage::Format_RGBA64;
+    const bool ready = rgba64 ? uploadTexture2D16(clip.rgba, clip.fxActive)
+                              : ensureGradeTextures(clip.rgba) && (!clip.fxActive || ensureAuxTextures(clip.rgba.size()));
+    if (!ready) {
         if (errorOut) *errorOut = QStringLiteral("Failed to allocate GPU clip textures");
         return {};
     }
     const int w = clip.rgba.width();
     const int h = clip.rgba.height();
-    auto *input = cachedSrcSrv.Get();
+    Surface input{cachedSrcTex.Get(), cachedSrcSrv.Get(), nullptr};
+    Surface output{cachedDstTex.Get(), cachedDstSrv.Get(), cachedDstUav.Get()};
+    Surface mid{cachedMidHTex.Get(), cachedMidHSrv.Get(), cachedMidHUav.Get()};
+    Surface blur{cachedBlurTex.Get(), cachedBlurSrv.Get(), cachedBlurUav.Get()};
+    if (rgba64) {
+        input = pool16.src.view();
+        output = pool16.dst.view();
+        mid = pool16.fxMid.view();
+        blur = pool16.fxTmp.view();
+    }
     if (clip.gradeActive) {
-        // The unused blend input doubles as an RGBA8 UNORM grade target. Its
-        // store/load rounds exactly as the sequential readback and re-upload.
-        dispatchGradePass(input, clip.fxActive ? cachedTopUav.Get() : cachedDstUav.Get(),
-                          w, h, clip.grade);
-        if (clip.fxActive)
-            input = cachedTopSrv.Get();
+        // After grading, the 16-bit upload surface is free for the FX result.
+        // The 8-bit upload surface has no UAV, so keep using the blend scratch.
+        const Surface graded = clip.fxActive && !rgba64
+            ? Surface{cachedTopTex.Get(), cachedTopSrv.Get(), cachedTopUav.Get()} : output;
+        dispatchGradePass(input.srv, graded.uav, w, h, clip.grade);
+        if (clip.fxActive && rgba64)
+            output = input;
+        input = graded;
     }
     if (clip.fxActive)
-        dispatchFxPasses(input, w, h, clip.fx);
+        dispatchFxPasses(input.srv, w, h, clip.fx, mid, blur, output.uav);
 
-    QImage out = readbackTexture2D(cachedDstTex.Get(), w, h);
+    QImage out = rgba64 ? readbackTexture2D16(output.tex, clip.premultiplied)
+                        : readbackTexture2D(output.tex, w, h);
     if (out.isNull() && errorOut) *errorOut = QStringLiteral("GPU clip readback failed");
     if (gpuMsOut) *gpuMsOut = static_cast<double>(timer.nsecsElapsed()) / 1e6;
     return out;
@@ -2057,6 +2163,23 @@ QImage GpuShaderPipeline::Impl::runPrepared(const PreparedClip &clip, double *gp
     Q_UNUSED(clip); Q_UNUSED(gpuMsOut); Q_UNUSED(errorOut);
     return {};
 #endif
+}
+
+QImage GpuShaderPipeline::runFullClipChain16(const QImage &src, const GpuClipChainParams &params,
+                                              double *gpuMsOut, QString *errorOut)
+{
+    if (gpuMsOut) *gpuMsOut = 0.0;
+    if (!validClip16(src, params.grade, params.fx) || !isInitialized())
+        return {};
+    try {
+        const auto clip = prepareClip(src, params, errorOut, nullptr, true);
+        if (clip.rgba.isNull())
+            return {};
+        return clip.identity() ? src : m_impl->runPrepared(clip, gpuMsOut, errorOut);
+    } catch (const std::bad_alloc &) {
+        if (errorOut) *errorOut = QStringLiteral("GPU clip allocation failed");
+        return {};
+    }
 }
 
 QImage GpuShaderPipeline::runFullClipChain(const QImage &src, const GpuClipChainParams &params,
@@ -2764,6 +2887,11 @@ QImage tryGpuRunFullClipChain(const QImage &src, const GpuClipChainParams &param
     return GpuShaderPipeline::runSharedClip(src, params, nullptr, gpuMsOut);
 }
 
+QImage tryGpuRunFullClipChain16(const QImage &src, const GpuClipChainParams &params, double *gpuMsOut)
+{
+    return GpuShaderPipeline::runSharedClip(src, params, nullptr, gpuMsOut, true);
+}
+
 QImage tryGpuApplyGradeAndEffectChain(const QImage &src, const GpuClipChainParams &params,
                                       const std::vector<GpuEffectOp> &ops, double *gpuMsOut)
 {
@@ -2771,7 +2899,7 @@ QImage tryGpuApplyGradeAndEffectChain(const QImage &src, const GpuClipChainParam
 }
 
 QImage GpuShaderPipeline::runSharedClip(const QImage &src, const GpuClipChainParams &params,
-                                        const std::vector<GpuEffectOp> *ops, double *gpuMsOut)
+                                        const std::vector<GpuEffectOp> *ops, double *gpuMsOut, bool rgba64)
 {
     g_lastCallTransientFailure = false;
     if (gpuMsOut) *gpuMsOut = 0.0;
@@ -2781,7 +2909,7 @@ QImage GpuShaderPipeline::runSharedClip(const QImage &src, const GpuClipChainPar
         || (params.hasFx && (!std::isfinite(params.fx.blurRadius) || !std::isfinite(params.fx.sharpenAmount)
             || !std::isfinite(params.fx.vignetteStrength) || !std::isfinite(params.fx.vignetteRadius))))
         return {};
-    if (!supportedImage(src) || isGpuCircuitBroken())
+    if ((rgba64 ? !validClip16(src, params.grade, params.fx) : !supportedImage(src)) || isGpuCircuitBroken())
         return {};
     if (params.hasGrade && !params.grade.raw.isDefault() && !canGpuAccelerateCameraRaw(params.grade.raw))
         return {};
@@ -2790,7 +2918,7 @@ QImage GpuShaderPipeline::runSharedClip(const QImage &src, const GpuClipChainPar
     // 一過性の失敗として遮断器に数える。
     PreparedClip clip;
     try {
-        clip = prepareClip(src, params, nullptr, ops);
+        clip = prepareClip(src, params, nullptr, ops, rgba64);
     } catch (const std::bad_alloc &) {
         g_lastCallTransientFailure = true;
         QMutexLocker lock(&g_gpuMutex);
@@ -2806,7 +2934,7 @@ QImage GpuShaderPipeline::runSharedClip(const QImage &src, const GpuClipChainPar
         return {};
     if (clip.identity()) {
         g_consecutiveFailures = 0;
-        return clip.rgba;
+        return rgba64 ? src : clip.rgba;
     }
 
     QImage out;

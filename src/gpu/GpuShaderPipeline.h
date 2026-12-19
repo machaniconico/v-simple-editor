@@ -89,6 +89,13 @@ public:
     QImage processGrade(const QImage &src, const GpuGradeParams &params,
                         double *gpuMsOut = nullptr, QString *errorOut = nullptr);
 
+    // Native RGBA64 only. Both methods preserve alpha and premultiplication.
+    // processGrade16 uses the explicitly uploaded LUT, the chain uses lutCubePath.
+    QImage processGrade16(const QImage &src, const GpuGradeParams &params,
+                          double *gpuMsOut = nullptr, QString *errorOut = nullptr);
+    QImage runFullClipChain16(const QImage &src, const GpuClipChainParams &params,
+                              double *gpuMsOut = nullptr, QString *errorOut = nullptr);
+
     // Runs premultiplied-aware blend composite in an HLSL compute pass.
     QImage compositeLayers(const QImage &base, const QImage &top,
                            GpuBlendMode mode, float opacity,
@@ -160,7 +167,8 @@ public:
 
 private:
     static QImage runSharedClip(const QImage &, const GpuClipChainParams &,
-                                const std::vector<GpuEffectOp> *, double *);
+                                const std::vector<GpuEffectOp> *, double *, bool rgba64 = false);
+    friend QImage tryGpuRunFullClipChain16(const QImage &, const GpuClipChainParams &, double *);
     friend QImage tryGpuRunFullClipChain(const QImage &, const GpuClipChainParams &, double *);
     friend QImage tryGpuApplyGradeAndEffectChain(const QImage &, const GpuClipChainParams &,
                                                  const std::vector<GpuEffectOp> &, double *);
@@ -189,6 +197,8 @@ QImage tryGpuDevelopAndLut3D(const QImage &src, const cameraraw::CameraRawParams
 QImage tryGpuApplyFx(const QImage &src, const GpuFxParams &fx);
 QImage tryGpuRunFullClipChain(const QImage &src, const GpuClipChainParams &params,
                               double *gpuMsOut = nullptr);
+QImage tryGpuRunFullClipChain16(const QImage &src, const GpuClipChainParams &params,
+                                double *gpuMsOut = nullptr);
 // 単体エフェクトの GPU 版 (スレッドセーフ)。パイプ無効・遮断器が開いている・不適格な入力・
 // 非有限のパラメータ・GaussianBlur の sigma < 0.5・WARP 不許可でハードウェアなしは null を返し、
 // 遮断器に数えない。GPU 実行時の失敗・デバイス作成後の初期化失敗・ホストの std::bad_alloc だけ

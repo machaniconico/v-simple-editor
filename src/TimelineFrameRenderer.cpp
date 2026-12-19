@@ -480,7 +480,7 @@ QImage decodeClipFrameNative(const QString &filePath, double sourceSec,
 
 // GPU ヘルパーが null を返した後に呼ぶ。この呼び出しスレッドの直前の GPU 呼び出しが一過性の失敗
 // だったときだけフレームをキャッシュ不可にする (スレッドローカルの判定なので他スレッドの失敗と混ざらない)。
-// 決定的な辞退 (遮断器が既に開いている / RGBA64 / 8192px 超 / LUT 不正 / D3D デバイスなし) は
+// 決定的な辞退 (遮断器が既に開いている / 8192px 超 / LUT 不正 / D3D デバイスなし) は
 // 判定を立てないので、CPU 出力はそのままキャッシュされる。
 void recordTransientGpuFallback()
 {
@@ -590,7 +590,7 @@ QImage tryGpuFullClipChainStage(const QImage &native, const ClipInfo &clip,
 // V1/overlay clip stays
 // byte-identical to the S2/S3 decode path (no format round-trip, no rounding).
 //
-// FORMAT: applyColorCorrection / applyLut both emit Format_RGB888. The rest of
+// FORMAT: Native GPU grades retain RGBA64. On the CPU, applyColorCorrection / applyLut both emit Format_RGB888. The rest of
 // renderFrameAt (scale + ARGB32_Premultiplied composite) expects the same
 // Format_RGBA8888 the decoder produced, so the graded result is converted back
 // to RGBA8888 before return — keeping the contract S2/S3 rely on.
@@ -615,7 +615,32 @@ QImage gradeClipNativeFrame(const QImage &native,
     // 遮断器が既に開いていれば GPU 段は一切試さず、CPU 出力を gpuBroken=true のキーでキャッシュさせる。
     const bool gpuPipeOn = gpupipe::gpuShaderPipeEnabled() && !gpupipe::isGpuCircuitBroken();
     const bool gpuRawOk = gpuPipeOn && gpupipe::canGpuAccelerateCameraRaw(clip.cameraRaw);
-    if (hasRaw && hasLut && !hasHsl && !hasColor && !hasCurves && gpuRawOk) {
+    const bool rgba64 = native.format() == QImage::Format_RGBA64
+        || native.format() == QImage::Format_RGBA64_Premultiplied;
+    if (rgba64 && gpuPipeOn && !hasHsl && !hasCurves) {
+        gpupipe::GpuClipChainParams chain;
+        if (hasRaw && !hasColor && gpuRawOk) {
+            chain.hasGrade = true;
+            chain.grade.raw = clip.cameraRaw;
+            if (hasLut) {
+                chain.grade.lutIntensity = static_cast<float>(clip.lutIntensity);
+                chain.lutCubePath = clip.lutFilePath;
+            }
+        } else if (!hasRaw && (hasColor || hasLut)) {
+            if (!buildGpuGrade(clip, effectiveColor, chain))
+                chain = {};
+        }
+        if (chain.hasGrade) {
+            const QImage graded = gpupipe::tryGpuRunFullClipChain16(native, chain);
+            if (!graded.isNull())
+                return graded;
+            recordTransientGpuFallback();
+        }
+    }
+    // Never retry a declined native grade through the byte pipeline.
+    const bool gpu8 = gpuPipeOn && !rgba64;
+    const bool raw8 = gpuRawOk && !rgba64;
+    if (hasRaw && hasLut && !hasHsl && !hasColor && !hasCurves && raw8) {
         if (const QImage fused = gpupipe::tryGpuDevelopAndLut3D(native, clip.cameraRaw, clip.lutFilePath, static_cast<float>(clip.lutIntensity)); !fused.isNull())
             return roto::clampAlphaToInput(native, fused.convertToFormat(QImage::Format_RGBA8888));
         recordTransientGpuFallback();
@@ -625,13 +650,13 @@ QImage gradeClipNativeFrame(const QImage &native,
     // LGG + LUT も融合しない: 急峻な 65^3 LUT が GPU / CPU の LGG の僅差を 2 LSB 超に増幅するので、
     // LGG は下の CPU 経路で 8bit 境界に揃えてから Stage 4 の tryGpuApplyLut3D に渡す。
     // GPU パイプがオフ (既定) か遮断器が開いているときは到達しない。
-    if (!hasRaw && hasColor && !hasHsl && !hasCurves && !hasLut && gpuPipeOn) {
+    if (!hasRaw && hasColor && !hasHsl && !hasCurves && !hasLut && gpu8) {
         if (const QImage chained = tryGpuFullClipChainStage(native, clip, effectiveColor); !chained.isNull())
             return roto::clampAlphaToInput(native, chained.convertToFormat(QImage::Format_RGBA8888));
     }
     if (hasRaw) {
-        const QImage gpuImg = gpuRawOk ? gpupipe::tryGpuDevelopCameraRaw(native, clip.cameraRaw) : QImage();
-        if (gpuRawOk && gpuImg.isNull())
+        const QImage gpuImg = raw8 ? gpupipe::tryGpuDevelopCameraRaw(native, clip.cameraRaw) : QImage();
+        if (raw8 && gpuImg.isNull())
             recordTransientGpuFallback();
         img = gpuImg.isNull() ? cameraraw::developFrame(native, clip.cameraRaw) : gpuImg;
     }
@@ -652,9 +677,9 @@ QImage gradeClipNativeFrame(const QImage &native,
 
     // Stage 4 — 3D LUT via opt-in GPU VRAM cache (GUI toggle or VEDITOR_GPU_SHADER_PIPE=1) or CPU SSOT.
     if (hasLut) {
-        const QImage gpuLut = gpuPipeOn
+        const QImage gpuLut = gpu8
             ? gpupipe::tryGpuApplyLut3D(img, clip.lutFilePath, static_cast<float>(clip.lutIntensity)) : QImage();
-        if (gpuPipeOn && gpuLut.isNull())
+        if (gpu8 && gpuLut.isNull())
             recordTransientGpuFallback();
         if (!gpuLut.isNull()) img = gpuLut;
         else if (const LutData lut = LutImporter::loadCubeFile(clip.lutFilePath); lut.isValid())
