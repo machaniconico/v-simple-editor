@@ -2228,7 +2228,7 @@ double safeUnit(double value, double fallback)
 QImage applySafeLeaveColor(const QImage &input, const VideoEffect &effect)
 {
     if (!safeLeaveColorEnabled || input.isNull()) return input;
-    if (safeLeaveColorCalls < 2147483647) ++safeLeaveColorCalls;
+    videoeffect::recordSafeLeaveColorInvocation();
     const bool broadcast = effect.type == VideoEffectType::BroadcastSafe;
     if (broadcast && effect.param1 >= 0.5) return input; // Already 8-bit RGB.
     const double amount = safeUnit(effect.param2, 1.0);
@@ -2270,6 +2270,12 @@ QImage applySafeLeaveColor(const QImage &input, const VideoEffect &effect)
     return result;
 }
 } // namespace
+
+bool videoeffect::safeLeaveColorEnabledForTest() { return safeLeaveColorEnabled; }
+void videoeffect::recordSafeLeaveColorInvocation()
+{
+    if (safeLeaveColorCalls < 2147483647) ++safeLeaveColorCalls;
+}
 
 void VideoEffectProcessor::setSafeLeaveColorEnabledForTesting(bool enabled)
 {
@@ -4149,6 +4155,9 @@ thread_local bool flipEnabledForTesting = true;
 thread_local int flipCallsForTesting = 0;
 }
 
+bool videoeffect::flipEnabledForTest() { return flipEnabledForTesting; }
+void videoeffect::recordFlipInvocation() { ++flipCallsForTesting; }
+
 void VideoEffectProcessor::setFlipEnabledForTesting(bool enabled)
 {
     flipEnabledForTesting = enabled;
@@ -4164,7 +4173,7 @@ QImage VideoEffectProcessor::applyFlip(const QImage &input, int mode)
 {
     if (!flipEnabledForTesting || input.isNull())
         return input;
-    ++flipCallsForTesting;
+    videoeffect::recordFlipInvocation();
     // Preserve the source format and alpha; both preview and export use this CPU path.
     return input.mirrored(mode != 1, mode != 0);
 }

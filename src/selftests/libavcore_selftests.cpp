@@ -17,6 +17,7 @@
 #include <QByteArray>
 #include <QFile>
 #include <QFileInfo>
+#include <QImage>
 #include <QDir>
 #include <QThread>
 #include <QTemporaryDir>
@@ -404,6 +405,81 @@ static bool transcodeLibavcoreSelftestRoundTrip(const QString &inputPath,
     return true;
 }
 
+namespace libavcore {
+
+struct FrameEncoderSelftest {
+    static bool checkPackedBands(const QTemporaryDir& dir, QString* error)
+    {
+        const QString parallelPath = dir.filePath(QStringLiteral("packed_parallel.yuv"));
+        const QString serialPath = dir.filePath(QStringLiteral("packed_serial.yuv"));
+        EncodeRequest req;
+        req.width = 1920;
+        req.height = 1082; // Uneven band sizes, with even row counts.
+        req.videoCodecName = "rawvideo";
+        req.outputFormat = "rawvideo";
+
+        FrameEncoder parallel;
+        FrameEncoder serial;
+        req.outputPath = parallelPath.toUtf8().toStdString();
+        if (const auto err = parallel.open(req))
+            return libavcoreSelftestFail(error, QString::fromStdString(*err));
+        req.outputPath = serialPath.toUtf8().toStdString();
+        if (const auto err = serial.open(req))
+            return libavcoreSelftestFail(error, QString::fromStdString(*err));
+        serial.m_packedBandsUnavailable = true;
+        if (parallel.outputPixelFormat() != AV_PIX_FMT_YUV420P
+            || serial.outputPixelFormat() != AV_PIX_FMT_YUV420P)
+            return libavcoreSelftestFail(error, QStringLiteral("Expected raw YUV420P output"));
+
+        // Exercise repeated jobs and changes of packed input format. Vary
+        // neighboring rows to expose any chroma differences at band seams.
+        const QImage::Format formats[] = {
+            QImage::Format_RGBA8888, QImage::Format_RGBA8888,
+            QImage::Format_ARGB32, QImage::Format_RGB888,
+        };
+        uint32_t value = 1;
+        int64_t pts = 0;
+        for (const auto format : formats) {
+            QImage image(req.width, req.height, format);
+            if (image.isNull())
+                return libavcoreSelftestFail(error, QStringLiteral("Could not allocate input image"));
+            uchar* data = image.bits();
+            const qsizetype bytes = image.sizeInBytes();
+            for (qsizetype i = 0; i < bytes; ++i) {
+                value = value * 1664525u + 1013904223u;
+                data[i] = static_cast<uchar>(value >> 24);
+            }
+            if (!parallel.pushFrame(image, pts) || !parallel.m_packedBands
+                || !serial.pushFrame(image, pts))
+                return libavcoreSelftestFail(
+                    error, QStringLiteral("Packed frame %1 failed to encode with both scalers").arg(pts));
+            ++pts;
+        }
+        if (const auto err = parallel.finalize())
+            return libavcoreSelftestFail(error, QString::fromStdString(*err));
+        if (const auto err = serial.finalize())
+            return libavcoreSelftestFail(error, QString::fromStdString(*err));
+        if (parallel.m_packedBands)
+            return libavcoreSelftestFail(error, QStringLiteral("Packed workers survived finalize"));
+
+        QFile parallelFile(parallelPath);
+        QFile serialFile(serialPath);
+        const qint64 frameSize = req.width * req.height * 3 / 2;
+        if (!parallelFile.open(QIODevice::ReadOnly) || !serialFile.open(QIODevice::ReadOnly)
+            || parallelFile.size() != pts * frameSize || serialFile.size() != pts * frameSize)
+            return libavcoreSelftestFail(error, QStringLiteral("Invalid raw video output size"));
+        for (int64_t frame = 0; frame < pts; ++frame) {
+            const QByteArray expected = serialFile.read(frameSize);
+            if (expected.size() != frameSize || parallelFile.read(frameSize) != expected)
+                return libavcoreSelftestFail(
+                    error, QStringLiteral("Packed frame %1 differs from full-frame conversion").arg(frame));
+        }
+        return true;
+    }
+};
+
+} // namespace libavcore
+
 // US-MF-4 / US-B2-8: in-process libavcore encoder regression gate
 // (VEDITOR_LIBAVCORE_ENCODE_SELFTEST=1). This must resolve to an H.264-family
 // encoder (libx264/h264_mf/etc.); an mpeg4 fallback is a regression.
@@ -439,6 +515,11 @@ int runLibavcoreEncodeSelftest()
     if (!encodeOk) {
         qCritical() << "LIBAVCORE-ENCODE selftest FAILED:" << encodeError;
         QFile::remove(outPath);
+        return 1;
+    }
+
+    if (!libavcore::FrameEncoderSelftest::checkPackedBands(tmpDir, &encodeError)) {
+        qCritical() << "LIBAVCORE-ENCODE selftest FAILED (packed bands):" << encodeError;
         return 1;
     }
 

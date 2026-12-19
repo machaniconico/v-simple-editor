@@ -21,6 +21,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -132,6 +133,7 @@ bool isHardwareVideoEncoderName(const std::string& name);
 
 // RAII encoder session. Construct, then call open(), then pushFrameRgb24()
 // repeatedly with monotonically-increasing pts, then finalize() once.
+// Callers must serialize access to a session, including finalization and abort.
 // Errors are reported via std::optional<std::string> error messages and
 // internal state is left in a safe "no-op" condition on failure.
 class FrameEncoder {
@@ -151,6 +153,9 @@ public:
     // EncodeRequest. stride is bytes per row in src. pts increments once per
     // output frame and is interpreted in encoderTimeBase().
     bool pushFrameRgb24(const uint8_t* src, int stride, int64_t pts);
+    // Packed native-endian 16-bit channels. stride is in bytes.
+    bool pushFrameRgb48(const uint8_t* src, int stride, int64_t pts);
+    bool pushFrameRgba64(const uint8_t* src, int stride, int64_t pts);
     // Packed straight RGBA; valid only for an open keepAlpha session.
     bool pushFrameRgba32(const uchar* rgba, int stride, int64_t pts);
     static void setSubtitleMuxEnabledForTest(bool enabled);
@@ -166,8 +171,8 @@ public:
     static int alphaFrameCountForTest();
 
 #ifdef VEDITOR_LIBAVCORE_WITH_QIMAGE
-    // Convenience wrapper: pushes a QImage. The image is converted to
-    // Format_RGB888 internally if needed. Returns false on failure.
+    // Convenience wrapper: pushes a QImage, with an RGB888 fallback for
+    // formats without a direct input path. Returns false on failure.
     bool pushFrame(const QImage& image, int64_t pts);
 #endif
 
@@ -212,6 +217,9 @@ public:
     AVRational encoderTimeBase() const;
 
 private:
+    friend struct FrameEncoderSelftest;
+    struct PackedBands;
+
     void releaseAll();
     bool openEncoderWithFallback(const EncodeRequest& request);
     bool configureEncoderContext(const EncodeRequest& request,
@@ -234,8 +242,9 @@ private:
     // (no-op unless m_attachHdr10Metadata is set). Idempotent per frame.
     void attachHdr10SideData(AVFrame* frame);
 
-    // 共通のパック RGB 入力経路(RGB24 / RGBA / BGRA)。
-    bool pushFramePacked(const uint8_t* src, int stride, int srcPixFmt, int64_t pts);
+    // 共通のパック RGB 入力経路。
+    bool pushFramePacked(const uint8_t* src, int stride, AVPixelFormat srcPixFmt, int64_t pts);
+    SwsContext* createPackedScaleContext(AVPixelFormat srcPixFmt, int height) const;
     bool ensureScratchFrame();
 
     AVFormatContext* m_outFmt = nullptr;
@@ -259,8 +268,10 @@ private:
     AVAudioFifo* m_audioFifo = nullptr;
     SwsContext* m_rgbaToYuvCtx = nullptr;
     bool m_keepAlpha = false;
-    SwsContext* m_rgbToYuvCtx = nullptr;   // used by pushFrameRgb24
-    int m_rgbToYuvSrcFmt = -1;             // m_rgbToYuvCtx の入力形式 (AV_PIX_FMT_NONE = 未作成)
+    SwsContext* m_rgbToYuvCtx = nullptr;   // full-frame packed RGB fallback
+    AVPixelFormat m_rgbToYuvSrcFmt = AV_PIX_FMT_NONE;
+    std::unique_ptr<PackedBands> m_packedBands;
+    bool m_packedBandsUnavailable = false;
     AVFrame* m_scratchFrame = nullptr;     // pre-allocated YUV frame for RGB path
     AVFrame* m_audioScratchFrame = nullptr;
     AVPixelFormat m_pixFmt = AV_PIX_FMT_YUV420P;

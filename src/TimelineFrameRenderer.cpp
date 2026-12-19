@@ -557,6 +557,9 @@ QImage tryGpuFullClipChainStage(const QImage &native, const ClipInfo &clip,
     return out;
 }
 
+gpupipe::GpuEffectOp gpuEffectOp(const VideoEffect &effect);
+bool needsExactToneInput(const gpupipe::GpuEffectOp &op);
+
 // S4: grade a single clip's freshly-decoded NATIVE frame exactly the way the
 // GPU preview shader grades that clip, so an export pixel-matches the preview
 // whenever a colour-corrected / LUT'd clip is on screen.
@@ -615,10 +618,18 @@ QImage gradeClipNativeFrame(const QImage &native,
     // Stage 0 (Wave 48/75/81) — Camera RAW (+ fused 3D LUT single-pass when no mid-stages).
     QImage img = native;
     // 遮断器が既に開いていれば GPU 段は一切試さず、CPU 出力を gpuBroken=true のキーでキャッシュさせる。
-    const bool gpuPipeOn = gpupipe::gpuShaderPipeEnabled() && !gpupipe::isGpuCircuitBroken();
-    const bool gpuRawOk = gpuPipeOn && gpupipe::canGpuAccelerateCameraRaw(clip.cameraRaw);
     const bool rgba64 = native.format() == QImage::Format_RGBA64
         || native.format() == QImage::Format_RGBA64_Premultiplied;
+    bool gpuPipeOn = gpupipe::gpuShaderPipeEnabled() && !gpupipe::isGpuCircuitBroken();
+    // A declined fusion must not reintroduce an approximate grade through
+    // the separate RAW, LUT or native 16-bit path before a hard boundary.
+    if (gpuPipeOn && (hasRaw || hasLut || rgba64) && clipHasEnabledEffect(&clip)) {
+        const auto effects = clipanim::effectiveEffectsAt(clip, clipLocalSeconds);
+        gpuPipeOn = std::none_of(effects.begin(), effects.end(), [](const VideoEffect &effect) {
+            return effect.enabled && needsExactToneInput(gpuEffectOp(effect));
+        });
+    }
+    const bool gpuRawOk = gpuPipeOn && gpupipe::canGpuAccelerateCameraRaw(clip.cameraRaw);
     if (rgba64 && gpuPipeOn && !hasHsl && !hasCurves) {
         gpupipe::GpuClipChainParams chain;
         if (hasRaw && !hasColor && gpuRawOk) {
@@ -747,6 +758,10 @@ bool needsExactToneInput(const gpupipe::GpuEffectOp &op)
 {
     using Fx = VideoEffectType;
     switch (op.type) {
+    case Fx::Solarize: return op.param1 < 255;
+    case Fx::LeaveColor: return op.param2 > 0 && op.param1 < 1;
+    case Fx::PhotoFilter: return op.param1 > 0; // Luma normalization can magnify byte errors.
+    case Fx::Halftone:
     case Fx::Threshold: return true;
     case Fx::Posterize: return std::round(op.param1) < 256;
     case Fx::Exposure: return op.param1 > 1;
@@ -897,7 +912,8 @@ QImage applyClipFxPack(const QImage &graded, const ClipInfo &clip,
                 break;
             // Hard thresholds and steep tone curves can amplify a one-byte error.
             if (exactInputPending && effect.type != VideoEffectType::RGBSplit
-                && effect.type != VideoEffectType::Blur && effect.type != VideoEffectType::Mosaic)
+                && effect.type != VideoEffectType::Blur && effect.type != VideoEffectType::Mosaic
+                && effect.type != VideoEffectType::Flip && effect.type != VideoEffectType::Mirror)
                 break;
             if ((effect.type == VideoEffectType::Bloom || effect.type == VideoEffectType::Glow)
                 && op.param3 > 0)

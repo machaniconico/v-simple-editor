@@ -2851,6 +2851,102 @@ void McpEditorTools::registerReadTools()
                     {"byteSize", integerField}, {"base64Bytes", integerField}, {"count", integerField},
                     {"columns", integerField}, {"rows", integerField}, {"timestamps", arrayField(numberField)}})));
 
+    const QJsonObject compareProps{
+        {"leftSec", secondsField}, {"rightSec", secondsField},
+        {"leftLabel", QJsonObject{{"type", "string"}, {"default", "Before"}}},
+        {"rightLabel", QJsonObject{{"type", "string"}, {"default", "After"}}},
+        {"maxWidth", numericOption(960, 64, true, 4096)}};
+    m_registry->registerTool(withOutputSchema({
+        "compare_frames", "タイムラインの2時点を左右に並べた PNG と、平均 RGB 差・変化した画素の割合を返す。",
+        schemaWithRequired(compareProps, {"leftSec", "rightSec"}), {},
+        [this, allowed = compareProps.keys()](const QJsonObject &args, QString *err,
+                                              QJsonArray *content) -> QJsonObject {
+            if (!rejectUnknownArguments(args, allowed, err)) return {};
+            if (!m_window || !timeline() || !content)
+                return setError(err, "Timeline or image output unavailable"), QJsonObject{};
+            double leftSec, rightSec;
+            int maxWidth;
+            if (!finiteNumberForMcp(args, "leftSec", &leftSec, err)
+                || !finiteNumberForMcp(args, "rightSec", &rightSec, err)
+                || !positiveInteger(args, "maxWidth", 960, &maxWidth, err)) return {};
+            const double duration = timeline()->totalDuration();
+            if (!(leftSec >= 0 && leftSec <= duration && rightSec >= 0 && rightSec <= duration)
+                || duration >= double(std::numeric_limits<qint64>::max()) / 1e6)
+                return setError(err, "Require leftSec and rightSec within timeline duration"), QJsonObject{};
+            if (maxWidth < 64 || maxWidth > 4096)
+                return setError(err, "Require maxWidth 64..4096"), QJsonObject{};
+            if ((args.contains("leftLabel") && !args.value("leftLabel").isString())
+                || (args.contains("rightLabel") && !args.value("rightLabel").isString()))
+                return setError(err, "Labels must be strings"), QJsonObject{};
+            const auto leftLabel = args.value("leftLabel").toString("Before").trimmed().left(32);
+            const auto rightLabel = args.value("rightLabel").toString("After").trimmed().left(32);
+
+            const auto &project = m_window->m_projectConfig;
+            const double aspect = double(qMax(1, project.height)) / qMax(1, project.width);
+            const int tileWidth = std::max(1, std::min(maxWidth / 2, 2048));
+            const int width = 2 * tileWidth + 2;
+            if (tileWidth * aspect > 16000000 / width)
+                return setError(err, "Frame comparison exceeds pixel budget, reduce maxWidth"), QJsonObject{};
+            const int tileHeight = qMax(1, qRound(tileWidth * aspect));
+            const QSize size(tileWidth, tileHeight);
+            const qint64 lastUsec = qMax<qint64>(0, qint64(std::ceil(duration * 1e6)) - 1);
+            const auto render = [&](double sec) {
+                return tlrender::renderFrameAt(timeline(), qMin(lastUsec, qRound64(sec * 1e6)), size)
+                    .convertToFormat(QImage::Format_RGBA8888);
+            };
+            const QImage left = render(leftSec);
+            const QImage right = render(rightSec);
+            if (left.size() != size || right.size() != size)
+                return setError(err, "Cannot render comparison frames"), QJsonObject{};
+
+            // Compare the unannotated RGB samples, excluding alpha and the divider.
+            qint64 sum = 0;
+            int changed = 0;
+            for (int y = 0; y < tileHeight; ++y) {
+                const auto *a = left.constScanLine(y);
+                const auto *b = right.constScanLine(y);
+                for (int x = 0; x < tileWidth; ++x, a += 4, b += 4) {
+                    const int r = std::abs(a[0] - b[0]);
+                    const int g = std::abs(a[1] - b[1]);
+                    const int blue = std::abs(a[2] - b[2]);
+                    sum += r + g + blue;
+                    if (std::max({r, g, blue}) >= 2) ++changed;
+                }
+            }
+            const double pixels = tileWidth * tileHeight;
+            const double mean = sum / (3.0 * pixels);
+            QImage canvas(width, tileHeight, QImage::Format_RGBA8888);
+            if (canvas.isNull()) return setError(err, "Cannot allocate comparison"), QJsonObject{};
+            canvas.fill(QColor(22, 24, 29));
+            QPainter painter(&canvas);
+            QFont font = painter.font();
+            font.setPixelSize(qBound(1, qMin(tileWidth / 10, tileHeight / 4), 18));
+            painter.setFont(font);
+            painter.setPen(Qt::white);
+            const auto draw = [&](int x, const QImage &frame, double sec, const QString &label) {
+                painter.setClipRect(QRect(QPoint(x, 0), size));
+                painter.drawImage(x, 0, frame);
+                const int pad = font.pixelSize() / 3;
+                const auto metrics = painter.fontMetrics();
+                const auto text = metrics.elidedText(QStringLiteral("%1s  %2").arg(sec, 0, 'f', 2).arg(label),
+                                                     Qt::ElideRight, tileWidth - 4 * pad);
+                const QRect badge(x + pad, pad, metrics.horizontalAdvance(text) + 2 * pad, metrics.height() + pad);
+                painter.fillRect(badge, QColor(0, 0, 0, 180));
+                painter.drawText(badge, Qt::AlignCenter | Qt::TextSingleLine, text);
+            };
+            draw(0, left, leftSec, leftLabel);
+            draw(tileWidth + 2, right, rightSec, rightLabel);
+            painter.end();
+            return pngResponse(canvas, content, err, {{"leftSec", leftSec}, {"rightSec", rightSec},
+                {"leftLabel", leftLabel}, {"rightLabel", rightLabel}, {"meanAbsDiff", mean},
+                {"changedPixelRatio", changed / pixels}, {"identical", mean == 0.0}});
+        }
+    }, allRequired({{"ok", boolField}, {"width", integerField}, {"height", integerField},
+                    {"byteSize", integerField}, {"base64Bytes", integerField},
+                    {"leftSec", numberField}, {"rightSec", numberField}, {"leftLabel", stringField},
+                    {"rightLabel", stringField}, {"meanAbsDiff", numberField},
+                    {"changedPixelRatio", numberField}, {"identical", boolField}})));
+
     m_registry->registerTool(withOutputSchema({
         QStringLiteral("get_frame"),
         QStringLiteral("指定したタイムライン時刻の合成フレームを PNG 画像として返す。maxWidth 省略時は 640px 以下に縮小し、LLM のコンテキストを圧迫しないよう応答を 1MB 以内に抑える。"),
