@@ -1079,6 +1079,9 @@ private:
     int m_selectedVideoClipIndexTracked = -1;
 
     // US-HW-10: project-level audio ducking state, persisted via ProjectFile.
+    QJsonObject duckingSettings() const;
+    bool applyAudioDucking(int voice, const QSet<int> &targets, const DuckingParams &params,
+                           QString *message);
     DuckingParams m_duckingParams;
     bool          m_duckingEnabled = false;
 

@@ -870,7 +870,7 @@ bool applyDuckingToTimeline(Timeline *timeline,
                             int voiceTrackIndex,
                             const QSet<int> &targetTrackIndexes,
                             const DuckingParams &params,
-                            QString *message)
+                            int &changedClips, QString *message)
 {
     if (!timeline)
         return false;
@@ -887,8 +887,8 @@ bool applyDuckingToTimeline(Timeline *timeline,
         return false;
     }
 
-    bool anyChanged = false;
-    int changedClips = 0;
+    bool hasOverlap = false;
+    changedClips = 0;
     constexpr double kDuckingKeyframeIntervalSeconds = 0.050;
 
     for (int trackIndex = 0; trackIndex < tracks.size(); ++trackIndex) {
@@ -912,6 +912,8 @@ bool applyDuckingToTimeline(Timeline *timeline,
                 params,
                 kDuckingKeyframeIntervalSeconds);
             if (!ducking.isEmpty()) {
+                // A lower existing envelope can mask the entire new ducking curve.
+                hasOverlap = true;
                 QVector<AudioGainPoint> merged = mergeDuckingEnvelope(
                     clip.volumeEnvelope,
                     ducking,
@@ -919,7 +921,6 @@ bool applyDuckingToTimeline(Timeline *timeline,
                 if (!envelopesNearlyEqual(clip.volumeEnvelope, merged)) {
                     clip.volumeEnvelope = merged;
                     trackChanged = true;
-                    anyChanged = true;
                     ++changedClips;
                 }
             }
@@ -930,16 +931,15 @@ bool applyDuckingToTimeline(Timeline *timeline,
             track->setClips(clips);
     }
 
-    if (!anyChanged) {
+    if (!hasOverlap) {
         if (message)
             *message = QStringLiteral("対象トラックに重なる BGM クリップがありません。");
         return false;
     }
 
-    timeline->saveUndoState(QStringLiteral("Auto ducking"));
-    timeline->refreshPlaybackSequence();
-    timeline->repaintAudioTracks();
-    if (message) {
+    if (message && !changedClips) {
+        *message = QStringLiteral("ダッキング設定を適用しました。既存の BGM 音量に変更はありません。");
+    } else if (message) {
         *message = QStringLiteral("%1 個の BGM クリップへダッキングを適用しました。")
             .arg(changedClips);
     }
@@ -6429,9 +6429,7 @@ void MainWindow::setupMenuBar()
                         targets.insert(track);
                 }
                 QString message;
-                if (applyDuckingToTimeline(m_timeline, ti, targets,
-                                           m_duckingParams, &message)) {
-                    m_duckingEnabled = true;
+                if (applyAudioDucking(ti, targets, m_duckingParams, &message)) {
                     markProjectDirty();
                     statusBar()->showMessage(message, 4000);
                 } else if (!message.isEmpty()) {
@@ -11640,8 +11638,9 @@ QJsonObject MainWindow::collectSidecarState()
     syncTimeRemapEntriesToClips(m_timeRemapClipEntries, tracks);
     for (auto it = m_timeRemapClipEntries.cbegin(); it != m_timeRemapClipEntries.cend(); ++it)
         timeRemaps.insert(it.key(), it.value().curve.toJson());
-    // The burn-in settings are project state outside the clips: an undo point carries them.
-    const QJsonObject projectOptions{{"timecodeBurnIn", m_tcBurnIn.toJson()}};
+    // Project options outside the clips travel with each undo point.
+    const QJsonObject projectOptions{{"timecodeBurnIn", m_tcBurnIn.toJson()},
+                                     {"ducking", duckingSettings()}};
     return QJsonObject{{"clipUids", clipUids},
                        {"timeRemaps", timeRemaps},
                        {"projectOptions", projectOptions},
@@ -11782,7 +11781,18 @@ void MainWindow::applySidecarState(const QJsonObject &state)
     // US-1706: the 3D text and the brush come back with the clips; the live brush
     // cache rebuilds from them when restoreState re-selects the clip.
     // A snapshot without the key (recorded before it existed) leaves the settings as they are.
-    const QJsonValue burnIn = state.value("projectOptions").toObject().value("timecodeBurnIn");
+    const auto options = state.value("projectOptions").toObject();
+    const auto duck = options.value("ducking").toObject();
+    if (!duck.isEmpty()) {
+        m_duckingEnabled = duck.value("enabled").toBool();
+        m_duckingParams.thresholdDb = duck.value("thresholdDb").toDouble();
+        m_duckingParams.targetReductionDb = duck.value("reductionDb").toDouble();
+        m_duckingParams.attackMs = duck.value("attackMs").toDouble();
+        m_duckingParams.releaseMs = duck.value("releaseMs").toDouble();
+        m_duckingParams.holdMs = duck.value("holdMs").toDouble();
+        m_duckingParams.kneeDb = duck.value("kneeDb").toDouble();
+    }
+    const QJsonValue burnIn = options.value("timecodeBurnIn");
     if (burnIn.isObject())
         applyTimecodeBurnInSettings(TimecodeBurnInSettings::fromJson(burnIn.toObject()));
 }
@@ -17881,6 +17891,32 @@ void MainWindow::onSceneCutDetect()
     }
 }
 
+QJsonObject MainWindow::duckingSettings() const
+{
+    const auto &p = m_duckingParams;
+    return {{"enabled", m_duckingEnabled}, {"thresholdDb", p.thresholdDb},
+            {"reductionDb", p.targetReductionDb}, {"attackMs", p.attackMs},
+            {"releaseMs", p.releaseMs}, {"holdMs", p.holdMs}, {"kneeDb", p.kneeDb}};
+}
+
+bool MainWindow::applyAudioDucking(int voice, const QSet<int> &targets,
+                                   const DuckingParams &params, QString *message)
+{
+    int changedClips = 0;
+    if (!applyDuckingToTimeline(m_timeline, voice, targets, params, changedClips, message))
+        return false;
+    const auto before = duckingSettings();
+    m_duckingParams = params;
+    m_duckingEnabled = true;
+    if (changedClips || before != duckingSettings())
+        m_timeline->saveUndoState(QStringLiteral("Auto ducking"));
+    if (changedClips) {
+        m_timeline->refreshPlaybackSequence();
+        m_timeline->repaintAudioTracks();
+    }
+    return true;
+}
+
 void MainWindow::onAudioDuckingSettings()
 {
     if (!m_timeline || m_timeline->audioTrackCount() < 2) {
@@ -17997,11 +18033,11 @@ void MainWindow::onAudioDuckingSettings()
     if (dialog.exec() != QDialog::Accepted)
         return;
 
-    m_duckingParams.thresholdDb = thresholdSpin->value();
-    m_duckingParams.attackMs = attackSpin->value();
-    m_duckingParams.releaseMs = releaseSpin->value();
-    m_duckingParams.targetReductionDb = duckSpin->value();
-    markProjectDirty();
+    auto params = m_duckingParams;
+    params.thresholdDb = thresholdSpin->value();
+    params.attackMs = attackSpin->value();
+    params.releaseMs = releaseSpin->value();
+    params.targetReductionDb = duckSpin->value();
 
     const int voiceTrack = voiceCombo->currentData().toInt();
     QSet<int> targets;
@@ -18011,9 +18047,7 @@ void MainWindow::onAudioDuckingSettings()
     }
 
     QString message;
-    if (applyDuckingToTimeline(m_timeline, voiceTrack, targets,
-                               m_duckingParams, &message)) {
-        m_duckingEnabled = true;
+    if (applyAudioDucking(voiceTrack, targets, params, &message)) {
         statusBar()->showMessage(message, 5000);
     } else {
         QMessageBox::information(this,

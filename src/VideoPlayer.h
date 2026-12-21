@@ -167,6 +167,10 @@ public:
     // A2/A3/... tracks all sound simultaneously.
     void setAudioSequence(const QVector<PlaybackEntry> &entries,
                           const QVector<bool> &reversedFlags = {});
+    bool gpuCompositeEnabled() { ensureGpuCompositeFlag(); return m_gpuCompositeEnabled; }
+    bool hdr16LiveCompositeEnabled() {
+        return gpuCompositeEnabled() && m_hdr16OverlayEnabled && m_hdr16Export16Enabled;
+    }
     AudioMixer *audioMixer() { return m_mixer; }
     void setMuted(bool muted);
     bool isMuted() const { return m_muted; }

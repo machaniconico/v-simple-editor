@@ -13,6 +13,8 @@
 #include <QEvent>
 #include <QFile>
 #include <QFileInfo>
+#include <QGridLayout>
+#include <QResizeEvent>
 #include <QHBoxLayout>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -113,9 +115,29 @@ AiChatDock::AiChatDock(MainWindow *mainWindow, mcp::McpHttpServer *server,
     connect(m_applyRecipeButton, &QPushButton::clicked, this, [this] {
         applyRecipe(m_recipeCombo->currentIndex());
     });
+    m_recipeCombo->hide();
+    m_applyRecipeButton->hide();
     recipes->addWidget(m_recipeCombo, 1);
     recipes->addWidget(m_applyRecipeButton);
     layout->addLayout(recipes);
+
+    auto *grid = new QGridLayout();
+    grid->setSpacing(6);
+    for (int i = 0; i < editRecipes().size(); ++i) {
+        const auto &recipe = editRecipes().at(i);
+        auto *button = new QPushButton(recipe.name, content);
+        button->setObjectName(QStringLiteral("AiChatRecipeButton%1").arg(i));
+        button->setToolTip(recipe.prompt);
+        button->setMinimumHeight(button->fontMetrics().height() + 12);
+        button->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        connect(button, &QPushButton::clicked, this, [this, i] {
+            m_recipeCombo->setCurrentIndex(i);
+            applyRecipe(i);
+        });
+        m_recipeButtons.append(button);
+        grid->addWidget(button, i / 2, i % 2);
+    }
+    layout->addLayout(grid);
 
     m_input = new QPlainTextEdit(content);
     m_input->setObjectName(QStringLiteral("AiChatInput"));
@@ -275,7 +297,8 @@ QString AiChatDock::buildContextHeader(const Timeline *timeline)
     const auto video = describe("video", timeline->videoTracks());
     const auto audio = describe("audio", timeline->audioTracks());
     return QStringLiteral("[Editor] playhead=%1s duration=%2s | %3 | %4 | selected=%5\n"
-                          "Tools: batch_edit, list_effects, get_storyboard, compare_frames, analyze_clip_cuts")
+                          "Tools: batch_edit, list_effects, get_storyboard, compare_frames, analyze_clip_cuts, "
+                          "list_transitions, list_export_presets, get_audio_mix, set_audio_ducking, get_color_pipeline_status")
         .arg(timeline->playheadPosition(), 0, 'f', 3).arg(timeline->totalDuration(), 0, 'f', 3)
         .arg(video, audio, selection.isEmpty() ? QStringLiteral("none") : selection.join(", "));
 }
@@ -285,13 +308,31 @@ QString AiChatDock::composePromptWithContext(const QString &userPrompt, const QS
     return contextHeader.trimmed().isEmpty() ? userPrompt : contextHeader.trimmed() + "\n\n" + userPrompt;
 }
 
+void AiChatDock::resizeEvent(QResizeEvent *event)
+{
+    QDockWidget::resizeEvent(event);
+    if (m_recipeButtons.isEmpty()) return;
+    // Keep room for the conversation in a short dock or at large font sizes.
+    int widest = 0;
+    for (auto *button : m_recipeButtons)
+        widest = qMax(widest, button->sizeHint().width());
+    const bool compact = event->size().height() < 28 * fontMetrics().height()
+        || event->size().width() < 2 * widest + 24;
+    m_recipeCombo->setVisible(compact);
+    m_applyRecipeButton->setVisible(compact);
+    for (auto *button : m_recipeButtons)
+        button->setVisible(!compact);
+}
+
 const QList<AiChatDock::EditRecipe>& AiChatDock::editRecipes()
 {
     static const QList<EditRecipe> recipes{
         {"無音カット", "analyze_clip_cuts で無音区間を調べ、話し始めと語尾に余白を残してカットしてください。映像と音声の同期を保ち、短縮した秒数を教えてください。"},
         {"シネマティック調色", "選択クリップをシネマティックに調色してください。肌色を自然に保ち、暗部を少し青く、明部を暖かく整え、白飛びを確認してください。"},
         {"ダイジェスト作成", "detect_highlights で見どころを探し、話の流れを保って約30秒のダイジェストを作成してください。get_storyboard で構成を確認してください。"},
-        {"SNS縦動画化", "SNS 向けに縦長（9:16）に整えてください。被写体が画面内に収まるよう構図を調整し、字幕の見切れを確認してください。"}
+        {"SNS縦動画化", "SNS 向けに縦長（9:16）に整えてください。被写体が画面内に収まるよう構図を調整し、字幕の見切れを確認してください。"},
+        {"BGM自動ダッキング", "get_audio_mix と get_timeline で話し声と BGM のトラックを特定し、不明なら私に確認してください。ロックされたトラックは変更せず、set_audio_ducking に enabled=true、話し声の triggerTrack と BGM の duckTrack、reductionDb=-12 を指定して一度だけ適用し、結果を報告してください。"},
+        {"トランジション一括適用", "get_timeline と list_transitions で V1 の隣接カットを確認し、既存の効果を残して CrossDissolve を各境界に一度ずつ設定してください。短いクリップでは長さを調整し、set_transition を batch_edit でまとめて実行し、適用数を報告してください。カット境界が多い場合は、batch_edit の上限を超えないよう 1 回 64 件以内に分割して実行してください。"}
     };
     return recipes;
 }
@@ -328,6 +369,7 @@ void AiChatDock::setTurnControlsEnabled(bool enabled)
     m_newSessionButton->setEnabled(enabled);
     m_recipeCombo->setEnabled(enabled);
     m_applyRecipeButton->setEnabled(enabled);
+    for (auto *button : m_recipeButtons) button->setEnabled(enabled);
     m_attachContextCheck->setEnabled(enabled);
     m_providerCombo->setEnabled(enabled);
     m_modelCombo->setEnabled(enabled);

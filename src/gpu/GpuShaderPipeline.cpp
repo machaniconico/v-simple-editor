@@ -39,6 +39,17 @@ using Microsoft::WRL::ComPtr;
 
 namespace gpupipe {
 
+bool supportsGpuTransition(TransitionType type)
+{
+#ifdef Q_OS_WIN
+    return supportsEdgeParams(type) || type == TransitionType::CrossDissolve
+        || type == TransitionType::FadeIn || type == TransitionType::FadeOut;
+#else
+    Q_UNUSED(type);
+    return false;
+#endif
+}
+
 namespace {
 enum SingleEffect { Spin = 0, Zoom = 1, Sharpen = 2, Vignette = 3, BoxBlur = 4, Mosaic = 5, Split = 6, Edges = 7, Lens = 8, Carry = 9,
                     Directional, Relief, Wave, Ripple, Chroma = 14, Luma, Color, Bulge, Twirl, Vibrance,
@@ -2368,8 +2379,7 @@ using T = TransitionType;
 
 bool validTransition(const QImage &from, const QImage &to, const Transition &tr, double p)
 {
-    return (supportsEdgeParams(tr.type) || tr.type == T::CrossDissolve
-            || tr.type == T::FadeIn || tr.type == T::FadeOut)
+    return supportsGpuTransition(tr.type)
         && supportedImage(from) && supportedImage(to) && std::isfinite(p) && p >= 0 && p <= 1
         && std::isfinite(tr.softness) && std::isfinite(tr.borderWidth);
 }

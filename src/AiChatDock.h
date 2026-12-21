@@ -68,6 +68,7 @@ public:
     static QString codexConfiguredModel();
 
 protected:
+    void resizeEvent(QResizeEvent *event) override;
     bool eventFilter(QObject *watched, QEvent *event) override;
 
 private slots:
@@ -117,6 +118,7 @@ private:
     QPushButton *m_connectButton = nullptr;
     QComboBox *m_providerCombo = nullptr;
     QComboBox *m_modelCombo = nullptr;
+    QList<QPushButton *> m_recipeButtons;
     QComboBox *m_recipeCombo = nullptr;
     QPushButton *m_applyRecipeButton = nullptr;
     QCheckBox *m_attachContextCheck = nullptr;

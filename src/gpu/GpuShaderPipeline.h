@@ -10,6 +10,7 @@
 #include <vector>
 
 enum class VideoEffectType;
+enum class TransitionType;
 struct Transition;
 
 namespace gpupipe {
@@ -260,6 +261,7 @@ QImage tryGpuApplyGradeAndEffectChain(const QImage &src, const GpuClipChainParam
                                       const std::vector<GpuEffectOp> &ops, double *gpuMsOut = nullptr);
 QImage tryGpuApplyEffectChain(const QImage &src, const std::vector<GpuEffectOp> &ops,
                               double *gpuMsOut = nullptr);
+bool supportsGpuTransition(TransitionType type);
 QImage tryGpuApplyTransition(const QImage &from, const QImage &to, const Transition &transition,
                              double progress, double *gpuMsOut = nullptr);
 bool isGpuCircuitBroken();

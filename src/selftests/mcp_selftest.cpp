@@ -1,5 +1,9 @@
 #include "../ClipGeometry.h"
 #include <QEventLoop>
+#include <QApplication>
+#include <QDoubleSpinBox>
+#include <QMessageBox>
+#include <QResizeEvent>
 #include <QElapsedTimer>
 #include <QAction>
 #include <QByteArray>
@@ -61,6 +65,8 @@
 #include "../mcp/McpProtocol.h"
 #include "../mcp/McpStdioBridge.h"
 #include "../AudioExportMix.h"
+#include "../AudioMixer.h"
+#include "../gpu/GpuShaderPipeline.h"
 #include "../mcp/McpToolRegistry.h"
 #include "SelftestGate.h"
 #include "../AiChatDock.h"
@@ -1279,7 +1285,7 @@ int runMcpSelftest()
             rpcRequest(73, QStringLiteral("tools/list")))))
         .value(QStringLiteral("result")).toObject()
         .value(QStringLiteral("tools")).toArray();
-    constexpr int kExpectedProjectInfoToolCount = 36 + 1 + 2 + 2 + 1 + 2 + 3 + 1 + 2 + 1 + 1 + 2 + 3 /* US-1711 */ + 4 /* US-1911 */ + 2 /* Wave 32: get/set_clip_puppet */ + 3 /* Wave 36: ripple_delete_range / blade_all_tracks / ripple_insert_clip */ + 6 /* Wave 63: camera_raw / surround / external_plugin_chains */ + 4 /* Wave 70: gpu_pipeline / dng_cache / audit_shortcuts / measure_surround_preview */ + 1 /* Wave 74: audit_project_health */ + 5 /* Wave 90: sandboxed_plugins / gpu_cache / pro_raw / templates / transcript_cuts */ + 1 /* Wave 93: get_local_ai_status */ + 2 /* Wave 94: get_blender_status / export_blender_camera_script */ + 1 /* Wave 95: render_cel_animation */ + 3 /* import_xmeml / import_prproj / import_drp */ + 8 /* effects, analysis and storyboard */ + 7 /* keyframes, markers and batch_edit */ + 1 /* compare_frames */;
+    constexpr int kExpectedProjectInfoToolCount = 36 + 1 + 2 + 2 + 1 + 2 + 3 + 1 + 2 + 1 + 1 + 2 + 3 /* US-1711 */ + 4 /* US-1911 */ + 2 /* Wave 32: get/set_clip_puppet */ + 3 /* Wave 36: ripple_delete_range / blade_all_tracks / ripple_insert_clip */ + 6 /* Wave 63: camera_raw / surround / external_plugin_chains */ + 4 /* Wave 70: gpu_pipeline / dng_cache / audit_shortcuts / measure_surround_preview */ + 1 /* Wave 74: audit_project_health */ + 5 /* Wave 90: sandboxed_plugins / gpu_cache / pro_raw / templates / transcript_cuts */ + 1 /* Wave 93: get_local_ai_status */ + 2 /* Wave 94: get_blender_status / export_blender_camera_script */ + 1 /* Wave 95: render_cel_animation */ + 3 /* import_xmeml / import_prproj / import_drp */ + 8 /* effects, analysis and storyboard */ + 7 /* keyframes, markers and batch_edit */ + 1 /* compare_frames */ + 5 /* Phase 3 catalogs, audio and color */;
     // These existing tools were registered without the optional outputSchema.
     // All other descriptors must advertise an object schema, including the XML import tools.
     const QSet<QString> toolsWithOptionalSchema{
@@ -8508,7 +8514,7 @@ int runMcpSelftest()
 
     // Use the public JSON-RPC path for every edit and readback.
     if (!projectTimeline) {
-        for (int gate = 209; gate <= 227; ++gate)
+        for (int gate = 209; gate <= 237; ++gate)
             tallyObserved(gate, false, "Missing timeline");
     } else {
         int requestId = 20900;
@@ -8926,7 +8932,8 @@ int runMcpSelftest()
             auto *apply = dock ? dock->findChild<QPushButton *>("AiChatApplyRecipeButton") : nullptr;
             auto *attach = dock ? dock->findChild<QCheckBox *>("AiChatAttachContextCheck") : nullptr;
             auto *models = dock ? dock->findChild<QComboBox *>("AiChatModelCombo") : nullptr;
-            const QStringList labels{"無音カット", "シネマティック調色", "ダイジェスト作成", "SNS縦動画化"};
+            const QStringList labels{"無音カット", "シネマティック調色", "ダイジェスト作成", "SNS縦動画化",
+                                     "BGM自動ダッキング", "トランジション一括適用"};
             bool chat = recipes && apply && attach && models && models->count() == 4
                 && models->itemData(0).toString().isEmpty() && recipes->count() == labels.size()
                 && AiChatDock::editRecipes().size() == labels.size();
@@ -8978,6 +8985,219 @@ int runMcpSelftest()
                 "Recipe, context toggle or model override failed");
         };
         testPhase2();
+        const std::function<void()> testPhase3 = [&] {
+            const auto catalog = success("list_transitions");
+            const auto entries = catalog.value("transitions").toArray();
+            QSet<QString> names;
+            int gpuCount = 0;
+            bool valid = entries.size() == int(TransitionType::MorphCut);
+            for (int i = 0; i < entries.size(); ++i) {
+                const auto row = entries.at(i).toObject();
+                const auto name = row.value("name").toString();
+                const auto type = static_cast<TransitionType>(i + 1);
+                names.insert(name);
+                if (row.value("gpuAccelerated").toBool()) ++gpuCount;
+                valid &= !name.isEmpty() && name != "None"
+                    && row.value("gpuAccelerated") == gpupipe::supportsGpuTransition(type)
+                    && row.value("supportsFeatherBorder") == supportsEdgeParams(type)
+                    && row.value("defaultDurationSec") == Transition{}.duration;
+            }
+            tallyObserved(228, observeTerm(228, "transition metadata", valid) && names.size() == entries.size() && names.contains("MorphCut")
+                && names.contains("CrossDissolve") && catalog.value("count") == int(entries.size())
+#ifdef Q_OS_WIN
+                && gpuCount == 17 && catalog.value("gpuCount") == 17
+#else
+                && gpuCount == 0 && catalog.value("gpuCount") == 0
+#endif
+                && rejected("list_transitions", {{"unknown", 1}}), "Transition catalog or registration failed");
+
+            const auto presets = ExportDialog::presets();
+            const auto exported = success("list_export_presets");
+            const auto items = exported.value("presets").toArray();
+            bool matches = !presets.isEmpty() && items.size() == presets.size();
+            for (int i = 0; matches && i < presets.size(); ++i) {
+                const auto row = items.at(i).toObject();
+                const auto &p = presets.at(i);
+                matches = row.value("name") == p.name && row.value("videoCodec") == p.videoCodec
+                    && row.value("audioCodec") == p.audioCodec && row.value("container") == p.container
+                    && row.value("videoBitrateKbps") == p.videoBitrate && row.value("audioBitrateKbps") == p.audioBitrate
+                    && row.value("hdr10") == p.hdr10 && row.value("proresProfile") == p.proresProfile
+                    && row.value("maxFileSizeMB") == p.maxFileSizeMB;
+            }
+            tallyObserved(229, matches && exported.value("count") == int(presets.size())
+                && rejected("list_export_presets", {{"extra", false}}), "Export presets differ from dialog");
+
+            projectTimeline->restoreFromProject(QVector<QVector<ClipInfo>>{{video}},
+                QVector<QVector<ClipInfo>>{{audioClip}, {audioClip}}, 0, -1, -1, 100);
+            projectTimeline->applyTrackFlagsFromJson({});
+            auto *mixer = projectTimeline->audioMixer();
+            if (mixer) {
+                mixer->setTrackGain(1, 0.75);
+                mixer->setTrackPan(1, -0.25);
+            }
+            auto *bgm = projectTimeline->audioTracks().at(1);
+            bgm->customName = "BGM";
+            bgm->setLocked(true);
+            const auto mix = success("get_audio_mix");
+            const auto tracks = mix.value("tracks").toArray();
+            const auto row = tracks.size() > 1 ? tracks.at(1).toObject() : QJsonObject{};
+            const auto before = projectInfoWindow.duckingSettings();
+            const QJsonObject duck{{"enabled", true}, {"triggerTrack", 0}, {"duckTrack", 1},
+                {"thresholdDb", -26}, {"reductionDb", -9}, {"attackMs", 25}, {"releaseMs", 450}};
+            tallyObserved(230, tracks.size() == projectTimeline->audioTrackCount() && mix.value("count") == int(tracks.size())
+                && row.value("trackIndex") == 1 && row.value("name") == "BGM" && row.value("locked") == true
+                && row.value("muted") == bgm->isMuted() && row.value("solo") == bgm->isSolo()
+                && row.value("volume") == 0.75 && row.value("pan") == -0.25 && mix.value("ducking") == before
+                && rejected("get_audio_mix", {{"extra", 0}}) && rejected("set_audio_ducking", duck),
+                "Audio mixer values or lock check failed");
+            bgm->setLocked(false);
+            undo->clear();
+            undo->saveState(projectTimeline->currentState(), "Ducking baseline");
+            const auto hasEnvelope = [&] {
+                const auto &clips = projectTimeline->audioTracks().at(1)->clips();
+                return !clips.isEmpty() && !clips.first().volumeEnvelope.isEmpty();
+            };
+            const auto result = success("set_audio_ducking", duck);
+            const auto updated = result.value("ducking").toObject();
+            tallyObserved(231, observeTerm(231, "applied", result.value("applied") == true && hasEnvelope())
+                && projectTimeline->audioTracks().at(1)->clips().first().volumeEnvelope.first().gain < 1.0
+                && updated.value("enabled") == true && updated.value("thresholdDb") == -26
+                && updated.value("reductionDb") == -9 && updated.value("attackMs") == 25
+                && updated.value("releaseMs") == 450 && success("get_audio_mix").value("ducking") == updated
+                && success("undo").value("ok").toBool() && !hasEnvelope() && projectInfoWindow.duckingSettings() == before
+                && success("redo").value("ok").toBool() && hasEnvelope() && projectInfoWindow.duckingSettings() == updated,
+                "Ducking application or undo/redo failed");
+
+            const auto serial = undo->saveSerial();
+            bool rejects = rejected("set_audio_ducking", {}) && rejected("set_audio_ducking", {{"typo", 1}});
+            for (const auto &bad : QList<QJsonObject>{{{"enabled", 1}}, {{"thresholdDb", -61}},
+                    {{"reductionDb", 1}}, {{"attackMs", -1}}, {{"releaseMs", 10001}}, {{"kneeDb", 25}},
+                    {{"holdMs", -1}}, {{"triggerTrack", -1}}, {{"triggerTrack", 1}}, {{"duckTrack", 0.5}},
+                    {{"duckTrack", projectTimeline->audioTrackCount()}}, {{"releaseMs", "100"}}}) {
+                auto args = duck;
+                args.insert(bad.keys().first(), bad.begin().value());
+                rejects &= rejected("set_audio_ducking", args);
+            }
+            bool found = false;
+            QString error;
+            projectInfoRegistry.callTool("set_audio_ducking", {{"attackMs", std::numeric_limits<double>::quiet_NaN()}},
+                                         &found, &error);
+            tallyObserved(232, rejects && found && !error.isEmpty() && undo->saveSerial() == serial
+                && projectInfoWindow.duckingSettings() == updated, "Invalid ducking input accepted or changed state");
+
+            success("undo");
+            const auto operation = [](const QJsonObject &args) {
+                return QJsonObject{{"tool", "set_audio_ducking"}, {"arguments", args}};
+            };
+            const auto batch = [&](const QJsonObject &last) {
+                return QJsonObject{{"operations", QJsonArray{operation(duck), operation(last)}}};
+            };
+            const int index = undo->currentIndex();
+            tallyObserved(233, rejected("batch_edit", batch({{"releaseMs", -1}}))
+                && projectInfoWindow.duckingSettings() == before && !hasEnvelope() && undo->currentIndex() == index
+                && success("batch_edit", batch({{"enabled", false}})).value("executedCount") == 2
+                && !projectInfoWindow.m_duckingEnabled && hasEnvelope() && undo->currentIndex() == index + 1
+                && success("undo").value("ok").toBool() && !hasEnvelope() && projectInfoWindow.duckingSettings() == before,
+                "Ducking batch rollback or single-step undo failed");
+
+            const auto color = success("get_color_pipeline_status");
+            const auto *window = &projectInfoWindow;
+            tallyObserved(234, color.value("aces") == aces::pipelineToJson(window->m_acesPipeline)
+                && color.value("hdr").toObject().value("mode") == window->m_hdrSettings.mode
+                && color.value("gpuShaderPipelineEnabled") == (gpupipe::gpuShaderPipeEnabled() && !gpupipe::isGpuCircuitBroken())
+                && color.value("gpuCompositeEnabled") == window->m_player->gpuCompositeEnabled()
+                && color.value("hdr16LiveCompositeEnabled") == window->m_player->hdr16LiveCompositeEnabled()
+                && rejected("get_color_pipeline_status", {{"extra", true}}), "Color pipeline state mismatch");
+
+            auto *dock = projectInfoWindow.findChild<AiChatDock *>("AiChatDock");
+            bool recipes = dock && dock->m_recipeButtons.size() == 6;
+            for (int i = 4; recipes && i < 6; ++i) {
+                auto *button = dock->m_recipeButtons.at(i);
+                dock->m_input->setPlainText("draft");
+                dock->setTurnControlsEnabled(false);
+                button->click();
+                recipes &= !button->isEnabled() && dock->m_input->toPlainText() == "draft";
+                dock->setTurnControlsEnabled(true);
+                button->click();
+                const auto prompt = dock->m_input->toPlainText();
+                recipes &= button->isEnabled() && button->text() == AiChatDock::editRecipes().at(i).name
+                    && dock->m_recipeCombo->currentIndex() == i && !dock->m_process
+                    && prompt.contains(i == 4 ? "get_audio_mix" : "list_transitions")
+                    && prompt.contains(i == 4 ? "set_audio_ducking" : "set_transition");
+                dock->m_input->undo();
+                recipes &= dock->m_input->toPlainText() == "draft";
+            }
+            if (recipes) {
+                QResizeEvent compact(QSize(360, 240), dock->size());
+                dock->resizeEvent(&compact);
+                recipes &= !dock->m_recipeCombo->isHidden() && !dock->m_applyRecipeButton->isHidden();
+                for (auto *button : dock->m_recipeButtons) recipes &= button->isHidden();
+                QResizeEvent large(QSize(1024, 1280), compact.size());
+                dock->resizeEvent(&large);
+                recipes &= dock->m_recipeCombo->isHidden() && dock->m_applyRecipeButton->isHidden();
+                for (auto *button : dock->m_recipeButtons) recipes &= !button->isHidden();
+                QResizeEvent restore(dock->size(), large.size());
+                dock->resizeEvent(&restore);
+            }
+            tallyObserved(235, recipes, "One-click recipes, layout, busy state or draft recovery failed");
+
+            const auto deep = success("set_audio_ducking", {{"enabled", true}, {"triggerTrack", 0},
+                {"duckTrack", 1}, {"reductionDb", -12}});
+            const auto shallow = success("set_audio_ducking", {{"reductionDb", -6}});
+            const bool restoredDeep = success("undo").value("ok").toBool()
+                && projectInfoWindow.duckingSettings() == deep.value("ducking").toObject();
+            const auto reapplied = success("set_audio_ducking", {{"triggerTrack", 0}, {"duckTrack", 1},
+                {"reductionDb", -6}});
+            tallyObserved(236, deep.value("applied") == true && hasEnvelope()
+                && deep.value("ducking").toObject().value("reductionDb") == -12
+                && shallow.value("ducking").toObject().value("reductionDb") == -6
+                && restoredDeep && reapplied.value("applied") == true && reapplied.value("ducking") == shallow.value("ducking")
+                && success("get_audio_mix").value("ducking") == shallow.value("ducking")
+                && success("undo").value("ok").toBool() && projectInfoWindow.duckingSettings() == deep.value("ducking").toObject()
+                && success("redo").value("ok").toBool() && projectInfoWindow.duckingSettings() == shallow.value("ducking").toObject(),
+                "Shallower ducking failed on an already ducked BGM clip");
+
+            // Move the BGM away, then try changing the settings in the actual dialog.
+            const auto settings = projectInfoWindow.duckingSettings();
+            auto *target = projectTimeline->audioTracks().at(1);
+            auto moved = target->clips();
+            if (!moved.isEmpty()) moved.first().leadInSec = 60;
+            target->setClips(moved);
+            projectTimeline->saveUndoState("Move BGM");
+            const auto moveSerial = undo->saveSerial();
+            bool edited = false, noOverlap = false;
+            QTimer driveDialog;
+            QObject::connect(&driveDialog, &QTimer::timeout, [&] {
+                auto *modal = QApplication::activeModalWidget();
+                if (auto *box = qobject_cast<QMessageBox *>(modal)) {
+                    noOverlap = box->text().contains("重なる BGM");
+                    box->accept();
+                } else if (auto *dialog = qobject_cast<QDialog *>(modal)) {
+                    for (auto *spin : dialog->findChildren<QDoubleSpinBox *>()) {
+                        if (spin->minimum() == -40) {
+                            spin->setValue(-18);
+                            edited = true;
+                        }
+                    }
+                    dialog->accept();
+                }
+            });
+            driveDialog.start(10);
+            projectInfoWindow.onAudioDuckingSettings();
+            driveDialog.stop();
+            const auto bgmStart = [&] {
+                return projectTimeline->audioTracks().at(1)->clips().value(0).leadInSec;
+            };
+            tallyObserved(237, edited && noOverlap && undo->saveSerial() == moveSerial
+                && projectInfoWindow.duckingSettings() == settings
+                && success("undo").value("ok").toBool() && bgmStart() == audioClip.leadInSec
+                && projectInfoWindow.duckingSettings() == settings
+                && success("redo").value("ok").toBool() && bgmStart() == 60
+                && projectInfoWindow.duckingSettings() == settings,
+                "Failed ducking dialog changed settings or disturbed move undo/redo");
+        };
+        testPhase3();
+
 
     }
 
