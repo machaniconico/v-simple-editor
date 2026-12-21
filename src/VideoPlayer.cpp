@@ -8570,6 +8570,8 @@ void VideoPlayer::reloadGpuCompositeSettings()
     m_prerolledEntryIdx = -1;
     m_frameCache.clear();
 
+    emit gpuCompositeSettingsChanged();
+
     // Playback picks up the new settings on its next tick. While paused,
     // rebuild the current multi-track frame without stepping the playhead.
     if (m_playing || m_pendingSeekMs >= 0

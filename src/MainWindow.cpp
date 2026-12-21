@@ -21747,6 +21747,17 @@ protected:
 
 } // namespace
 
+static void setStatusBadgeAccent(QToolButton *button, bool active)
+{
+    const QString style = QStringLiteral(
+        "QToolButton { padding: 1px 6px; font-size: 11px; %1 }"
+        "QToolButton:focus { border-color: palette(window-text); }")
+        .arg(active ? QStringLiteral("border-color: palette(highlight); font-weight: 600;")
+                    : QString());
+    if (button->styleSheet() != style)
+        button->setStyleSheet(style);
+}
+
 void MainWindow::setupStatusBarWidgets()
 {
     // 左下の再生速度ボタン。QStatusBar の通常ウィジェット (insertWidget) は
@@ -21785,7 +21796,32 @@ void MainWindow::setupStatusBarWidgets()
     m_statusResolution = makeLabel("1920x1080");
     m_statusFps = makeLabel("30 fps");
     m_statusDuration = makeLabel("00:00:00");
-    m_statusAces = makeLabel(QStringLiteral("ACES: 無効"));
+
+    auto makeBadge = [this](const QString &name) {
+        auto *button = new QToolButton(this);
+        button->setObjectName(name);
+        button->setCursor(Qt::PointingHandCursor);
+        button->setFocusPolicy(Qt::StrongFocus);
+        statusBar()->addPermanentWidget(button);
+        return button;
+    };
+    m_statusAces = makeBadge(QStringLiteral("StatusAcesButton"));
+    connect(m_statusAces, &QToolButton::clicked, this, &MainWindow::openColorManagement);
+
+    m_statusGpu = makeBadge(QStringLiteral("StatusGpuCompositeButton"));
+    auto *gpuMenu = new QMenu(m_statusGpu);
+    // QAction を共有し、チェック状態・保存・プレビューの再読み込みを一箇所に保つ。
+    const auto *menus = menuBar();
+    auto *shaderAction = menus->findChild<QAction *>(QStringLiteral("action_gpu_shader_pipe"));
+    gpuMenu->addAction(shaderAction);
+    gpuMenu->addAction(menus->findChild<QAction *>(QStringLiteral("action_gpu_composite")));
+    gpuMenu->addAction(menus->findChild<QAction *>(QStringLiteral("action_hdr16_live_composite")));
+    m_statusGpu->setMenu(gpuMenu);
+    m_statusGpu->setPopupMode(QToolButton::InstantPopup);
+    connect(shaderAction, &QAction::toggled, this, &MainWindow::updateGpuStatusBadge);
+    connect(m_player, &VideoPlayer::gpuCompositeSettingsChanged, this, &MainWindow::updateGpuStatusBadge);
+    updateGpuStatusBadge();
+
     m_statusTheme = makeLabel("Dark");
 
     // 画面右下の常設入口。「表示 > 『LLM に指示を出す』ボタンを表示」で隠せる。
@@ -21809,6 +21845,26 @@ void MainWindow::setupStatusBarWidgets()
         m_llmAssistantButton->setVisible(
             settings.value(QStringLiteral("llmAssistantButtonVisible"), true).toBool());
     }
+}
+
+void MainWindow::updateGpuStatusBadge()
+{
+    const bool shader = gpupipe::gpuShaderPipeEnabled();
+    const bool composite = m_player->gpuCompositeEnabled();
+    const bool hdr16 = m_player->hdr16LiveCompositeEnabled();
+    const auto onOff = [](bool enabled) {
+        return enabled ? QStringLiteral("有効") : QStringLiteral("無効");
+    };
+    m_statusGpu->setText(QStringLiteral("GPU: %1  HDR16: %2").arg(onOff(shader || composite), onOff(hdr16)));
+    m_statusGpu->setToolTip(QStringLiteral(
+        "GPU・HDR16 の設定を開く\n"
+        "GPU シェーダーパイプライン: %1\n"
+        "GPU 合成プレビュー: %2\n"
+        "HDR16 ライブ合成プレビュー: %3\n"
+        "HDR16 は GPU 合成と対応する HDR 素材が揃うと適用されます。"
+        "環境変数による上書きはメニューの設定より優先されます。")
+        .arg(onOff(shader), onOff(composite), onOff(hdr16)));
+    setStatusBadgeAccent(m_statusGpu, shader || composite);
 }
 
 void MainWindow::updatePlaybackSpeedIndicator(double speed)
@@ -22031,14 +22087,17 @@ void MainWindow::updateAcesUiState()
     }
 
     if (m_statusAces) {
-        const QString text = m_acesPipeline.enabled
-            ? QStringLiteral("ACES: 有効 (%1→%2→%3)")
-                  .arg(aces::colorSpaceName(m_acesPipeline.input),
-                       aces::colorSpaceName(m_acesPipeline.working),
-                       aces::colorSpaceName(m_acesPipeline.output))
-            : QStringLiteral("ACES: 無効");
-        m_statusAces->setText(text);
-        m_statusAces->setToolTip(QStringLiteral("カラーマネジメント (ACES)"));
+        m_statusAces->setText(m_acesPipeline.enabled ? QStringLiteral("ACES: 有効")
+                                                    : QStringLiteral("ACES: 無効"));
+        QString tooltip = QStringLiteral("カラーマネジメント (ACES) を開く");
+        if (m_acesPipeline.enabled) {
+            tooltip += QStringLiteral("\n入力 %1 → 作業 %2 → 出力 %3")
+                .arg(aces::colorSpaceName(m_acesPipeline.input),
+                     aces::colorSpaceName(m_acesPipeline.working),
+                     aces::colorSpaceName(m_acesPipeline.output));
+        }
+        m_statusAces->setToolTip(tooltip);
+        setStatusBadgeAccent(m_statusAces, m_acesPipeline.enabled);
     }
 }
 

@@ -820,6 +820,7 @@ private:
     void setupUI();
     void setupRecentFiles();
     void setupStatusBarWidgets();
+    void updateGpuStatusBadge();
     // ステータスバー左下の再生速度ボタン。
     void updatePlaybackSpeedIndicator(double speed);
     void showPlaybackSpeedMenu();
@@ -1236,7 +1237,8 @@ private:
     QLabel *m_statusFps = nullptr;
     QLabel *m_statusDuration = nullptr;
     QLabel *m_statusTheme = nullptr;
-    QLabel *m_statusAces = nullptr;
+    QToolButton *m_statusAces = nullptr;
+    QToolButton *m_statusGpu = nullptr;
     bool m_hasContent = false;
     bool m_autoSaveStarted = false;
 

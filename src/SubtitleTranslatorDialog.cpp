@@ -21,7 +21,8 @@ SubtitleTranslatorDialog::SubtitleTranslatorDialog(QWidget *parent)
 
     // --- provider combo ---
     m_providerCombo = new QComboBox(this);
-    m_providerCombo->addItem(tr("スタブ (オフライン、[lang] 接頭辞のみ)"),
+    m_providerCombo->setObjectName(QStringLiteral("SubtitleTranslationProvider"));
+    m_providerCombo->addItem(tr("スタブ（テスト用ダミー）"),
                              static_cast<int>(subxlat::Provider::Stub));
     m_providerCombo->addItem(tr("Google Translate"), static_cast<int>(subxlat::Provider::GoogleV2));
     m_providerCombo->addItem(tr("DeepL"),            static_cast<int>(subxlat::Provider::DeepL));
@@ -35,17 +36,16 @@ SubtitleTranslatorDialog::SubtitleTranslatorDialog(QWidget *parent)
 
     // --- API key ---
     m_apiKeyEdit = new QLineEdit(this);
+    m_apiKeyEdit->setObjectName(QStringLiteral("SubtitleTranslationApiKey"));
     m_apiKeyEdit->setText(defaultCfg.apiKey);
     m_apiKeyEdit->setEchoMode(QLineEdit::PasswordEchoOnEdit);
 
     m_saveApiKeyCheck = new QCheckBox(tr("このキーを保存"), this);
     m_saveApiKeyCheck->setChecked(true);
 
-    m_apiWarningLabel = new QLabel(
-        tr("翻訳 API キーが未設定です。選択したプロバイダでの翻訳には API キーが必要です。"),
-        this);
+    m_apiWarningLabel = new QLabel(this);
+    m_apiWarningLabel->setObjectName(QStringLiteral("SubtitleTranslationApiNotice"));
     m_apiWarningLabel->setWordWrap(true);
-    m_apiWarningLabel->setStyleSheet(QStringLiteral("color: #b00020; font-weight: 600;"));
 
     // --- target language combo ---
     m_targetLangCombo = new QComboBox(this);
@@ -182,5 +182,10 @@ void SubtitleTranslatorDialog::updateApiWarning()
     const bool isStubProvider = provider == subxlat::Provider::Stub;
     const bool hasApiKey = !m_apiKeyEdit->text().isEmpty();
     m_apiKeyEdit->setEnabled(!isStubProvider);
-    m_apiWarningLabel->setVisible(!isStubProvider && !hasApiKey);
+    m_apiWarningLabel->setText(isStubProvider
+        ? tr("テスト用ダミー翻訳です。実翻訳には DeepL または Google Translate を選び、"
+             "API キーを設定してください。")
+        : tr("翻訳 API キーが未設定です。選択したプロバイダーの API キーを設定してください。"));
+    m_apiWarningLabel->setStyleSheet(isStubProvider ? QString() : QStringLiteral("font-weight: 600;"));
+    m_apiWarningLabel->setVisible(isStubProvider || !hasApiKey);
 }

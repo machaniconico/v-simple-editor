@@ -1,4 +1,5 @@
 #include "SelftestRegistry.h"
+#include "../ColorManagementDialog.h"
 #include "../MainWindow.h"
 #include "../ShortcutManager.h"
 #include "../Timeline.h"
@@ -13,12 +14,16 @@
 #include "../gpu/GpuShaderPipeline.h"
 
 #include <QAction>
+#include <QCheckBox>
 #include <QDebug>
 #include <QFile>
+#include <QMenu>
 #include <QSettings>
 #include <QScopeGuard>
 #include <QTemporaryDir>
 #include <QTextStream>
+#include <QTimer>
+#include <QToolButton>
 
 #include <utility>
 
@@ -379,8 +384,88 @@ int runWave81GpuSettingsToggleSelftest()
         }
     }
 
+    auto *gpuBadge = win.findChild<QToolButton *>(QStringLiteral("StatusGpuCompositeButton"));
+    auto *gpuMenu = gpuBadge ? gpuBadge->menu() : nullptr;
+    const bool sharesActions = gpuAct && gpuComposite && hdrComposite && gpuMenu
+        && gpuMenu->actions() == QList<QAction *>{gpuAct, gpuComposite, hdrComposite};
+    bool gpuMenuOpened = false;
+    if (gpuMenu) {
+        QObject::connect(gpuMenu, &QMenu::aboutToShow, &win, [&] {
+            gpuMenuOpened = true;
+            QTimer::singleShot(0, gpuMenu, &QMenu::hide);
+        });
+        gpuBadge->click();
+    }
+    check(16, "GPU badge click opens a menu sharing all three actions", sharesActions && gpuMenuOpened);
+    if (sharesActions && player) {
+        gpuAct->setChecked(false);
+        gpuComposite->setChecked(false);
+        hdrComposite->setChecked(true);
+        const bool hdrNeedsGpu = gpuBadge->text() == QStringLiteral("GPU: 無効  HDR16: 無効");
+        gpuMenu->actions().at(0)->trigger();
+        const bool shaderBadge = gpuAct->isChecked() && gpupipe::gpuShaderPipeEnabled()
+            && gpuBadge->text() == QStringLiteral("GPU: 有効  HDR16: 無効");
+        gpuMenu->actions().at(1)->trigger();
+        const bool hdrBadge = gpuComposite->isChecked() && player->hdr16LiveCompositeEnabled()
+            && gpuBadge->text() == QStringLiteral("GPU: 有効  HDR16: 有効");
+        hdrComposite->setChecked(false);
+        const bool menuOff = !gpuMenu->actions().at(2)->isChecked()
+            && gpuBadge->text() == QStringLiteral("GPU: 有効  HDR16: 無効");
+        gpuMenu->actions().at(2)->trigger();
+        check(17, "the shared actions sync in both directions and update the effective badge",
+              hdrNeedsGpu && shaderBadge && hdrBadge && menuOff
+              && hdrComposite->isChecked() && gpuBadge->text() == QStringLiteral("GPU: 有効  HDR16: 有効"));
+
+        qputenv("VEDITOR_GPU_SHADER_PIPE", "0");
+        qputenv("VEDITOR_GPU_COMPOSITE", "0");
+        player->reloadGpuCompositeSettings();
+        check(18, "the badge reflects environment overrides while the settings stay checked",
+              gpuAct->isChecked() && gpuComposite->isChecked() && hdrComposite->isChecked()
+              && gpuBadge->text() == QStringLiteral("GPU: 無効  HDR16: 無効"));
+        qunsetenv("VEDITOR_GPU_SHADER_PIPE");
+        qunsetenv("VEDITOR_GPU_COMPOSITE");
+    }
+
+    auto *acesBadge = win.findChild<QToolButton *>(QStringLiteral("StatusAcesButton"));
+    auto *acesAction = win.findChild<QAction *>(QStringLiteral("action_color_management"));
+    if (acesBadge && acesAction) {
+        bool opened = false;
+        const auto clickAces = [&](bool enable, bool accept) {
+            QTimer dialogDriver;
+            dialogDriver.setSingleShot(true);
+            QObject::connect(&dialogDriver, &QTimer::timeout, &win, [&] {
+                auto *dialog = win.findChild<ColorManagementDialog *>();
+                if (!dialog)
+                    return;
+                auto *enabled = dialog->findChild<QCheckBox *>();
+                opened = enabled && dialog->isVisible();
+                if (enabled)
+                    enabled->setChecked(enable);
+                dialog->done(accept ? QDialog::Accepted : QDialog::Rejected);
+            });
+            opened = false;
+            dialogDriver.start(0);
+            acesBadge->click();
+            return opened;
+        };
+        const QString offStyle = acesBadge->styleSheet();
+        const bool initiallyOff = !acesAction->isChecked()
+            && acesBadge->text() == QStringLiteral("ACES: 無効");
+        const bool enabled = clickAces(true, true);
+        check(19, "ACES badge click opens color management and accepting enables the accent",
+              initiallyOff && enabled && acesAction->isChecked()
+              && acesBadge->text() == QStringLiteral("ACES: 有効") && acesBadge->styleSheet() != offStyle
+              && acesBadge->toolTip().contains(QStringLiteral("ACEScg")));
+        check(20, "cancel keeps ACES enabled and accepting OFF restores the inactive badge",
+              clickAces(false, false) && acesAction->isChecked()
+              && acesBadge->text() == QStringLiteral("ACES: 有効")
+              && clickAces(false, true) && !acesAction->isChecked()
+              && acesBadge->text() == QStringLiteral("ACES: 無効") && acesBadge->styleSheet() == offStyle);
+    }
+
+    constexpr int gates = 20;
     restoreState();
-    qInfo() << "=== Wave 81 Summary:" << passed << "/ 15 gates PASS ===";
-    selftests::reportTally(passed, 15 - passed, 0);
-    return (passed == 15) ? 0 : 1;
+    qInfo() << "=== Wave 81 Summary:" << passed << "/" << gates << "gates PASS ===";
+    selftests::reportTally(passed, gates - passed, 0);
+    return (passed == gates) ? 0 : 1;
 }

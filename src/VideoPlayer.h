@@ -435,6 +435,7 @@ signals:
     void durationChanged(double durationSeconds);
     void stateChanged(bool playing);
     void playbackSpeedChanged(double speed);
+    void gpuCompositeSettingsChanged();
     // Emitted whenever the composited preview image is refreshed. Hot path
     // (called from each frame tick), so consumers must rate-limit if they
     // do non-trivial work — e.g. LumetriScopes throttles to ~10 fps.
