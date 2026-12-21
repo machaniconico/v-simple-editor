@@ -6,9 +6,13 @@ Exits 0 when every tracked text file (except *.bat) in HEAD is LF-only
 """
 import subprocess
 import sys
+from pathlib import Path
 
 
 def main() -> int:
+    head_paths = set(subprocess.check_output(
+        ["git", "ls-tree", "-r", "--name-only", "-z", "HEAD"]
+    ).decode("utf-8", "replace").split("\0"))
     out = subprocess.check_output(
         ["git", "-c", "core.quotepath=off", "ls-files", "--eol"]
     ).decode("utf-8", "replace").splitlines()
@@ -28,6 +32,11 @@ def main() -> int:
         checked += 1
         if cols[0] in ("i/crlf", "i/mixed"):
             offenders.append((path, f"index={cols[0]}"))
+            continue
+        # Newly added paths (including git add -N) have no HEAD blob.
+        if path not in head_paths:
+            if b"\r\n" in Path(path).read_bytes():
+                offenders.append((path, "new file contains CRLF"))
             continue
         blob = subprocess.check_output(["git", "show", f"HEAD:{path}"])
         if b"\r\n" in blob:

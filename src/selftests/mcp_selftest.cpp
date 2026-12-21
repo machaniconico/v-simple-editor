@@ -8541,7 +8541,9 @@ int runMcpSelftest()
             "Twirl", "Vibrance", "Exposure", "BrightnessContrast", "HueSaturation", "Levels",
             "BlackWhite", "Sepia", "Grayscale", "Invert", "Posterize", "Threshold", "Tint",
             "ChannelMixer", "Tritone", "PhotoFilter", "Solarize", "BroadcastSafe", "LeaveColor",
-            "Scanlines", "Halftone", "Mirror", "Flip", "Fill", "GradientRamp"};
+            "Scanlines", "Halftone", "Mirror", "Flip", "Fill", "GradientRamp",
+            "Curves", "LogToRec709", "PolarCoordinates", "MotionTile", "CornerPinSimple",
+            "WarpWave", "WarpRipple", "WarpSpherize", "WarpFisheye", "WarpPinch"};
         QSet<QString> names;
         bool metadata = true;
         for (const auto &entry : catalog.value("effects").toArray()) {
@@ -8555,8 +8557,8 @@ int runMcpSelftest()
         }
         tallyObserved(209, observeTerm(209, "all types", metadata && names.size() == int(VideoEffectType::LeaveColor)
                 && catalog.value("count").toInt() == names.size())
-            && observeTerm(209, "exact GPU set", gpuNames == expectedGpu && catalog.value("gpuCount") == 44
-                && gpu.value("count") == 44 && gpu.value("effects").toArray().size() == 44)
+            && observeTerm(209, "exact GPU set", gpuNames == expectedGpu && catalog.value("gpuCount") == 54
+                && gpu.value("count") == 54 && gpu.value("effects").toArray().size() == 54)
             && rejected("list_effects", {{"gpuOnly", 1}}), "Incorrect effect catalog");
 
         ClipInfo video;

@@ -758,6 +758,8 @@ bool needsExactToneInput(const gpupipe::GpuEffectOp &op)
 {
     using Fx = VideoEffectType;
     switch (op.type) {
+    case Fx::LogToRec709: return true;
+    case Fx::Curves: return op.param1 != 0 || op.param2 != 0 || op.param3 != 0;
     case Fx::Solarize: return op.param1 < 255;
     case Fx::LeaveColor: return op.param2 > 0 && op.param1 < 1;
     case Fx::PhotoFilter: return op.param1 > 0; // Luma normalization can magnify byte errors.
