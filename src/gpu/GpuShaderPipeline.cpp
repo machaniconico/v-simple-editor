@@ -1,5 +1,6 @@
 #include "GpuShaderPipeline.h"
 #include "../LutImporter.h"
+#include "../FractalNoise.h"
 #include "../TransitionPath.h"
 #include <QPainter>
 #include "../RotoApply.h"
@@ -44,7 +45,7 @@ enum SingleEffect { Spin = 0, Zoom = 1, Sharpen = 2, Vignette = 3, BoxBlur = 4, 
                     ToneLut = 20, HueSat, Mono, SepiaTone, Gray, Negative, Cutoff, TintTone,
                     Mixer = 28, ThreeTone, Photo, Solar, Broadcast, Leave, Scan, Dots, Reflect, FlipAxes,
                     SolidFill, Ramp, Log709 = 40, GatherIndices, Tile, RowWave = 43,
-                    DiskRipple, Sphere, Fish, Pinch };
+                    DiskRipple, Sphere, Fish, Pinch, AddNoise = 48, Glitch, Grain, Fractal, Displace };
 }
 
 bool GpuGradeParams::isDefault() const
@@ -842,6 +843,126 @@ void main(uint3 id : SV_DispatchThreadID) {
 }
 )";
 
+constexpr const char *kNoiseHlsl = R"(
+uint grainHash(uint v) {
+    v ^= v >> 16;
+    v *= 0x7feb352du;
+    v ^= v >> 15;
+    v *= 0x846ca68bu;
+    return v ^ (v >> 16);
+}
+float signedNoise(uint v) {
+    return (int(v & 65535u) - 32768) / 32768.0;
+}
+[numthreads(16,16,1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    int2 p = int2(id.xy);
+    if (any(p >= sizePx)) return;
+    if (fxKind == 48) {
+        uint base = id.x * 0x9e3779b9u ^ id.y * 0x85ebca6bu;
+        uint3 rgb = uint3(readRgba(p,true).rgb);
+        uint3 n = uint3(grainHash(base ^ rgb.r), grainHash(base ^ (256u + rgb.g)),
+                        grainHash(base ^ (512u + rgb.b)));
+        dst[p] = float4((int3(rgb) + int3(n % uint(2*steps+1)) - steps) / 255.0, 1);
+    } else if (fxKind == 49) {
+        uint hash = grainHash((id.y / uint(steps)) * 0x45d9f3bu ^ lumaTies[0].x * 0x9e3779b9u);
+        int x = p.x + int(hash % uint(2*horizontal+1)) - horizontal;
+        float4 c = src[int2(clamp(x,0,sizePx.x-1),p.y)];
+        c.r = src[int2(clamp(x+int(radius),0,sizePx.x-1),p.y)].r;
+        c.b = src[int2(clamp(x-int(radius),0,sizePx.x-1),p.y)].b;
+        dst[p] = c;
+    } else {
+        uint2 cell = id.xy / uint(steps);
+        uint seed = grainHash(lumaTies[0].x ^ (cell.x * 0x9e3779b9u) ^ (cell.y * 0x85ebca6bu));
+        float3 chroma = float3(signedNoise(grainHash(seed ^ 0xa511e9b3u)),
+                               signedNoise(grainHash(seed ^ 0x63d83595u)),
+                               signedNoise(grainHash(seed ^ 0xc2b2ae35u)));
+        float4 pixel = readRgba(p,true);
+        pixel.rgb = floor(pixel.rgb + amount*64*lerp(signedNoise(seed).xxx,chroma,radius) + 0.5);
+        dst[p] = pixel / 255;
+    }
+}
+)";
+
+// A one-byte map error can select a different source pixel. Keep the
+// Perlin fade, interpolation and luminance truncation in double precision.
+constexpr const char *kFractalHlsl = R"(
+double tableDouble(int i) {
+    return asdouble(asuint(warpValue(i*2)), asuint(warpValue(i*2+1)));
+}
+int perm(int i) {
+    i &= 255;
+    return toneLut[i >> 2][i & 3];
+}
+double gradient(int i, double3 d) {
+    int g = perm(i) % 12;
+    double a = g < 8 ? d.x : d.y;
+    double b = g < 4 ? d.y : d.z;
+    return ((g & 1) ? -a : a) + ((g & 2) ? -b : b);
+}
+double blendD(double a, double b, double t) {
+    return a + t * (b-a);
+}
+// SM5 floor is float-only. Correct a float rounded up to the next integer.
+int floorPositive(double v) {
+    int i = int(float(v));
+    return i - (double(float(i)) > v ? 1 : 0);
+}
+int roundClamped(double v) {
+    if (v <= 0.0) return 0;
+    int i = floorPositive(v);
+    return i + (v - double(float(i)) >= 0.5 ? 1 : 0);
+}
+double perlin(double3 pos) {
+    int3 ijk = int3(floorPositive(pos.x),floorPositive(pos.y),floorPositive(pos.z));
+    double3 d = pos - double3(float3(ijk));
+    double3 f = d*d*d*(d*(d*6.0-15.0)+10.0);
+    int a = perm(ijk.x) + ijk.y, b = perm(ijk.x+1) + ijk.y;
+    int aa = perm(a)+ijk.z, ba = perm(b)+ijk.z;
+    int ab = perm(a+1)+ijk.z, bb = perm(b+1)+ijk.z;
+    double nearY = blendD(
+        blendD(gradient(aa,d), gradient(ba,d-double3(1,0,0)), f.x),
+        blendD(gradient(ab,d-double3(0,1,0)), gradient(bb,d-double3(1,1,0)), f.x), f.y);
+    double farY = blendD(
+        blendD(gradient(aa+1,d-double3(0,0,1)), gradient(ba+1,d-double3(1,0,1)), f.x),
+        blendD(gradient(ab+1,d-double3(0,1,1)), gradient(bb+1,d-double3(1,1,1)), f.x), f.y);
+    return blendD(nearY,farY,f.z);
+}
+int fractalByte(int2 p) {
+    double3 pos = double3(float(p.x)*tableDouble(0),float(p.y)*tableDouble(1),tableDouble(2));
+    precise double value = 0.0;
+    double amp = 1.0;
+    [loop] for (int i=0; i<steps; ++i) {
+        value += amp * perlin(pos);
+        amp *= 0.5;
+        pos *= 2.0;
+    }
+    precise double gray = value * tableDouble(3) * 255.0;
+    return min(255,roundClamped(gray));
+}
+[numthreads(16,16,1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    int2 p = int2(id.xy);
+    if (any(p >= sizePx)) return;
+    int m;
+    if (horizontal == 1) {
+        float3 rgb = readRgba(p,true).rgb;
+        precise double lum = tableDouble(4)*rgb.r + tableDouble(5)*rgb.g + tableDouble(6)*rgb.b;
+        m = floorPositive(lum);
+    } else {
+        m = fractalByte(p);
+    }
+    if (fxKind == 51) {
+        dst[p] = float4(float(m).xxx / 255.0,1);
+    } else {
+        precise double x = float(p.x) + tableDouble(8+2*m);
+        precise double y = float(p.y) + tableDouble(9+2*m);
+        int2 q = int2(roundClamped(x),roundClamped(y));
+        dst[p] = src[min(q,sizePx-1)];
+    }
+}
+)";
+
 constexpr const char *kMappedEffectHlsl = R"(
 float decoded(int i) { return asfloat(toneLut[i >> 2][i & 3]); }
 
@@ -1436,15 +1557,28 @@ constexpr double kMinGpuGaussSigma = 0.5;
 
 using Fx = VideoEffectType;
 
+thread_local bool g_forceNoDoubles = false;
+
+bool requiresDoubles(const std::vector<GpuEffectOp> &ops)
+{
+    return std::any_of(ops.begin(), ops.end(), [](const auto &op) {
+        return op.type == Fx::FractalNoiseGen || op.type == Fx::DisplacementMap;
+    });
+}
+
 bool rgbOutput(Fx type)
 {
-    return type == Fx::Grayscale || type == Fx::Invert || type == Fx::Sepia
+    return type == Fx::Noise || type == Fx::FractalNoiseGen
+        || type == Fx::Grayscale || type == Fx::Invert || type == Fx::Sepia
         || type == Fx::Blur || type == Fx::Mosaic || type == Fx::Sharpen || type == Fx::Vignette;
 }
 
 bool inactive(const GpuEffectOp &op)
 {
     switch (op.type) {
+    case Fx::GlitchVHS:
+    case Fx::FilmGrain: return op.param1 == 0;
+    case Fx::DisplacementMap: return op.param1 == 0 && op.param2 == 0;
     case Fx::Curves: return op.param1 == 0 && op.param2 == 0 && op.param3 == 0;
     case Fx::LogToRec709: return !videoeffect::logEnabledForTest();
     case Fx::PolarCoordinates: return op.param2 == 0;
@@ -1525,6 +1659,18 @@ bool canGpuApplyEffect(const QSize &size, const GpuEffectOp &op)
     const auto unit = [](double x) { return x >= 0 && x <= 1; };
     const bool supportedSize = !size.isEmpty() && size.width() <= 8192 && size.height() <= 8192;
     switch (op.type) {
+    case Fx::Noise: return supportedSize && op.param1 >= 0 && op.param1 <= 100;
+    case Fx::DisplacementMap:
+        return supportedSize && std::abs(op.param1) <= 200 && std::abs(op.param2) <= 200
+            && unit(op.param3);
+    case Fx::FractalNoiseGen:
+        return supportedSize && op.param1 >= 0.1 && op.param1 <= 100 && op.param2 >= 1
+            && op.param2 <= 8 && op.param3 >= 0 && op.param3 <= 360;
+    case Fx::GlitchVHS:
+        return supportedSize && unit(op.param1) && op.param2 >= 4 && op.param2 <= 64
+            && op.param3 >= 0 && op.param3 <= 1000;
+    case Fx::FilmGrain:
+        return supportedSize && unit(op.param1) && op.param2 >= 1 && op.param2 <= 4 && unit(op.param3);
     case Fx::Curves:
         return supportedSize && std::abs(op.param1) <= 100 && std::abs(op.param2) <= 100
             && std::abs(op.param3) <= 100;
@@ -1600,6 +1746,12 @@ struct GpuShaderPipeline::Impl {
     QImage runEffects(const QImage &src, const std::vector<GpuEffectOp> &ops,
                       double *gpuMsOut, QString *errorOut, const PreparedClip *grade = nullptr);
 
+    bool supportsDoubles = false;
+    bool supportsEffects(const std::vector<GpuEffectOp> &ops) const
+    {
+        return (supportsDoubles && !g_forceNoDoubles) || !requiresDoubles(ops);
+    }
+
     bool initialized = false;
     bool isWarp = false;
     QString adapterName;
@@ -1616,7 +1768,7 @@ struct GpuShaderPipeline::Impl {
     bool dispatchBloom(const QSize &size, ID3D11ShaderResourceView *input,
                        ID3D11UnorderedAccessView *output, const GpuEffectOp &op, QString *errorOut);
     bool dispatchSingle(const QSize &size, ID3D11ShaderResourceView *input, Surface output,
-                        Surface scratch, const GpuEffectOp &op, bool repairSpin, QString *errorOut);
+                        Surface scratch, const GpuEffectOp &op, bool repairSpin, quint32 grainSeed, QString *errorOut);
 
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
@@ -1684,7 +1836,7 @@ struct GpuShaderPipeline::Impl {
 
     ComPtr<ID3D11ComputeShader> singleEffectCS, directionalCS, embossCS, waveCS, rippleCS;
     ComPtr<ID3D11ComputeShader> keyCS, radialWarpCS, vibranceCS, toneCS, transitionCS;
-    ComPtr<ID3D11ComputeShader> mappedCS, distortionCS;
+    ComPtr<ID3D11ComputeShader> mappedCS, distortionCS, noiseCS, fractalCS;
     // Nearest sampling is discontinuous at half pixels. Cache one exact
     // double-derived index texture per transform, independent of image content.
     struct IndexMap {
@@ -2059,6 +2211,10 @@ bool GpuShaderPipeline::initialize(bool allowWarpFallback, QString *errorOut)
         if (errorOut) *errorOut = QStringLiteral("D3D11CreateDevice failed");
         return false;
     }
+
+    D3D11_FEATURE_DATA_DOUBLES doubles{};
+    m_impl->supportsDoubles = SUCCEEDED(m_impl->device->CheckFeatureSupport(
+        D3D11_FEATURE_DOUBLES, &doubles, sizeof(doubles))) && doubles.DoublePrecisionFloatShaderOps;
 
     // デバイス作成後の失敗は一過性 (OOM・device removed など) として扱う。作りかけの COM を
     // Impl ごと解放して未初期化に戻し、次の initialize() で最初から作り直せるようにする。
@@ -3261,7 +3417,7 @@ void packTone(SingleEffectCB &cb, const GpuEffectOp &op)
 
 bool GpuShaderPipeline::Impl::dispatchSingle(const QSize &size, ID3D11ShaderResourceView *input,
                                              Surface output, Surface scratch, const GpuEffectOp &op,
-                                             bool repairSpin, QString *errorOut)
+                                             bool repairSpin, quint32 grainSeed, QString *errorOut)
 {
     const int w = size.width(), h = size.height();
     double amount = op.param1;
@@ -3269,6 +3425,19 @@ bool GpuShaderPipeline::Impl::dispatchSingle(const QSize &size, ID3D11ShaderReso
     SingleEffect effect;
     auto *shader = singleEffectCS.Get();
     switch (op.type) {
+    case Fx::Noise:
+    case Fx::GlitchVHS:
+    case Fx::FilmGrain:
+        if (!compileEffect(kNoiseHlsl, noiseCS, errorOut)) return false;
+        shader = noiseCS.Get();
+        effect = op.type == Fx::Noise ? AddNoise : op.type == Fx::GlitchVHS ? Glitch : Grain;
+        break;
+    case Fx::DisplacementMap:
+    case Fx::FractalNoiseGen:
+        if (!compileEffect(kFractalHlsl, fractalCS, errorOut)) return false;
+        shader = fractalCS.Get();
+        effect = op.type == Fx::DisplacementMap ? Displace : Fractal;
+        break;
     case Fx::LogToRec709:
     case Fx::PolarCoordinates:
     case Fx::CornerPinSimple:
@@ -3388,7 +3557,8 @@ bool GpuShaderPipeline::Impl::dispatchSingle(const QSize &size, ID3D11ShaderReso
         pair[0] = float(value);
         pair[1] = float(value - pair[0]);
     };
-    const bool usesTable = effect == RowWave || effect == Wave || effect == Ripple || (effect == Vibrance && amount > 0)
+    const bool usesTable = effect == Fractal || effect == Displace
+        || effect == RowWave || effect == Wave || effect == Ripple || (effect == Vibrance && amount > 0)
         || op.type == Fx::LeaveColor || (op.type == Fx::Halftone && op.param2 == 0);
     if (usesTable && !warpCB) {
         D3D11_BUFFER_DESC desc{};
@@ -3399,7 +3569,43 @@ bool GpuShaderPipeline::Impl::dispatchSingle(const QSize &size, ID3D11ShaderReso
             return false;
         }
     }
-    if (effect == ToneLut) {
+    if (effect == AddNoise) {
+        cb.steps = int(amount);
+    } else if (effect == Glitch) {
+        cb.steps = int(std::round(op.param2));
+        cb.lumaTies[0][0] = unsigned(std::round(op.param3));
+        cb.horizontal = std::max(1, int(std::round(w * 0.25 * amount)));
+        cb.radius = float(std::max(1.0, std::round(3 * amount)));
+    } else if (effect == Grain) {
+        cb.steps = int(std::round(op.param2));
+        cb.radius = float(op.param3);
+        cb.lumaTies[0][0] = grainSeed;
+    } else if (effect == Fractal || effect == Displace) {
+        static const auto perm = FractalNoise::permutation(1337);
+        std::memcpy(cb.toneLut, perm.data(), sizeof(cb.toneLut));
+        WarpTable table{};
+        auto put = [&](int i, double value) {
+            std::memcpy(table.data() + 2*i, &value, sizeof(value));
+        };
+        const double frequency = effect == Fractal ? amount : 4.0;
+        cb.steps = effect == Fractal ? int(op.param2) : 5;
+        put(0, frequency / w);
+        put(1, frequency / h);
+        put(2, effect == Fractal ? op.param3 * frequency * 0.25 : 0);
+        put(3, 1.0 / (2.0 - std::ldexp(2.0, -cb.steps)));
+        if (effect == Displace) {
+            cb.horizontal = int(op.param3);
+            put(4, 0.2126);
+            put(5, 0.7152);
+            put(6, 0.0722);
+            for (int i = 0; i < 256; ++i) {
+                const double m = i / 255.0 * 2.0 - 1.0;
+                put(8 + 2*i, m * amount);
+                put(9 + 2*i, m * op.param2);
+            }
+        }
+        context->UpdateSubresource(warpCB.Get(), 0, nullptr, table.data(), 0, 0);
+    } else if (effect == ToneLut) {
         packTone(cb, op);
         if (cb.effect == Leave) {
             WarpTable ties{};
@@ -3685,9 +3891,10 @@ QImage GpuShaderPipeline::Impl::runEffects(const QImage &src, const std::vector<
     Surface carrier = current;
     QImage::Format format = src.format();
     for (const auto &op : ops) {
+        const bool restore = carry && (op.type == Fx::LensDistortion || op.type == Fx::DisplacementMap);
         if (inactive(op)) {
-            // A bypassed lens still receives the restored carrier in the renderer.
-            if (carry && op.type == Fx::LensDistortion)
+            // A bypassed mover still receives the restored carrier in the renderer.
+            if (restore)
                 current = carrier;
             if (carry && roto::effectMovesPixels(op.type))
                 carrier = current;
@@ -3696,15 +3903,22 @@ QImage GpuShaderPipeline::Impl::runEffects(const QImage &src, const std::vector<
         const Surface target = !multi ? dst : current.tex == ping.tex ? pong : ping;
         // BoxBlur can borrow the idle carrier texture for its horizontal pass.
         const Surface scratch = carrier.tex == mid.tex ? dst : mid;
-        const bool lens = op.type == Fx::LensDistortion;
-        auto *input = lens && carry ? carrier.srv : current.srv;
+        auto *input = restore ? carrier.srv : current.srv;
+        quint32 grainSeed = 0x6d2b79f5u;
+        if (op.type == Fx::FilmGrain && op.keyColor.red() != 0) {
+            // FNV depends on every preceding byte in scan order. Reuse the host
+            // image unless a preceding dispatch has changed the input.
+            const auto pixels = current.tex == cachedSrcTex.Get() ? rgba : readbackTexture2D(current.tex, w, h);
+            if (pixels.isNull()) return {};
+            grainSeed = videoeffect::grainFrameSeed(pixels);
+        }
         if (op.type == Fx::GaussianBlur) {
             if (!dispatchGaussian(size, input, target.uav, std::min(op.param1, 50.0), errorOut))
                 return {};
         } else if (op.type == Fx::Bloom || op.type == Fx::Glow) {
             if (!dispatchBloom(size, input, target.uav, op, errorOut))
                 return {};
-        } else if (!dispatchSingle(size, input, target, scratch, op, !multi, errorOut)) {
+        } else if (!dispatchSingle(size, input, target, scratch, op, !multi, grainSeed, errorOut)) {
             return {};
         }
         current = target;
@@ -3716,7 +3930,7 @@ QImage GpuShaderPipeline::Impl::runEffects(const QImage &src, const std::vector<
                 carrier = current;
                 continue;
             }
-            // Keep the raw result for the next effect. Only Lens and the final
+            // Keep the raw result for the next effect. Lens, displacement and the final
             // renderer output consume the separately clamped alpha.
             SingleEffectCB cb{};
             cb.width = w;
@@ -3773,7 +3987,9 @@ bool validFusion(const QImage &src, const GpuClipChainParams &params, const std:
     // G6: even an exact intervening effect can propagate a one-byte grade
     // difference to bright extraction, keying or Vibrance skin protection.
     return std::none_of(ops.begin(), ops.end(), [](const auto &op) {
-        return (op.type == Fx::Bloom || op.type == Fx::Glow || videoeffect::isKeyer(op.type)
+        return (op.type == Fx::Noise || (op.type == Fx::FilmGrain && op.keyColor.red() != 0)
+                || (op.type == Fx::DisplacementMap && op.param3 == 1)
+                || op.type == Fx::Bloom || op.type == Fx::Glow || videoeffect::isKeyer(op.type)
                 || (op.type == Fx::Vibrance && op.param1 > 0)) && !inactive(op);
     });
 }
@@ -3806,7 +4022,7 @@ QImage GpuShaderPipeline::applyGradeAndEffectChain(const QImage &src, const GpuC
                                                    double *gpuMsOut, QString *errorOut)
 {
     if (gpuMsOut) *gpuMsOut = 0;
-    if (!isInitialized() || !validFusion(src, params, ops)) {
+    if (!isInitialized() || !validFusion(src, params, ops) || !m_impl->supportsEffects(ops)) {
         if (errorOut) *errorOut = QStringLiteral("GPU grade/effect fusion unavailable or unsupported");
         return {};
     }
@@ -3827,7 +4043,7 @@ QImage GpuShaderPipeline::applyEffectChain(const QImage &src, const std::vector<
 {
     if (gpuMsOut) *gpuMsOut = 0;
     bool active;
-    if (!validateEffects(src, ops, active)) {
+    if (!validateEffects(src, ops, active) || !m_impl->supportsEffects(ops)) {
         if (errorOut) *errorOut = QStringLiteral("Unsupported GPU effect or image");
         return {};
     }
@@ -3987,6 +4203,11 @@ void resetGpuCircuitBreakerForTest()
     g_circuitBroken = false;
 }
 
+void forceGpuNoDoublesForTest(bool force)
+{
+    g_forceNoDoubles = force;
+}
+
 void injectGpuDeviceRemovedForTest(bool inject)
 {
     QMutexLocker lock(&g_gpuMutex);
@@ -4062,6 +4283,9 @@ QImage GpuShaderPipeline::runSharedClip(const QImage &src, const GpuClipChainPar
         if (acquireSharedPipelineLocked() == AcquireResult::Declined)
             return {};
         if (g_pipeline) {
+            // Unsupported shaders decline before a null dispatch result can trip the breaker.
+            if (ops && !g_pipeline->m_impl->supportsEffects(*ops))
+                return {};
             try {
                 out = g_pipeline->m_impl->runPrepared(clip, gpuMsOut, nullptr);
             } catch (const std::bad_alloc &) {
@@ -4127,7 +4351,7 @@ QImage tryGpuApplyFx(const QImage &src, const GpuFxParams &fx)
 }
 
 template<class Run>
-QImage GpuShaderPipeline::runSharedEffect(Run run)
+QImage GpuShaderPipeline::runSharedEffect(Run run, const std::vector<GpuEffectOp> *ops)
 {
     QMutexLocker lock(&g_gpuMutex);
     if (isGpuCircuitBroken())
@@ -4139,6 +4363,9 @@ QImage GpuShaderPipeline::runSharedEffect(Run run)
         if (acquireSharedPipelineLocked() == AcquireResult::Declined)
             return {};
         if (g_pipeline) {
+            // Unsupported shaders decline before a null dispatch result can trip the breaker.
+            if (ops && !g_pipeline->m_impl->supportsEffects(*ops))
+                return {};
             try {
                 out = run(*g_pipeline);
             } catch (const std::bad_alloc &) {
@@ -4182,13 +4409,13 @@ QImage tryGpuApplyEffectChain(const QImage &src, const std::vector<GpuEffectOp> 
     bool active;
     if (!validateEffects(src, ops, active) || !gpuShaderPipeEnabled() || isGpuCircuitBroken())
         return {};
-    if (!active) {
+    if (!active && !requiresDoubles(ops)) {
         recordEffectInvocations(ops);
         return src;
     }
     const QImage out = GpuShaderPipeline::runSharedEffect([&](GpuShaderPipeline &pipe) {
-        return pipe.m_impl->runEffects(src, ops, gpuMsOut, nullptr);
-    });
+        return active ? pipe.m_impl->runEffects(src, ops, gpuMsOut, nullptr) : src;
+    }, &ops);
     // Count only after the shared pipeline's device-removal check succeeds.
     if (!out.isNull())
         recordEffectInvocations(ops);

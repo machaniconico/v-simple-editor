@@ -758,6 +758,9 @@ bool needsExactToneInput(const gpupipe::GpuEffectOp &op)
 {
     using Fx = VideoEffectType;
     switch (op.type) {
+    case Fx::Noise: return op.param1 >= 1;
+    case Fx::FilmGrain: return op.param1 > 0 && op.keyColor.red() != 0;
+    case Fx::DisplacementMap: return op.param3 == 1;
     case Fx::LogToRec709: return true;
     case Fx::Curves: return op.param1 != 0 || op.param2 != 0 || op.param3 != 0;
     case Fx::Solarize: return op.param1 < 255;
@@ -948,8 +951,10 @@ QImage applyClipFxPack(const QImage &graded, const ClipInfo &clip,
             // needs both unless the suffix begins by restoring or resetting alpha.
             const bool separate = carry && in.cacheKey() != alphaCarrier.cacheKey();
             // Bulge, Twirl and other non-lens movers consume raw pixels and reset
-            // the carrier. Only a later lens needs both planes.
-            const bool needsCarrier = firstMove != tail.end() && firstMove->type == VideoEffectType::LensDistortion;
+            // the carrier. A later lens or displacement needs both planes.
+            const bool needsCarrier = firstMove != tail.end()
+                && (firstMove->type == VideoEffectType::LensDistortion
+                    || firstMove->type == VideoEffectType::DisplacementMap);
             if (!separate || restoreCarried || !needsCarrier) {
                 // Each GPU op already has its resolved edge fill.
                 const VideoEffectProcessor::TransparentEdgeFillScope perOpFill(false);

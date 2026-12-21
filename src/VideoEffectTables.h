@@ -4,6 +4,7 @@
 #include <array>
 
 namespace videoeffect {
+quint32 grainFrameSeed(const QImage &input);
 std::array<int, 256> curvesLut(double shadows, double highlights, double midContrast);
 float decodeCameraLog(float v, int input);
 

@@ -9,7 +9,6 @@
 #include <QPainter>
 #include <QTransform>
 #include <QtMath>
-#include <QRandomGenerator>
 #include <QStringList>
 #include <QThread>
 #include <QThreadPool>
@@ -288,8 +287,9 @@ static inline std::uint32_t grainHash(std::uint32_t value)
     return value;
 }
 
-static std::uint32_t grainImageSeed(const ArgbSource &image)
+quint32 videoeffect::grainFrameSeed(const QImage &input)
 {
+    const ArgbSource image(input);
     std::uint32_t hash = 2166136261u;
     hash = (hash ^ static_cast<std::uint32_t>(image.width())) * 16777619u;
     hash = (hash ^ static_cast<std::uint32_t>(image.height())) * 16777619u;
@@ -2843,18 +2843,15 @@ QImage VideoEffectProcessor::applyInvert(const QImage &input)
 
 QImage VideoEffectProcessor::applyNoise(const QImage &input, double amount)
 {
-    QImage img = rgb888Copy(input);
-    auto *rng = QRandomGenerator::global();
-    int a = static_cast<int>(amount);
-
-    for (int y = 0; y < img.height(); ++y) {
-        uint8_t *line = img.scanLine(y);
-        for (int x = 0; x < img.width() * 3; ++x) {
-            int noise = static_cast<int>(rng->bounded(2 * a + 1)) - a;
-            line[x] = clamp255(line[x] + noise);
+    // Stateless RGB samples keep preview, export and GPU fallback in sync.
+    const int a = int(std::clamp(amount, 0.0, 100.0));
+    return mapRgb888(input, [a](const uchar *src, uchar *dst, int x, int y) {
+        const quint32 base = quint32(x) * 0x9e3779b9u ^ quint32(y) * 0x85ebca6bu;
+        for (int c = 0; c < 3; ++c) {
+            const quint32 sample = grainHash(base ^ (c * 256u + src[c]));
+            dst[c] = clamp255(src[c] + int(sample % (2 * a + 1)) - a);
         }
-    }
-    return img;
+    });
 }
 
 QImage VideoEffectProcessor::applyDisplacementMap(const QImage &input, double hAmt, double vAmt, int mode)
@@ -4319,7 +4316,7 @@ QImage VideoEffectProcessor::applyFilmGrain(const QImage &input, double amount,
     // derive the seed from the decoded pixels so preview/export calls with the
     // same source frame produce exactly the same grain without mutable state.
     const std::uint32_t frameSeed = seedPerFrame
-        ? grainImageSeed(source)
+        ? videoeffect::grainFrameSeed(source.image())
         : 0x6d2b79f5u;
     const double amplitude = strength * 64.0;
 

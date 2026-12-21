@@ -821,8 +821,9 @@ struct EffectSpec {
     // render can still fall back to CPU for extreme parameters or small images.
     bool gpu() const
     {
-        return gpupipe::canGpuApplyEffect(QSize(1920, 1080),
-            {defaults.type, defaults.param1, defaults.param2, defaults.param3});
+        gpupipe::GpuEffectOp op{defaults.type, defaults.param1, defaults.param2, defaults.param3};
+        op.keyColor = defaults.keyColor;
+        return gpupipe::canGpuApplyEffect(QSize(1920, 1080), op);
     }
 };
 

@@ -195,7 +195,7 @@ private:
     // 共有パイプラインでエフェクトを実行する (g_gpuMutex・遮断器・device removed の扱いは
     // tryGpuRunFullClipChain と同じ)。入力の適格性は呼び出し側が先に確かめる。
     friend QImage tryGpuApplyTransition(const QImage &, const QImage &, const Transition &, double, double *);
-    template<class Run> static QImage runSharedEffect(Run run);
+    template<class Run> static QImage runSharedEffect(Run run, const std::vector<GpuEffectOp> *ops = nullptr);
     struct Impl;
     std::unique_ptr<Impl> m_impl;
     // Transient の失敗では m_impl を作り直すので、理由は Impl の外に持つ。
@@ -266,6 +266,7 @@ bool isGpuCircuitBroken();
 int gpuConsecutiveFailureCount();
 bool lastGpuCallHadTransientFailure();
 void resetGpuCircuitBreakerForTest();
+void forceGpuNoDoublesForTest(bool force);
 void injectGpuDeviceRemovedForTest(bool inject);
 void setAllowWarpInProductionForTest(bool allow);
 bool allowWarpInProductionForTest();
