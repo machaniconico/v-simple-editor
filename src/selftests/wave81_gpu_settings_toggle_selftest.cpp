@@ -1,15 +1,26 @@
+#include "SelftestRegistry.h"
 #include "../MainWindow.h"
 #include "../ShortcutManager.h"
 #include "../Timeline.h"
 #include "../TimelineFrameRenderer.h"
+#include "../VideoPlayer.h"
+#include "../libavcore/Encode.h"
+#include "../playback/GpuLayerCompositor.h"
+#include "../playback/HdrCompositeMath.h"
+#include "../playback/hdrexport16_flag.h"
+#include "../playback/hdrmatte16_flag.h"
+#include "../playback/hdroverlay_flag.h"
 #include "../gpu/GpuShaderPipeline.h"
 
 #include <QAction>
 #include <QDebug>
 #include <QFile>
 #include <QSettings>
+#include <QScopeGuard>
 #include <QTemporaryDir>
 #include <QTextStream>
+
+#include <utility>
 
 int runWave81GpuSettingsToggleSelftest()
 {
@@ -84,6 +95,42 @@ int runWave81GpuSettingsToggleSelftest()
     // G5: MainWindow Tools menu exposes checkable action_gpu_shader_pipe reflecting state
     qunsetenv("VEDITOR_GPU_SHADER_PIPE");
     gpupipe::setGpuShaderPipeSettingEnabled(false);
+    // Keep the user's settings and explicit environment overrides intact.
+    QSettings playbackSettings;
+    const QString gpuKey = QStringLiteral("gpuComposite");
+    const QString hdrKey = QStringLiteral("hdr16LiveComposite");
+    const QVariant savedGpu = playbackSettings.value(gpuKey);
+    const QVariant savedHdr = playbackSettings.value(hdrKey);
+    const QList<QByteArray> envNames{
+        "VEDITOR_GPU_COMPOSITE", "VEDITOR_HDR_OVERLAY", "VEDITOR_HDR_EXPORT16",
+        "VEDITOR_HDR_MATTE16", "VEDITOR_HDR_IDT", "VEDITOR_HDR_IDT_GPU", "VEDITOR_HDR_ODT"
+    };
+    QHash<QByteArray, QByteArray> savedEnv;
+    for (const auto &name : envNames) {
+        if (qEnvironmentVariableIsSet(name.constData()))
+            savedEnv.insert(name, qgetenv(name.constData()));
+        qunsetenv(name.constData());
+    }
+    const auto restorePlaybackSettings = qScopeGuard([&] {
+        for (const auto &name : envNames) {
+            if (savedEnv.contains(name))
+                qputenv(name.constData(), savedEnv.value(name));
+            else
+                qunsetenv(name.constData());
+        }
+        if (savedGpu.isValid())
+            playbackSettings.setValue(gpuKey, savedGpu);
+        else
+            playbackSettings.remove(gpuKey);
+        if (savedHdr.isValid())
+            playbackSettings.setValue(hdrKey, savedHdr);
+        else
+            playbackSettings.remove(hdrKey);
+        playbackSettings.sync();
+    });
+    playbackSettings.remove(gpuKey);
+    playbackSettings.remove(hdrKey);
+
     MainWindow win;
     QAction *gpuAct = win.findChild<QAction *>(QStringLiteral("action_gpu_shader_pipe"));
     if (gpuAct && gpuAct->isCheckable() && !gpuAct->isChecked()) {
@@ -166,7 +213,174 @@ int runWave81GpuSettingsToggleSelftest()
         }
     }
 
+    auto check = [&](int gate, const char *description, bool ok) {
+        qInfo() << "[wave81]" << gate << (ok ? "PASS" : "FAIL") << description;
+        if (ok)
+            ++passed;
+    };
+    auto *player = win.findChild<VideoPlayer *>();
+    auto *gpuComposite = win.findChild<QAction *>(QStringLiteral("action_gpu_composite"));
+    auto *hdrComposite = win.findChild<QAction *>(QStringLiteral("action_hdr16_live_composite"));
+    check(9, "both playback actions are checkable and default OFF",
+          player && gpuComposite && hdrComposite
+          && gpuComposite->isCheckable() && !gpuComposite->isChecked()
+          && hdrComposite->isCheckable() && !hdrComposite->isChecked()
+          && !hdroverlay::effectiveEnabled() && !hdrexport16::effectiveEnabled()
+          && !hdrmatte16::effectiveEnabled());
+    if (player && gpuComposite && hdrComposite) {
+        gpuComposite->trigger();
+        hdrComposite->trigger();
+        check(10, "both actions persist and reload live settings on the existing player",
+              playbackSettings.value(gpuKey).toBool() && playbackSettings.value(hdrKey).toBool()
+              && player->m_gpuCompositeEnabled && player->m_hdr16OverlayEnabled
+              && player->m_hdr16Export16Enabled && player->m_hdr16Matte16Enabled
+              && hdrexport16::effectiveEnabled() && hdrmatte16::effectiveEnabled());
+
+        qputenv("VEDITOR_GPU_COMPOSITE", "0");
+        player->reloadGpuCompositeSettings();
+        const bool requiresGpu = !player->m_gpuCompositeEnabled && !player->m_hdr16OverlayEnabled
+            && !player->m_hdr16Export16Enabled && !player->m_hdr16Matte16Enabled;
+        for (int i = 1; i < 4; ++i)
+            qputenv(envNames.at(i).constData(), "1");
+        player->reloadGpuCompositeSettings();
+        const bool hdrEnvOverrides = !player->m_gpuCompositeEnabled && player->m_hdr16OverlayEnabled
+            && player->m_hdr16Export16Enabled && player->m_hdr16Matte16Enabled;
+
+        for (int i = 0; i < 4; ++i)
+            qputenv(envNames.at(i).constData(), "0");
+        player->reloadGpuCompositeSettings();
+        const bool forcedOff = !player->m_gpuCompositeEnabled && !player->m_hdr16OverlayEnabled
+            && !player->m_hdr16Export16Enabled && !player->m_hdr16Matte16Enabled
+            && !hdrexport16::effectiveEnabled() && !hdrmatte16::effectiveEnabled();
+        gpuComposite->trigger();
+        hdrComposite->trigger();
+        for (int i = 0; i < 4; ++i)
+            qputenv(envNames.at(i).constData(), "1");
+        player->reloadGpuCompositeSettings();
+        check(11, "HDR16 setting requires GPU compositing and explicit environment values override settings",
+              requiresGpu && hdrEnvOverrides && forcedOff && !playbackSettings.value(gpuKey).toBool()
+              && !playbackSettings.value(hdrKey).toBool()
+              && player->m_gpuCompositeEnabled && player->m_hdr16OverlayEnabled
+              && player->m_hdr16Export16Enabled && player->m_hdr16Matte16Enabled
+              && hdrexport16::effectiveEnabled() && hdrmatte16::effectiveEnabled());
+        for (const auto &name : envNames)
+            qunsetenv(name.constData());
+
+        const QString path = tmpDir.filePath(QStringLiteral("live-hlg.mkv"));
+        libavcore::EncodeRequest request;
+        request.outputPath = path.toStdString();
+        request.videoCodecName = "ffv1";
+        request.width = 64;
+        request.height = 64;
+        request.fps = 25;
+        request.isHlg = true;
+        QImage source(request.width, request.height, QImage::Format_RGBA8888);
+        // A ramp with partially transparent layers exposes 8-bit blend rounding.
+        for (int y = 0; y < source.height(); ++y) {
+            for (int x = 0; x < source.width(); ++x)
+                source.setPixelColor(x, y, QColor(4 * x, 4 * y, 130));
+        }
+        libavcore::FrameEncoder encoder;
+        bool fixtureOk = !encoder.open(request);
+        for (int i = 0; fixtureOk && i < 25; ++i)
+            fixtureOk = encoder.pushFrame(source, i);
+        fixtureOk = fixtureOk && !encoder.finalize();
+
+        auto tick = [&] {
+            player->m_playing = true;
+            player->handlePlaybackTick();
+            player->pause();
+        };
+        if (fixtureOk) {
+            PlaybackEntry v1;
+            v1.filePath = path;
+            v1.clipOut = v1.timelineEnd = 1.0;
+            v1.opacity = 0.5;
+            v1.colorMeta = {clipcolor::Primaries::Rec2020, clipcolor::Transfer::HLG, 10, true};
+            PlaybackEntry v2 = v1;
+            v2.sourceTrack = 1;
+            v2.opacity = 0.65;
+            // The mixed transfer and primaries expose accidental IDT activation.
+            v2.colorMeta.primaries = clipcolor::Primaries::DisplayP3;
+            v2.colorMeta.transfer = clipcolor::Transfer::Linear;
+            player->setSequence({v1, v2});
+            gpuComposite->trigger();
+            tick();
+            auto overlayFrame = [&] {
+                for (const auto *decoder : std::as_const(player->m_trackDecoders)) {
+                    if (decoder->sourceTrack == 1)
+                        return decoder->lastFrameRgb;
+                }
+                return QImage();
+            };
+            const QImage sdrOverlay = overlayFrame();
+            check(12, "HDR16 OFF preserves the primary HDR and 8-bit overlay formats",
+                  player->m_lastV1RawFrame.format() == QImage::Format_RGBA64
+                  && sdrOverlay.format() == QImage::Format_RGB888);
+
+            player->m_evictionGracePool.append(new VideoPlayer::TrackDecoder());
+            const playback::CompositeFrameKey key{1, 123, source.width(), source.height(), 1, false};
+            player->m_frameCache.put(key, source);
+            const bool hadCachedFrame = player->m_frameCache.stats().count > 0;
+            const auto playheadUs = player->m_timelinePositionUs;
+            hdrComposite->trigger();
+            const bool invalidated = hadCachedFrame && player->m_frameCache.stats().count == 0
+                && player->m_evictionGracePool.isEmpty()
+                && player->m_timelinePositionUs == playheadUs;
+            check(13, "paused HDR16 toggle invalidates caches and rebuilds the overlay in place",
+                  invalidated && overlayFrame().format() == QImage::Format_RGBA64);
+
+            tick();
+            const QImage v1Frame = player->m_lastV1RawFrame;
+            const QImage v2Frame = overlayFrame();
+            QVector<GpuLayerInput> inputs(2);
+            inputs[0].image = v2Frame;
+            inputs[0].colorMeta = v2.colorMeta;
+            inputs[0].desc.sourceTrack = 1;
+            inputs[0].desc.srcSize = v2Frame.size();
+            inputs[0].desc.opacity = v2.opacity;
+            inputs[1].image = v1Frame;
+            inputs[1].colorMeta = v1.colorMeta;
+            inputs[1].desc.srcSize = v1Frame.size();
+            inputs[1].desc.opacity = v1.opacity;
+            const QSize canvas = player->m_lastSourceFrame.size();
+            QImage hdrExpected;
+            QImage idtExpected;
+            QImage standardExpected;
+            if (player->m_gpuCompositor && player->m_gpuCompositor->isAvailable()) {
+                hdrExpected = hdrcomposite::to8bit(
+                    player->m_gpuCompositor->composite16(inputs, canvas));
+                idtExpected = hdrcomposite::to8bit(
+                    player->m_gpuCompositor->composite16Idt(inputs, canvas));
+                standardExpected = player->m_gpuCompositor->composite(inputs, canvas);
+            }
+            const bool matchedHdr16 = !hdrExpected.isNull() && !standardExpected.isNull()
+                && !idtExpected.isNull() && hdrExpected != idtExpected
+                && hdrExpected != standardExpected && player->m_lastSourceFrame == hdrExpected;
+            if (!matchedHdr16)
+                qWarning() << "[wave81] HDR16 matches live/IDT/8-bit:"
+                           << (hdrExpected == player->m_lastSourceFrame)
+                           << (hdrExpected == idtExpected) << (hdrExpected == standardExpected);
+            check(14, "live V1 and V2 RGBA64 frames match GPU HDR16 compositing with IDT off",
+                  v1Frame.format() == QImage::Format_RGBA64
+                  && v2Frame.format() == QImage::Format_RGBA64 && matchedHdr16);
+
+            player->m_playing = true;
+            const auto beforeDisableUs = player->m_timelinePositionUs;
+            hdrComposite->trigger();
+            const bool clearedDuringPlayback = player->m_playing
+                && player->m_timelinePositionUs == beforeDisableUs
+                && player->m_trackDecoders.isEmpty() && !player->m_hdr16OverlayEnabled;
+            tick();
+            check(15, "disabling HDR16 during playback restores the 8-bit overlay on the next tick",
+                  clearedDuringPlayback && overlayFrame().format() == QImage::Format_RGB888);
+        } else {
+            qWarning() << "[wave81] could not encode the HLG playback fixture";
+        }
+    }
+
     restoreState();
-    qInfo() << "=== Wave 81 Summary:" << passed << "/ 8 gates PASS ===";
-    return (passed == 8) ? 0 : 1;
+    qInfo() << "=== Wave 81 Summary:" << passed << "/ 15 gates PASS ===";
+    selftests::reportTally(passed, 15 - passed, 0);
+    return (passed == 15) ? 0 : 1;
 }

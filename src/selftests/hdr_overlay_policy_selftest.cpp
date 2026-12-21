@@ -82,7 +82,17 @@ int runHdrOverlayPolicySelftest()
           && !hdroverlay::enabledFromEnv()
           && hdroverlay::enabledFromEnvValue() == QByteArrayLiteral("2"));
 
-    std::printf("[hdr-overlay-policy] summary: gates=8 passed=%d failed=%d\n",
+    check(9, "unset env uses the default OFF or the saved ON preference",
+          !hdroverlay::resolveEnabled(false, {}, false)
+          && hdroverlay::resolveEnabled(false, {}, true));
+
+    check(10, "explicit env overrides the saved preference",
+          hdroverlay::resolveEnabled(true, "1", false)
+          && !hdroverlay::resolveEnabled(true, "0", true)
+          && !hdroverlay::resolveEnabled(true, {}, true)
+          && !hdroverlay::resolveEnabled(true, "yes", true));
+
+    std::printf("[hdr-overlay-policy] summary: gates=10 passed=%d failed=%d\n",
                 passed, failed);
     selftests::reportTally(passed, failed, 0);
     return failed == 0 ? 0 : 1;

@@ -27,6 +27,7 @@
 #include <QCoreApplication>
 #include <cstdio>
 #include "VideoPlayer.h"
+#include "playback/hdr16live_settings.h"
 #include "Timeline.h"
 #include "UndoTrace.h"
 #include "AutoColor.h"
@@ -6773,19 +6774,36 @@ void MainWindow::setupMenuBar()
 
     auto *gpuCompositeAction =
         playbackMenu->addAction(QStringLiteral("GPU合成プレビュー (実験的)"));
+    gpuCompositeAction->setObjectName(QStringLiteral("action_gpu_composite"));
     gpuCompositeAction->setCheckable(true);
     {
         QSettings settings;
         gpuCompositeAction->setChecked(
             settings.value(QStringLiteral("gpuComposite"), false).toBool());
     }
-    connect(gpuCompositeAction, &QAction::triggered, this, [](bool checked) {
+    connect(gpuCompositeAction, &QAction::toggled, this, [this](bool checked) {
         QSettings settings;
         settings.setValue(QStringLiteral("gpuComposite"), checked);
+        m_player->reloadGpuCompositeSettings();
     });
     m_menuHelpEntries.append({gpuCompositeAction,
-        QStringLiteral("GPU 合成プレビューの ON/OFF を保存します。次回のプレビュー再構築から反映されます (既定OFF)。"
+        QStringLiteral("複数トラックのプレビューを GPU で合成します。切替は即時反映されます（既定 OFF）。"
                        "VEDITOR_GPU_COMPOSITE が設定されている場合は環境変数が優先されます。")});
+
+    auto *hdr16LiveCompositeAction =
+        playbackMenu->addAction(QStringLiteral("HDR 16-bit ライブ合成プレビュー"));
+    hdr16LiveCompositeAction->setObjectName(QStringLiteral("action_hdr16_live_composite"));
+    hdr16LiveCompositeAction->setCheckable(true);
+    hdr16LiveCompositeAction->setChecked(hdr16live::settingEnabled(QSettings()));
+    connect(hdr16LiveCompositeAction, &QAction::toggled, this, [this](bool checked) {
+        QSettings settings;
+        settings.setValue(QLatin1String(hdr16live::settingKey), checked);
+        m_player->reloadGpuCompositeSettings();
+    });
+    m_menuHelpEntries.append({hdr16LiveCompositeAction,
+        QStringLiteral("GPU 合成プレビューが ON のとき、複数の HDR 素材を 16-bit で合成します（既定 OFF）。"
+                       "切替は即時反映されます。SDR 素材が混在する場合は通常の合成を使います。"
+                       "HDR 合成用の環境変数が設定されている場合は環境変数が優先されます。")});
 
     // 検索 メニュー — 機能発見性 (初心者向け)。機能が増えてどこに何があるか
     // 分かりにくいため、機能名や「音量を均一にしたい」のような操作内容の言葉で
