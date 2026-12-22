@@ -6215,7 +6215,7 @@ QImage VideoPlayer::frameToImage(const AVFrame *frame)
         return {};
     }
 
-    const bool hdr = m_hdrInfo.isHdr;
+    const bool hdr = primaryWantsRgba64();
     const bool hasAlpha = pixelFormatHasAlpha(
         static_cast<AVPixelFormat>(frame->format));
     const AVPixelFormat dstPixFmt = hdr ? AV_PIX_FMT_RGBA64LE
@@ -6357,19 +6357,19 @@ QSize VideoPlayer::fittedDisplaySize(const QSize &bounds) const
     return QSize(qMax(1, targetWidth), qMax(1, targetHeight));
 }
 
-bool VideoPlayer::refreshPreviewClipCpuComposite()
+bool VideoPlayer::refreshPreviewClipCpuComposite(bool settingsChanged)
 {
     int cpuTarget = -1;
     const bool cpuStack = activePreviewClipCpuStack(m_timelinePositionUs, &cpuTarget);
     // US-2400: compose the playhead's frame, not the one a seek left behind.
     if (cpuStack)
         syncDecoderToPlayheadIfBehind(/*consumerDecodeFollows=*/false);
-    if (!cpuStack || m_lastV1RawFrame.isNull()) {
+    if ((!cpuStack && !settingsChanged) || m_lastV1RawFrame.isNull()) {
         return false;
     }
 
     const Timeline *timeline = previewTimeline();
-    if (!timeline)
+    if (!timeline && !settingsChanged)
         return false;
 
     const QVector<int> activeEntries = findActiveEntriesAt(m_timelinePositionUs);
@@ -6419,7 +6419,7 @@ bool VideoPlayer::refreshPreviewClipCpuComposite()
         layers.append(layer);
     }
 
-    if (!targetPrepared || layers.isEmpty())
+    if ((!targetPrepared && !settingsChanged) || layers.isEmpty())
         return false;
 
     std::stable_sort(
@@ -6444,7 +6444,22 @@ bool VideoPlayer::refreshPreviewClipCpuComposite()
             layer.rgb, layer.fitContain, layer.fitCover, canvasSize);
     }
 
-    QImage canvas(canvasSize, QImage::Format_ARGB32_Premultiplied);
+    const bool trackMattePresent = settingsChanged && hasDecodedTrackMatte(layers);
+    QImage canvas;
+    if (settingsChanged && (adjustments.isEmpty() || trackMattePresent)
+        && !hasDecodedSpecialBlend(layers)) {
+        canvas = tryGpuComposeLayers(layers, canvasSize);
+    }
+    if (!canvas.isNull()) {
+        if (!adjustments.isEmpty())
+            canvas = applyPreviewAdjustmentClipsAfterMatte(canvas, adjustments);
+        if (m_glPreview)
+            setCompositeBakedModeForDisplay(true);
+        displayFrame(canvas, false, m_timelinePositionUs, v1StabBaked);
+        return true;
+    }
+
+    canvas = QImage(canvasSize, QImage::Format_ARGB32_Premultiplied);
     if (canvas.isNull())
         return false;
     canvas.fill(Qt::black);
@@ -6732,6 +6747,8 @@ void VideoPlayer::handlePlaybackTick()
 {
     if (!m_playing)
         return;
+
+    const QScopedValueRollback<bool> tickInProgress(m_playbackTickInProgress, true);
 
     m_lastFrameOdtApplied = false;
 
@@ -8136,9 +8153,10 @@ VideoPlayer::TrackDecoder *VideoPlayer::openTrackDecoder(const PlaybackEntry &en
     QElapsedTimer stallTimer;
     if (stallTraceEnabled())
         stallTimer.start();
+    ensureGpuCompositeFlag();
     auto *d = new TrackDecoder();
     d->wantRgba64Overlay =
-        hdroverlay::wantRgba64(hdroverlay::enabledFromEnv(), entry.colorMeta.isHdr);
+        hdroverlay::wantRgba64(m_hdr16OverlayEnabled, entry.colorMeta.isHdr);
     d->sourceClipIndex = entry.sourceClipIndex;
     d->sourceTrack = entry.sourceTrack;
     d->filePath = entry.filePath;
@@ -8537,10 +8555,51 @@ void VideoPlayer::composeMultiTrackFrameInto(QImage &canvas,
     p.end();
 }
 
-// STAGE3-GPU: マルチトラックプレビュー GPU 合成のフラグを 1 回だけ解決する。
-// 既定 (VEDITOR_GPU_COMPOSITE 未設定 or "1"以外) は false → 従来 CPU 経路を
-// 一切変えずに通る (ビット同一)。QSettings "gpuComposite" による任意のメニュー
-// 切替も尊重するが、env が明示されていればそちらを優先する (テスト容易性)。
+void VideoPlayer::reloadGpuCompositeSettings()
+{
+    // A frame or position signal can arrive while the tick still owns pool
+    // pointers. Defer teardown until the GUI thread has left the decode path.
+    if (m_playbackTickInProgress || m_seekInProgress) {
+        QTimer::singleShot(0, this, &VideoPlayer::reloadGpuCompositeSettings);
+        return;
+    }
+
+    m_gpuCompositeChecked = false;
+    ensureGpuCompositeFlag();
+    clearAllPoolDecoders();
+    m_prerolledEntryIdx = -1;
+    m_frameCache.clear();
+
+    emit gpuCompositeSettingsChanged();
+
+    // Playback picks up the new settings on its next tick. While paused,
+    // rebuild the current multi-track frame without stepping the playhead.
+    if (m_playing || m_pendingSeekMs >= 0
+        || !sequenceActive() || m_lastV1RawFrame.isNull()
+        || !hasOverlayActive(findActiveEntriesAt(m_timelinePositionUs))
+        || nestedSequencePreviewActive(previewTimeline(), m_timelinePositionUs))
+        return;
+
+    if (tlrcompose16::isRgba64Format(m_lastV1RawFrame.format()) != primaryWantsRgba64()) {
+        const QScopedValueRollback<bool> quiet(m_suppressUiUpdates, true);
+        if (!seekInternal(m_currentPositionUs, false, true, /*decodeWithoutDisplay=*/true))
+            return;
+    }
+    refreshPreviewClipCpuComposite(/*settingsChanged=*/true);
+}
+
+bool VideoPlayer::primaryWantsRgba64()
+{
+    // Stream HDR has always used RGBA64 in the primary decoder. Live HDR16
+    // also honours HDR clip metadata, including a manual source override.
+    if (m_hdrInfo.isHdr)
+        return true;
+    ensureGpuCompositeFlag();
+    return m_activeEntry >= 0 && m_activeEntry < m_sequence.size()
+        && hdroverlay::wantRgba64(m_hdr16OverlayEnabled,
+                                 m_sequence.at(m_activeEntry).colorMeta.isHdr);
+}
+
 void VideoPlayer::ensureGpuCompositeFlag()
 {
     if (m_gpuCompositeChecked)
@@ -8552,6 +8611,14 @@ void VideoPlayer::ensureGpuCompositeFlag()
         !env.isEmpty(),
         env,
         settings.value(QStringLiteral("gpuComposite"), false).toBool());
+    const bool hdr16Setting = m_gpuCompositeEnabled && hdr16live::settingEnabled(settings);
+    const auto resolveHdr16Flag = [hdr16Setting](const char *envName) {
+        return resolveGpuCompositeEnabled(qEnvironmentVariableIsSet(envName),
+                                          qgetenv(envName), hdr16Setting);
+    };
+    m_hdr16OverlayEnabled = resolveHdr16Flag("VEDITOR_HDR_OVERLAY");
+    m_hdr16Export16Enabled = resolveHdr16Flag("VEDITOR_HDR_EXPORT16");
+    m_hdr16Matte16Enabled = resolveHdr16Flag("VEDITOR_HDR_MATTE16");
     if (m_gpuCompositeEnabled)
         qInfo() << "[gpu-composite] enabled (preview multi-track GPU compositing ON)";
 }
@@ -8565,7 +8632,7 @@ QImage VideoPlayer::tryGpuComposeLayers(const QVector<DecodedLayer> &layers,
                                         QSize canvas)
 {
     m_lastFrameOdtApplied = false;
-    ensureGpuCompositeFlag();  // 初回 tick で 1 回だけ env/QSettings を解決
+    ensureGpuCompositeFlag();
     if (!m_gpuCompositeEnabled)
         return QImage();
     // 多トラックのみ対象 (overlay が無いと CPU 経路と同じ単層描画で意味が無い)。
@@ -8702,12 +8769,14 @@ QImage VideoPlayer::tryGpuComposeLayers(const QVector<DecodedLayer> &layers,
         [](const GpuLayerInput& in) {
             return tlrcompose16::isRgba64Format(in.image.format());
         });
-    if (hdrexport16::preview16Applicable(hdrexport16::enabledFromEnv(),
-                                         hasMatte,
-                                         static_cast<int>(inputs.size()),
-                                         allRgba64)) {
-        const bool odtEnabled = clipodt::enabledFromEnv();
-        const bool idtEnabled = clipidt::enabledFromEnv();
+    const bool preview16 = hdrexport16::preview16Applicable(
+        m_hdr16Export16Enabled, hasMatte, static_cast<int>(inputs.size()), allRgba64);
+    const bool matte16 = hdrmatte16::matte16Applicable(
+        m_hdr16Matte16Enabled, hasMatte, static_cast<int>(inputs.size()), allRgba64);
+    const bool odtEnabled = (preview16 || matte16) && clipodt::enabledFromEnv();
+    const bool idtEnabled = (preview16 || matte16) && clipidt::enabledFromEnv();
+    const bool gpuIdtEnabled = idtEnabled && !odtEnabled && idtgpu::enabledFromEnv();
+    if (preview16) {
         aces::ColorSpace v1OutputSpace = aces::ColorSpace::sRGB;
         if (odtEnabled || idtEnabled) {
             int v1Index = 0;
@@ -8724,7 +8793,7 @@ QImage VideoPlayer::tryGpuComposeLayers(const QVector<DecodedLayer> &layers,
         // composite16Idt が内部で V1 (最小 sourceTrack) から導出し v1OutputSpace と
         // 一致する。GL 失敗時は下の既存 CPU conv 経路へフォールスルー。
         // ODT ON 時はこの分岐を踏まず従来の toLinearWorking+applyOdt16 を維持。
-        if (idtEnabled && !odtEnabled && idtgpu::enabledFromEnv()) {
+        if (gpuIdtEnabled) {
             QImage outIdt = m_gpuCompositor->composite16Idt(inputs, canvas);
             if (!outIdt.isNull() && outIdt.size() == canvas) {
                 const QImage out8 = hdrcomposite::to8bit(outIdt);
@@ -8764,12 +8833,7 @@ QImage VideoPlayer::tryGpuComposeLayers(const QVector<DecodedLayer> &layers,
             }
         }
     }
-    if (hdrmatte16::matte16Applicable(hdrmatte16::enabledFromEnv(),
-                                      hasMatte,
-                                      static_cast<int>(inputs.size()),
-                                      allRgba64)) {
-        const bool odtEnabled = clipodt::enabledFromEnv();
-        const bool idtEnabled = clipidt::enabledFromEnv();
+    if (matte16) {
         aces::ColorSpace v1OutputSpace = aces::ColorSpace::sRGB;
         if (odtEnabled || idtEnabled) {
             int v1Index = 0;
@@ -8783,7 +8847,7 @@ QImage VideoPlayer::tryGpuComposeLayers(const QVector<DecodedLayer> &layers,
         // Stage9b: IDT-only matte preview can skip CPU toUnifiedSpace by using
         // per-fragment IDT on both the matte'd source and the matte source before
         // luma extraction. ODT ON is excluded to avoid double-application.
-        if (idtEnabled && !odtEnabled && idtgpu::enabledFromEnv()) {
+        if (gpuIdtEnabled) {
             QImage out = m_gpuCompositor->composite16IdtMatte(inputs, canvas);
             if (!out.isNull() && out.size() == canvas) {
                 const QImage out8 = hdrcomposite::to8bit(out);

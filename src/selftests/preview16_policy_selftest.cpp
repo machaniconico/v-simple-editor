@@ -1,3 +1,4 @@
+#include "SelftestRegistry.h"
 // preview16_policy_selftest.cpp
 // Headless selftest for HDR Stage3 preview16 policy gates.
 // Run via: --selftest=preview16-policy
@@ -8,6 +9,7 @@
 
 #include "../playback/TlrCompose16.h"
 #include "../playback/hdrexport16_flag.h"
+#include "../playback/hdrmatte16_flag.h"
 
 int runPreview16PolicySelftest()
 {
@@ -47,7 +49,29 @@ int runPreview16PolicySelftest()
           && !tlrcompose16::isRgba64Format(QImage::Format_ARGB32_Premultiplied)
           && !tlrcompose16::isRgba64Format(QImage::Format_RGBA8888));
 
-    std::printf("[preview16-policy] summary: gates=8 passed=%d failed=%d\n",
+    check(9, "preview16 prefers an explicit env value over the saved preference",
+          !hdrexport16::resolveEnabled(false, {}, false)
+          && hdrexport16::resolveEnabled(false, {}, true)
+          && hdrexport16::resolveEnabled(true, "1", false)
+          && !hdrexport16::resolveEnabled(true, "0", true)
+          && !hdrexport16::resolveEnabled(true, {}, true));
+
+    check(10, "matte16 prefers an explicit env value over the saved preference",
+          !hdrmatte16::resolveEnabled(false, {}, false)
+          && hdrmatte16::resolveEnabled(false, {}, true)
+          && hdrmatte16::resolveEnabled(true, "1", false)
+          && !hdrmatte16::resolveEnabled(true, "0", true)
+          && !hdrmatte16::resolveEnabled(true, {}, true));
+
+    check(11, "matte16 requires a matte and at least two RGBA64 layers",
+          hdrmatte16::matte16Applicable(true, true, 2, true)
+          && !hdrmatte16::matte16Applicable(false, true, 2, true)
+          && !hdrmatte16::matte16Applicable(true, false, 2, true)
+          && !hdrmatte16::matte16Applicable(true, true, 1, true)
+          && !hdrmatte16::matte16Applicable(true, true, 2, false));
+
+    std::printf("[preview16-policy] summary: gates=11 passed=%d failed=%d\n",
                 passed, failed);
+    selftests::reportTally(passed, failed, 0);
     return failed == 0 ? 0 : 1;
 }

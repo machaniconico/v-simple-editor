@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <QColor>
 #include <QImage>
 #include <QSize>
@@ -40,6 +41,9 @@ struct Params {
             && qFuzzyCompare(frequency, 4.0) && seed == 1337;
     }
 };
+
+// First period of the same permutation used by render(), for GPU upload.
+std::array<int, 256> permutation(unsigned seed);
 
 /// Return the raw (un-remapped) fractal noise value at normalised coords.
 ///

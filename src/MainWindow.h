@@ -820,6 +820,7 @@ private:
     void setupUI();
     void setupRecentFiles();
     void setupStatusBarWidgets();
+    void updateGpuStatusBadge();
     // ステータスバー左下の再生速度ボタン。
     void updatePlaybackSpeedIndicator(double speed);
     void showPlaybackSpeedMenu();
@@ -1079,6 +1080,9 @@ private:
     int m_selectedVideoClipIndexTracked = -1;
 
     // US-HW-10: project-level audio ducking state, persisted via ProjectFile.
+    QJsonObject duckingSettings() const;
+    bool applyAudioDucking(int voice, const QSet<int> &targets, const DuckingParams &params,
+                           QString *message);
     DuckingParams m_duckingParams;
     bool          m_duckingEnabled = false;
 
@@ -1233,7 +1237,8 @@ private:
     QLabel *m_statusFps = nullptr;
     QLabel *m_statusDuration = nullptr;
     QLabel *m_statusTheme = nullptr;
-    QLabel *m_statusAces = nullptr;
+    QToolButton *m_statusAces = nullptr;
+    QToolButton *m_statusGpu = nullptr;
     bool m_hasContent = false;
     bool m_autoSaveStarted = false;
 

@@ -1,6 +1,7 @@
 #include "FractalNoise.h"
 
 #include <QVector>
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 
@@ -120,6 +121,14 @@ static double noise3D(double x, double y, double z, const PermTable &perm)
 // ---------------------------------------------------------------------------
 //  Public API
 // ---------------------------------------------------------------------------
+
+std::array<int, 256> permutation(unsigned seed)
+{
+    const auto table = Detail::buildPermTable(seed);
+    std::array<int, 256> result;
+    std::copy_n(table.p, result.size(), result.begin());
+    return result;
+}
 
 static double sampleWithPerm(double x, double y, double evolution, const Params &p,
                              const Detail::PermTable &perm)

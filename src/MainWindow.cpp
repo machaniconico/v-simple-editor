@@ -27,6 +27,7 @@
 #include <QCoreApplication>
 #include <cstdio>
 #include "VideoPlayer.h"
+#include "playback/hdr16live_settings.h"
 #include "Timeline.h"
 #include "UndoTrace.h"
 #include "AutoColor.h"
@@ -869,7 +870,7 @@ bool applyDuckingToTimeline(Timeline *timeline,
                             int voiceTrackIndex,
                             const QSet<int> &targetTrackIndexes,
                             const DuckingParams &params,
-                            QString *message)
+                            int &changedClips, QString *message)
 {
     if (!timeline)
         return false;
@@ -886,8 +887,8 @@ bool applyDuckingToTimeline(Timeline *timeline,
         return false;
     }
 
-    bool anyChanged = false;
-    int changedClips = 0;
+    bool hasOverlap = false;
+    changedClips = 0;
     constexpr double kDuckingKeyframeIntervalSeconds = 0.050;
 
     for (int trackIndex = 0; trackIndex < tracks.size(); ++trackIndex) {
@@ -911,6 +912,8 @@ bool applyDuckingToTimeline(Timeline *timeline,
                 params,
                 kDuckingKeyframeIntervalSeconds);
             if (!ducking.isEmpty()) {
+                // A lower existing envelope can mask the entire new ducking curve.
+                hasOverlap = true;
                 QVector<AudioGainPoint> merged = mergeDuckingEnvelope(
                     clip.volumeEnvelope,
                     ducking,
@@ -918,7 +921,6 @@ bool applyDuckingToTimeline(Timeline *timeline,
                 if (!envelopesNearlyEqual(clip.volumeEnvelope, merged)) {
                     clip.volumeEnvelope = merged;
                     trackChanged = true;
-                    anyChanged = true;
                     ++changedClips;
                 }
             }
@@ -929,16 +931,15 @@ bool applyDuckingToTimeline(Timeline *timeline,
             track->setClips(clips);
     }
 
-    if (!anyChanged) {
+    if (!hasOverlap) {
         if (message)
             *message = QStringLiteral("対象トラックに重なる BGM クリップがありません。");
         return false;
     }
 
-    timeline->saveUndoState(QStringLiteral("Auto ducking"));
-    timeline->refreshPlaybackSequence();
-    timeline->repaintAudioTracks();
-    if (message) {
+    if (message && !changedClips) {
+        *message = QStringLiteral("ダッキング設定を適用しました。既存の BGM 音量に変更はありません。");
+    } else if (message) {
         *message = QStringLiteral("%1 個の BGM クリップへダッキングを適用しました。")
             .arg(changedClips);
     }
@@ -6428,9 +6429,7 @@ void MainWindow::setupMenuBar()
                         targets.insert(track);
                 }
                 QString message;
-                if (applyDuckingToTimeline(m_timeline, ti, targets,
-                                           m_duckingParams, &message)) {
-                    m_duckingEnabled = true;
+                if (applyAudioDucking(ti, targets, m_duckingParams, &message)) {
                     markProjectDirty();
                     statusBar()->showMessage(message, 4000);
                 } else if (!message.isEmpty()) {
@@ -6773,19 +6772,36 @@ void MainWindow::setupMenuBar()
 
     auto *gpuCompositeAction =
         playbackMenu->addAction(QStringLiteral("GPU合成プレビュー (実験的)"));
+    gpuCompositeAction->setObjectName(QStringLiteral("action_gpu_composite"));
     gpuCompositeAction->setCheckable(true);
     {
         QSettings settings;
         gpuCompositeAction->setChecked(
             settings.value(QStringLiteral("gpuComposite"), false).toBool());
     }
-    connect(gpuCompositeAction, &QAction::triggered, this, [](bool checked) {
+    connect(gpuCompositeAction, &QAction::toggled, this, [this](bool checked) {
         QSettings settings;
         settings.setValue(QStringLiteral("gpuComposite"), checked);
+        m_player->reloadGpuCompositeSettings();
     });
     m_menuHelpEntries.append({gpuCompositeAction,
-        QStringLiteral("GPU 合成プレビューの ON/OFF を保存します。次回のプレビュー再構築から反映されます (既定OFF)。"
+        QStringLiteral("複数トラックのプレビューを GPU で合成します。切替は即時反映されます（既定 OFF）。"
                        "VEDITOR_GPU_COMPOSITE が設定されている場合は環境変数が優先されます。")});
+
+    auto *hdr16LiveCompositeAction =
+        playbackMenu->addAction(QStringLiteral("HDR 16-bit ライブ合成プレビュー"));
+    hdr16LiveCompositeAction->setObjectName(QStringLiteral("action_hdr16_live_composite"));
+    hdr16LiveCompositeAction->setCheckable(true);
+    hdr16LiveCompositeAction->setChecked(hdr16live::settingEnabled(QSettings()));
+    connect(hdr16LiveCompositeAction, &QAction::toggled, this, [this](bool checked) {
+        QSettings settings;
+        settings.setValue(QLatin1String(hdr16live::settingKey), checked);
+        m_player->reloadGpuCompositeSettings();
+    });
+    m_menuHelpEntries.append({hdr16LiveCompositeAction,
+        QStringLiteral("GPU 合成プレビューが ON のとき、複数の HDR 素材を 16-bit で合成します（既定 OFF）。"
+                       "切替は即時反映されます。SDR 素材が混在する場合は通常の合成を使います。"
+                       "HDR 合成用の環境変数が設定されている場合は環境変数が優先されます。")});
 
     // 検索 メニュー — 機能発見性 (初心者向け)。機能が増えてどこに何があるか
     // 分かりにくいため、機能名や「音量を均一にしたい」のような操作内容の言葉で
@@ -11622,8 +11638,9 @@ QJsonObject MainWindow::collectSidecarState()
     syncTimeRemapEntriesToClips(m_timeRemapClipEntries, tracks);
     for (auto it = m_timeRemapClipEntries.cbegin(); it != m_timeRemapClipEntries.cend(); ++it)
         timeRemaps.insert(it.key(), it.value().curve.toJson());
-    // The burn-in settings are project state outside the clips: an undo point carries them.
-    const QJsonObject projectOptions{{"timecodeBurnIn", m_tcBurnIn.toJson()}};
+    // Project options outside the clips travel with each undo point.
+    const QJsonObject projectOptions{{"timecodeBurnIn", m_tcBurnIn.toJson()},
+                                     {"ducking", duckingSettings()}};
     return QJsonObject{{"clipUids", clipUids},
                        {"timeRemaps", timeRemaps},
                        {"projectOptions", projectOptions},
@@ -11764,7 +11781,18 @@ void MainWindow::applySidecarState(const QJsonObject &state)
     // US-1706: the 3D text and the brush come back with the clips; the live brush
     // cache rebuilds from them when restoreState re-selects the clip.
     // A snapshot without the key (recorded before it existed) leaves the settings as they are.
-    const QJsonValue burnIn = state.value("projectOptions").toObject().value("timecodeBurnIn");
+    const auto options = state.value("projectOptions").toObject();
+    const auto duck = options.value("ducking").toObject();
+    if (!duck.isEmpty()) {
+        m_duckingEnabled = duck.value("enabled").toBool();
+        m_duckingParams.thresholdDb = duck.value("thresholdDb").toDouble();
+        m_duckingParams.targetReductionDb = duck.value("reductionDb").toDouble();
+        m_duckingParams.attackMs = duck.value("attackMs").toDouble();
+        m_duckingParams.releaseMs = duck.value("releaseMs").toDouble();
+        m_duckingParams.holdMs = duck.value("holdMs").toDouble();
+        m_duckingParams.kneeDb = duck.value("kneeDb").toDouble();
+    }
+    const QJsonValue burnIn = options.value("timecodeBurnIn");
     if (burnIn.isObject())
         applyTimecodeBurnInSettings(TimecodeBurnInSettings::fromJson(burnIn.toObject()));
 }
@@ -17863,6 +17891,32 @@ void MainWindow::onSceneCutDetect()
     }
 }
 
+QJsonObject MainWindow::duckingSettings() const
+{
+    const auto &p = m_duckingParams;
+    return {{"enabled", m_duckingEnabled}, {"thresholdDb", p.thresholdDb},
+            {"reductionDb", p.targetReductionDb}, {"attackMs", p.attackMs},
+            {"releaseMs", p.releaseMs}, {"holdMs", p.holdMs}, {"kneeDb", p.kneeDb}};
+}
+
+bool MainWindow::applyAudioDucking(int voice, const QSet<int> &targets,
+                                   const DuckingParams &params, QString *message)
+{
+    int changedClips = 0;
+    if (!applyDuckingToTimeline(m_timeline, voice, targets, params, changedClips, message))
+        return false;
+    const auto before = duckingSettings();
+    m_duckingParams = params;
+    m_duckingEnabled = true;
+    if (changedClips || before != duckingSettings())
+        m_timeline->saveUndoState(QStringLiteral("Auto ducking"));
+    if (changedClips) {
+        m_timeline->refreshPlaybackSequence();
+        m_timeline->repaintAudioTracks();
+    }
+    return true;
+}
+
 void MainWindow::onAudioDuckingSettings()
 {
     if (!m_timeline || m_timeline->audioTrackCount() < 2) {
@@ -17979,11 +18033,11 @@ void MainWindow::onAudioDuckingSettings()
     if (dialog.exec() != QDialog::Accepted)
         return;
 
-    m_duckingParams.thresholdDb = thresholdSpin->value();
-    m_duckingParams.attackMs = attackSpin->value();
-    m_duckingParams.releaseMs = releaseSpin->value();
-    m_duckingParams.targetReductionDb = duckSpin->value();
-    markProjectDirty();
+    auto params = m_duckingParams;
+    params.thresholdDb = thresholdSpin->value();
+    params.attackMs = attackSpin->value();
+    params.releaseMs = releaseSpin->value();
+    params.targetReductionDb = duckSpin->value();
 
     const int voiceTrack = voiceCombo->currentData().toInt();
     QSet<int> targets;
@@ -17993,9 +18047,7 @@ void MainWindow::onAudioDuckingSettings()
     }
 
     QString message;
-    if (applyDuckingToTimeline(m_timeline, voiceTrack, targets,
-                               m_duckingParams, &message)) {
-        m_duckingEnabled = true;
+    if (applyAudioDucking(voiceTrack, targets, params, &message)) {
         statusBar()->showMessage(message, 5000);
     } else {
         QMessageBox::information(this,
@@ -21695,6 +21747,17 @@ protected:
 
 } // namespace
 
+static void setStatusBadgeAccent(QToolButton *button, bool active)
+{
+    const QString style = QStringLiteral(
+        "QToolButton { padding: 1px 6px; font-size: 11px; %1 }"
+        "QToolButton:focus { border-color: palette(window-text); }")
+        .arg(active ? QStringLiteral("border-color: palette(highlight); font-weight: 600;")
+                    : QString());
+    if (button->styleSheet() != style)
+        button->setStyleSheet(style);
+}
+
 void MainWindow::setupStatusBarWidgets()
 {
     // 左下の再生速度ボタン。QStatusBar の通常ウィジェット (insertWidget) は
@@ -21733,7 +21796,32 @@ void MainWindow::setupStatusBarWidgets()
     m_statusResolution = makeLabel("1920x1080");
     m_statusFps = makeLabel("30 fps");
     m_statusDuration = makeLabel("00:00:00");
-    m_statusAces = makeLabel(QStringLiteral("ACES: 無効"));
+
+    auto makeBadge = [this](const QString &name) {
+        auto *button = new QToolButton(this);
+        button->setObjectName(name);
+        button->setCursor(Qt::PointingHandCursor);
+        button->setFocusPolicy(Qt::StrongFocus);
+        statusBar()->addPermanentWidget(button);
+        return button;
+    };
+    m_statusAces = makeBadge(QStringLiteral("StatusAcesButton"));
+    connect(m_statusAces, &QToolButton::clicked, this, &MainWindow::openColorManagement);
+
+    m_statusGpu = makeBadge(QStringLiteral("StatusGpuCompositeButton"));
+    auto *gpuMenu = new QMenu(m_statusGpu);
+    // QAction を共有し、チェック状態・保存・プレビューの再読み込みを一箇所に保つ。
+    const auto *menus = menuBar();
+    auto *shaderAction = menus->findChild<QAction *>(QStringLiteral("action_gpu_shader_pipe"));
+    gpuMenu->addAction(shaderAction);
+    gpuMenu->addAction(menus->findChild<QAction *>(QStringLiteral("action_gpu_composite")));
+    gpuMenu->addAction(menus->findChild<QAction *>(QStringLiteral("action_hdr16_live_composite")));
+    m_statusGpu->setMenu(gpuMenu);
+    m_statusGpu->setPopupMode(QToolButton::InstantPopup);
+    connect(shaderAction, &QAction::toggled, this, &MainWindow::updateGpuStatusBadge);
+    connect(m_player, &VideoPlayer::gpuCompositeSettingsChanged, this, &MainWindow::updateGpuStatusBadge);
+    updateGpuStatusBadge();
+
     m_statusTheme = makeLabel("Dark");
 
     // 画面右下の常設入口。「表示 > 『LLM に指示を出す』ボタンを表示」で隠せる。
@@ -21757,6 +21845,26 @@ void MainWindow::setupStatusBarWidgets()
         m_llmAssistantButton->setVisible(
             settings.value(QStringLiteral("llmAssistantButtonVisible"), true).toBool());
     }
+}
+
+void MainWindow::updateGpuStatusBadge()
+{
+    const bool shader = gpupipe::gpuShaderPipeEnabled();
+    const bool composite = m_player->gpuCompositeEnabled();
+    const bool hdr16 = m_player->hdr16LiveCompositeEnabled();
+    const auto onOff = [](bool enabled) {
+        return enabled ? QStringLiteral("有効") : QStringLiteral("無効");
+    };
+    m_statusGpu->setText(QStringLiteral("GPU: %1  HDR16: %2").arg(onOff(shader || composite), onOff(hdr16)));
+    m_statusGpu->setToolTip(QStringLiteral(
+        "GPU・HDR16 の設定を開く\n"
+        "GPU シェーダーパイプライン: %1\n"
+        "GPU 合成プレビュー: %2\n"
+        "HDR16 ライブ合成プレビュー: %3\n"
+        "HDR16 は GPU 合成と対応する HDR 素材が揃うと適用されます。"
+        "環境変数による上書きはメニューの設定より優先されます。")
+        .arg(onOff(shader), onOff(composite), onOff(hdr16)));
+    setStatusBadgeAccent(m_statusGpu, shader || composite);
 }
 
 void MainWindow::updatePlaybackSpeedIndicator(double speed)
@@ -21979,14 +22087,17 @@ void MainWindow::updateAcesUiState()
     }
 
     if (m_statusAces) {
-        const QString text = m_acesPipeline.enabled
-            ? QStringLiteral("ACES: 有効 (%1→%2→%3)")
-                  .arg(aces::colorSpaceName(m_acesPipeline.input),
-                       aces::colorSpaceName(m_acesPipeline.working),
-                       aces::colorSpaceName(m_acesPipeline.output))
-            : QStringLiteral("ACES: 無効");
-        m_statusAces->setText(text);
-        m_statusAces->setToolTip(QStringLiteral("カラーマネジメント (ACES)"));
+        m_statusAces->setText(m_acesPipeline.enabled ? QStringLiteral("ACES: 有効")
+                                                    : QStringLiteral("ACES: 無効"));
+        QString tooltip = QStringLiteral("カラーマネジメント (ACES) を開く");
+        if (m_acesPipeline.enabled) {
+            tooltip += QStringLiteral("\n入力 %1 → 作業 %2 → 出力 %3")
+                .arg(aces::colorSpaceName(m_acesPipeline.input),
+                     aces::colorSpaceName(m_acesPipeline.working),
+                     aces::colorSpaceName(m_acesPipeline.output));
+        }
+        m_statusAces->setToolTip(tooltip);
+        setStatusBadgeAccent(m_statusAces, m_acesPipeline.enabled);
     }
 }
 

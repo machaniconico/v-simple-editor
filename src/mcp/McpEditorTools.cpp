@@ -1,5 +1,7 @@
 #include "McpEditorTools.h"
 #include "../AIHighlight.h"
+#include "../AudioMixer.h"
+#include "../ExportDialog.h"
 #include "../EffectParamSchema.h"
 #include "../EffectKeyframeEdits.h"
 #include "../LensEdgeFill.h"
@@ -821,8 +823,9 @@ struct EffectSpec {
     // render can still fall back to CPU for extreme parameters or small images.
     bool gpu() const
     {
-        return gpupipe::canGpuApplyEffect(QSize(1920, 1080),
-            {defaults.type, defaults.param1, defaults.param2, defaults.param3});
+        gpupipe::GpuEffectOp op{defaults.type, defaults.param1, defaults.param2, defaults.param3};
+        op.keyColor = defaults.keyColor;
+        return gpupipe::canGpuApplyEffect(QSize(1920, 1080), op);
     }
 };
 
@@ -2480,7 +2483,8 @@ void McpEditorTools::registerAnimationWrites()
         "ripple_delete_range", "blade_all_tracks", "ripple_insert_clip", "add_text_overlay",
         "add_track", "remove_track", "move_track", "set_track_property", "set_track_locked",
         "select_clip", "clear_selection", "set_playhead", "get_timeline", "get_clip_keyframes",
-        "get_clip_effects", "get_markers", "list_effects"
+        "get_clip_effects", "get_markers", "list_effects", "set_audio_ducking", "get_audio_mix",
+        "list_transitions", "list_export_presets", "get_color_pipeline_status"
     };
     m_registry->registerTool(withOutputSchema({
         "batch_edit", "Execute 1–64 operations as one undo step. Allowed tools: " + batchTools.join(", "),
@@ -2532,11 +2536,186 @@ void McpEditorTools::registerAnimationWrites()
         {"results", arrayField(allRequired({{"index", integerField}, {"tool", stringField}, {"result", object}}))}})));
 }
 
+namespace {
+struct DuckingField {
+    const char *name;
+    double DuckingParams::*member;
+    double minimum, maximum;
+};
+
+// Match the project ducking dialog, including the extended hold and knee controls.
+constexpr DuckingField duckingFields[] = {
+    {"thresholdDb", &DuckingParams::thresholdDb, -60, 0},
+    {"reductionDb", &DuckingParams::targetReductionDb, -40, 0},
+    {"attackMs", &DuckingParams::attackMs, 0, 5000},
+    {"releaseMs", &DuckingParams::releaseMs, 1, 10000},
+    {"holdMs", &DuckingParams::holdMs, 0, 1000},
+    {"kneeDb", &DuckingParams::kneeDb, 0, 24}
+};
+
+QJsonObject duckingProperties(bool input)
+{
+    QJsonObject props{{"enabled", boolField}};
+    for (const auto &field : duckingFields) {
+        auto schema = numberField;
+        if (input) {
+            schema.insert("minimum", field.minimum);
+            schema.insert("maximum", field.maximum);
+        }
+        props.insert(QString::fromLatin1(field.name), schema);
+    }
+    return props;
+}
+}
+
+void McpEditorTools::registerCatalogAndPipelineReads()
+{
+    const auto transition = allRequired({{"name", stringField}, {"gpuAccelerated", boolField},
+        {"supportsFeatherBorder", boolField}, {"defaultDurationSec", numberField}});
+    m_registry->registerTool(withOutputSchema({
+        "list_transitions", "set_transition の映像用識別子、GPU 対応、境界調整と既定秒数を返す。", objectSchema(),
+        [](const QJsonObject &args, QString *err) -> QJsonObject {
+            if (!rejectUnknownArguments(args, {}, err)) return {};
+            QJsonArray items;
+            int gpuCount = 0;
+            const auto &names = transitionTypeNames();
+            for (int i = 1; i < names.size(); ++i) {
+                const auto type = static_cast<TransitionType>(i);
+                const bool gpu = gpupipe::supportsGpuTransition(type);
+                if (gpu) ++gpuCount;
+                items.append(QJsonObject{{"name", names.at(i)}, {"gpuAccelerated", gpu},
+                    {"supportsFeatherBorder", supportsEdgeParams(type)}, {"defaultDurationSec", Transition{}.duration}});
+            }
+            return {{"ok", true}, {"count", items.size()}, {"gpuCount", gpuCount}, {"transitions", items}};
+        }
+    }, allRequired({{"ok", boolField}, {"count", integerField}, {"gpuCount", integerField},
+                    {"transitions", arrayField(transition)}})));
+
+    const auto preset = allRequired({{"name", stringField}, {"videoCodec", stringField},
+        {"audioCodec", stringField}, {"container", stringField}, {"videoBitrateKbps", integerField},
+        {"audioBitrateKbps", integerField}, {"maxFileSizeMB", integerField}, {"hdr10", boolField},
+        {"proresProfile", integerField}});
+    m_registry->registerTool(withOutputSchema({
+        "list_export_presets", "書き出しダイアログの組み込みプリセットを返す。解像度と fps は別設定。", objectSchema(),
+        [](const QJsonObject &args, QString *err) -> QJsonObject {
+            if (!rejectUnknownArguments(args, {}, err)) return {};
+            QJsonArray items;
+            for (const auto &p : ExportDialog::presets())
+                items.append(QJsonObject{{"name", p.name}, {"videoCodec", p.videoCodec},
+                    {"audioCodec", p.audioCodec}, {"container", p.container}, {"videoBitrateKbps", p.videoBitrate},
+                    {"audioBitrateKbps", p.audioBitrate}, {"maxFileSizeMB", p.maxFileSizeMB},
+                    {"hdr10", p.hdr10}, {"proresProfile", p.proresProfile}});
+            return {{"ok", true}, {"count", items.size()}, {"presets", items}};
+        }
+    }, allRequired({{"ok", boolField}, {"count", integerField}, {"presets", arrayField(preset)}})));
+
+    auto track = trackPropertiesSchema();
+    track.remove("index");
+    track.insert("trackIndex", integerField);
+    track.insert("volume", numberField);
+    track.insert("pan", numberField);
+    m_registry->registerTool(withOutputSchema({
+        "get_audio_mix", "音声トラックの状態、線形ゲイン、パンとプロジェクトのダッキング設定を返す。", objectSchema(),
+        [this](const QJsonObject &args, QString *err) -> QJsonObject {
+            if (!rejectUnknownArguments(args, {}, err)) return {};
+            const auto *tl = timeline();
+            if (!tl) return setError(err, "editor not available"), QJsonObject{};
+            const auto *mixer = tl->audioMixer();
+            QJsonArray tracks;
+            for (int i = 0; i < tl->audioTrackCount(); ++i) {
+                auto item = trackPropertiesToJson(tl->audioTracks().at(i), i);
+                item.insert("trackIndex", item.take("index"));
+                item.insert("volume", mixer ? mixer->trackGain(i) : 1.0);
+                item.insert("pan", mixer ? mixer->trackPan(i) : 0.0);
+                tracks.append(item);
+            }
+            return {{"ok", true}, {"count", tracks.size()}, {"tracks", tracks}, {"ducking", m_window->duckingSettings()}};
+        }
+    }, allRequired({{"ok", boolField}, {"count", integerField}, {"tracks", arrayField(allRequired(track))},
+                    {"ducking", allRequired(duckingProperties(false))}})));
+
+    const auto acesSchema = allRequired({{"enabled", boolField}, {"input", stringField},
+        {"working", stringField}, {"output", stringField}});
+    const auto hdrSchema = allRequired({{"mode", stringField}, {"masterDisplayLuminanceMin", numberField},
+        {"masterDisplayLuminanceMax", numberField}, {"maxCll", integerField}, {"maxFall", integerField},
+        {"previewToneMap", stringField}});
+    m_registry->registerTool(withOutputSchema({
+        "get_color_pipeline_status", "ACES、HDR 出力設定と GPU シェーダー・合成プレビューの有効状態を返す。", objectSchema(),
+        [this](const QJsonObject &args, QString *err) -> QJsonObject {
+            if (!rejectUnknownArguments(args, {}, err)) return {};
+            if (!m_window || !m_window->m_player) return setError(err, "player not available"), QJsonObject{};
+            auto *player = m_window->m_player;
+            const auto &h = m_window->m_hdrSettings;
+            const QJsonObject hdr{{"mode", h.mode}, {"masterDisplayLuminanceMin", h.masterDisplayLuminanceMin},
+                {"masterDisplayLuminanceMax", h.masterDisplayLuminanceMax}, {"maxCll", h.maxCll},
+                {"maxFall", h.maxFall}, {"previewToneMap", h.previewToneMap}};
+            return {{"ok", true}, {"aces", aces::pipelineToJson(m_window->m_acesPipeline)}, {"hdr", hdr},
+                {"gpuShaderPipelineEnabled", gpupipe::gpuShaderPipeEnabled() && !gpupipe::isGpuCircuitBroken()},
+                {"gpuCompositeEnabled", player->gpuCompositeEnabled()},
+                {"hdr16LiveCompositeEnabled", player->hdr16LiveCompositeEnabled()}};
+        }
+    }, allRequired({{"ok", boolField}, {"aces", acesSchema}, {"hdr", hdrSchema},
+        {"gpuShaderPipelineEnabled", boolField}, {"gpuCompositeEnabled", boolField},
+        {"hdr16LiveCompositeEnabled", boolField}})));
+}
+
+void McpEditorTools::registerDuckingWrite()
+{
+    auto props = duckingProperties(true);
+    const QJsonObject index{{"type", "integer"}, {"minimum", 0}};
+    props.insert("triggerTrack", index);
+    props.insert("duckTrack", index);
+    m_registry->registerTool(withOutputSchema({
+        "set_audio_ducking", "プロジェクト設定を部分更新。enabled=true と音声トラック番号（0始まり）triggerTrack、duckTrack を指定すると、声に合わせて BGM の音量に一度適用。無効化しても適用済みの音量は残る。取り消しは undo。",
+        objectSchema(props),
+        guardedWrite("set_audio_ducking", [this, allowed = props.keys()](const QJsonObject &args, QString *err) -> QJsonObject {
+            auto *tl = timeline();
+            if (!tl) return setError(err, "editor not available"), QJsonObject{};
+            if (!rejectUnknownArguments(args, allowed, err)) return {};
+            if (args.isEmpty()) return setError(err, "Specify at least one setting"), QJsonObject{};
+            if (args.contains("enabled") && !args.value("enabled").isBool())
+                return setError(err, "enabled must be boolean"), QJsonObject{};
+            const bool enabled = args.value("enabled").toBool(m_window->m_duckingEnabled);
+            auto params = m_window->m_duckingParams;
+            for (const auto &field : duckingFields) {
+                const auto key = QString::fromLatin1(field.name);
+                if (!args.contains(key)) continue;
+                double &value = params.*field.member;
+                if (!requiredFiniteNumber(args, key, &value, err)) return {};
+                if (value < field.minimum || value > field.maximum)
+                    return setError(err, QString("%1 must be in [%2, %3]").arg(key).arg(field.minimum).arg(field.maximum)), QJsonObject{};
+            }
+            const bool apply = args.contains("triggerTrack") || args.contains("duckTrack");
+            if (apply) {
+                int voice, bgm;
+                if (!nonNegativeInteger(args, "triggerTrack", -1, &voice, err)
+                    || !nonNegativeInteger(args, "duckTrack", -1, &bgm, err)) return {};
+                if (!enabled || voice < 0 || bgm < 0 || voice == bgm
+                    || voice >= tl->audioTrackCount() || bgm >= tl->audioTrackCount())
+                    return setError(err, "Enable ducking and specify two distinct existing audio tracks"), QJsonObject{};
+                if (tl->audioTracks().at(bgm)->isLocked())
+                    return setError(err, "duckTrack is locked"), QJsonObject{};
+                QString message;
+                if (!m_window->applyAudioDucking(voice, {bgm}, params, &message))
+                    return setError(err, message), QJsonObject{};
+            } else {
+                const auto before = m_window->duckingSettings();
+                m_window->m_duckingParams = params;
+                m_window->m_duckingEnabled = enabled;
+                if (before != m_window->duckingSettings())
+                    tl->saveUndoState(QStringLiteral("自動ダッキング設定"));
+            }
+            return {{"ok", true}, {"ducking", m_window->duckingSettings()}, {"applied", apply}};
+        })
+    }, allRequired({{"ok", boolField}, {"ducking", allRequired(duckingProperties(false))}, {"applied", boolField}})));
+}
+
 void McpEditorTools::registerReadTools()
 {
     if (!m_registry)
         return;
     registerAnimationReads();
+    registerCatalogAndPipelineReads();
 
     m_registry->registerTool(withOutputSchema({
         QStringLiteral("get_sequences"),
@@ -3247,6 +3426,7 @@ void McpEditorTools::registerWriteTools()
     if (!m_registry)
         return;
     registerAnimationWrites();
+    registerDuckingWrite();
 
     m_registry->registerTool(withOutputSchema({
         QStringLiteral("import_edl"),

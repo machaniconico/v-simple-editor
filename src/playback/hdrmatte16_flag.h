@@ -4,6 +4,8 @@
 #include <QString>
 #include <QtGlobal>
 
+#include "hdr16live_settings.h"
+
 namespace hdrmatte16 {
 
 inline bool enabledFromEnvValue(const QString& v)
@@ -14,6 +16,16 @@ inline bool enabledFromEnvValue(const QString& v)
 inline bool enabledFromEnv()
 {
     return enabledFromEnvValue(QString::fromLatin1(qgetenv("VEDITOR_HDR_MATTE16")));
+}
+
+inline bool resolveEnabled(bool envPresent, const QByteArray &envValue, bool settingsValue)
+{
+    return resolveGpuCompositeEnabled(envPresent, envValue, settingsValue);
+}
+
+inline bool effectiveEnabled()
+{
+    return hdr16live::effectiveEnabled("VEDITOR_HDR_MATTE16");
 }
 
 inline bool matte16Applicable(bool flagEnabled, bool hasMatte, int layerCount, bool allRgba64)

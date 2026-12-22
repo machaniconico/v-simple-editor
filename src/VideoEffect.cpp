@@ -1,5 +1,6 @@
 #include "VideoEffect.h"
 #include "VideoEffectKeyers.h"
+#include "VideoEffectTables.h"
 #include "EffectParamSchema.h"
 #include "LensEdgeFill.h"
 #include "FractalNoise.h"
@@ -8,7 +9,6 @@
 #include <QPainter>
 #include <QTransform>
 #include <QtMath>
-#include <QRandomGenerator>
 #include <QStringList>
 #include <QThread>
 #include <QThreadPool>
@@ -287,8 +287,9 @@ static inline std::uint32_t grainHash(std::uint32_t value)
     return value;
 }
 
-static std::uint32_t grainImageSeed(const ArgbSource &image)
+quint32 videoeffect::grainFrameSeed(const QImage &input)
 {
+    const ArgbSource image(input);
     std::uint32_t hash = 2166136261u;
     hash = (hash ^ static_cast<std::uint32_t>(image.width())) * 16777619u;
     hash = (hash ^ static_cast<std::uint32_t>(image.height())) * 16777619u;
@@ -2842,18 +2843,15 @@ QImage VideoEffectProcessor::applyInvert(const QImage &input)
 
 QImage VideoEffectProcessor::applyNoise(const QImage &input, double amount)
 {
-    QImage img = rgb888Copy(input);
-    auto *rng = QRandomGenerator::global();
-    int a = static_cast<int>(amount);
-
-    for (int y = 0; y < img.height(); ++y) {
-        uint8_t *line = img.scanLine(y);
-        for (int x = 0; x < img.width() * 3; ++x) {
-            int noise = static_cast<int>(rng->bounded(2 * a + 1)) - a;
-            line[x] = clamp255(line[x] + noise);
+    // Stateless RGB samples keep preview, export and GPU fallback in sync.
+    const int a = int(std::clamp(amount, 0.0, 100.0));
+    return mapRgb888(input, [a](const uchar *src, uchar *dst, int x, int y) {
+        const quint32 base = quint32(x) * 0x9e3779b9u ^ quint32(y) * 0x85ebca6bu;
+        for (int c = 0; c < 3; ++c) {
+            const quint32 sample = grainHash(base ^ (c * 256u + src[c]));
+            dst[c] = clamp255(src[c] + int(sample % (2 * a + 1)) - a);
         }
-    }
-    return img;
+    });
 }
 
 QImage VideoEffectProcessor::applyDisplacementMap(const QImage &input, double hAmt, double vAmt, int mode)
@@ -3881,16 +3879,11 @@ QImage VideoEffectProcessor::applyHalftone(const QImage &input, double dotSize,
     });
 }
 
-QImage VideoEffectProcessor::applyCurves(const QImage &input, double shadows,
-                                         double highlights, double midContrast)
+std::array<int, 256> videoeffect::curvesLut(double shadows, double highlights, double midContrast)
 {
     const double shadowAdjust = qBound(-100.0, shadows, 100.0) / 100.0;
     const double highlightAdjust = qBound(-100.0, highlights, 100.0) / 100.0;
     const double midAdjust = qBound(-100.0, midContrast, 100.0) / 100.0;
-    if (shadowAdjust == 0.0 && highlightAdjust == 0.0 && midAdjust == 0.0)
-        return input;
-
-    const ArgbSource src(input);
     const double contrastFactor = std::pow(2.0, midAdjust);
 
     auto curve = [&](int value) -> int {
@@ -3903,10 +3896,20 @@ QImage VideoEffectProcessor::applyCurves(const QImage &input, double shadows,
         out = 0.5 + (out - 0.5) * contrastFactor;
         return clamp255d(qBound(0.0, out, 1.0) * 255.0);
     };
-    int lut[256];
+    std::array<int, 256> lut;
     for (int i = 0; i < 256; ++i)
         lut[i] = curve(i);
 
+    return lut;
+}
+
+QImage VideoEffectProcessor::applyCurves(const QImage &input, double shadows,
+                                         double highlights, double midContrast)
+{
+    if (shadows == 0 && highlights == 0 && midContrast == 0)
+        return input;
+    const ArgbSource src(input);
+    const auto lut = videoeffect::curvesLut(shadows, highlights, midContrast);
     return mapArgb(src, [&](QRgb px, int, int) -> QRgb {
         return qRgba(lut[qRed(px)],
                      lut[qGreen(px)],
@@ -4214,15 +4217,9 @@ QImage VideoEffectProcessor::applyMirror(const QImage &input, int mode)
     });
 }
 
-QImage VideoEffectProcessor::applyPolarCoordinates(const QImage &input, int type, double amount)
+template<class Sample>
+static QImage polarMap(int w, int h, int type, double blend, Sample sample)
 {
-    const double blend = qBound(0.0, amount, 1.0);
-    if (blend <= 0.0)
-        return input;
-
-    const ArgbSource src(input);
-    const int w = src.width();
-    const int h = src.height();
     const double cx = (w - 1) * 0.5;
     const double cy = (h - 1) * 0.5;
     const double denomX = qMax(1, w);
@@ -4248,8 +4245,26 @@ QImage VideoEffectProcessor::applyPolarCoordinates(const QImage &input, int type
 
         const int sx = static_cast<int>(std::round(x + blend * (mappedX - x)));
         const int sy = static_cast<int>(std::round(y + blend * (mappedY - y)));
-        return src.pixel(sx, sy);
+        return sample(sx, sy);
     });
+}
+
+QImage videoeffect::polarIndices(QSize size, int type, double blend)
+{
+    return polarMap(size.width(), size.height(), type, blend, [size](int x, int y) {
+        return QRgb(qBound(0, x, size.width()-1)) | (QRgb(qBound(0, y, size.height()-1)) << 16);
+    });
+}
+
+QImage VideoEffectProcessor::applyPolarCoordinates(const QImage &input, int type, double amount)
+{
+    const double blend = qBound(0.0, amount, 1.0);
+    if (blend <= 0.0)
+        return input;
+
+    const ArgbSource src(input);
+    return polarMap(src.width(), src.height(), type, blend,
+        [&](int x, int y) { return src.pixel(x, y); });
 }
 
 QImage VideoEffectProcessor::applyMotionTile(const QImage &input, int tilesX, int tilesY, bool mirrorEdges)
@@ -4301,7 +4316,7 @@ QImage VideoEffectProcessor::applyFilmGrain(const QImage &input, double amount,
     // derive the seed from the decoded pixels so preview/export calls with the
     // same source frame produce exactly the same grain without mutable state.
     const std::uint32_t frameSeed = seedPerFrame
-        ? grainImageSeed(source)
+        ? videoeffect::grainFrameSeed(source.image())
         : 0x6d2b79f5u;
     const double amplitude = strength * 64.0;
 
@@ -4330,6 +4345,32 @@ QImage VideoEffectProcessor::applyFilmGrain(const QImage &input, double amount,
     });
 }
 
+template<class Sample>
+static QImage cornerPinMap(int w, int h, double hTilt, double vTilt, Sample sample)
+{
+    const double cx = (w - 1) * 0.5;
+    const double cy = (h - 1) * 0.5;
+    const double halfW = qMax(0.5, (w - 1) * 0.5);
+    const double halfH = qMax(0.5, (h - 1) * 0.5);
+
+    return generateArgb(w, h, [&](int x, int y) -> QRgb {
+        const double ny = (static_cast<double>(y) - cy) / halfH;
+        const double nx = (static_cast<double>(x) - cx) / halfW;
+        const double scaleX = qMax(0.25, 1.0 + hTilt * ny);
+        const double scaleY = qMax(0.25, 1.0 + vTilt * nx);
+        const int sx = static_cast<int>(std::round(cx + (x - cx) / scaleX));
+        const int sy = static_cast<int>(std::round(cy + (y - cy) / scaleY));
+        return sample(sx, sy);
+    });
+}
+
+QImage videoeffect::cornerPinIndices(QSize size, double hTilt, double vTilt)
+{
+    return cornerPinMap(size.width(), size.height(), hTilt, vTilt, [size](int x, int y) {
+        return QRgb(qBound(0, x, size.width()-1)) | (QRgb(qBound(0, y, size.height()-1)) << 16);
+    });
+}
+
 QImage VideoEffectProcessor::applyCornerPinSimple(const QImage &input,
                                                   double horizontalTilt,
                                                   double verticalTilt)
@@ -4340,22 +4381,8 @@ QImage VideoEffectProcessor::applyCornerPinSimple(const QImage &input,
         return input;
 
     const ArgbSource src(input);
-    const int w = src.width();
-    const int h = src.height();
-    const double cx = (w - 1) * 0.5;
-    const double cy = (h - 1) * 0.5;
-    const double halfW = qMax(0.5, (w - 1) * 0.5);
-    const double halfH = qMax(0.5, (h - 1) * 0.5);
-
-    return generateArgb(w, h, [&](int x, int y) -> QRgb {
-    const double ny = (static_cast<double>(y) - cy) / halfH;
-        const double nx = (static_cast<double>(x) - cx) / halfW;
-        const double scaleX = qMax(0.25, 1.0 + hTilt * ny);
-        const double scaleY = qMax(0.25, 1.0 + vTilt * nx);
-        const int sx = static_cast<int>(std::round(cx + (x - cx) / scaleX));
-        const int sy = static_cast<int>(std::round(cy + (y - cy) / scaleY));
-        return src.pixel(sx, sy);
-    });
+    return cornerPinMap(src.width(), src.height(), hTilt, vTilt,
+        [&](int x, int y) { return src.pixel(x, y); });
 }
 
 namespace {
@@ -4470,7 +4497,12 @@ namespace {
 thread_local bool logToRec709Enabled = true;
 thread_local int logToRec709Calls = 0;
 
-float decodeCameraLog(float v, int input)
+}
+
+bool videoeffect::logEnabledForTest() { return logToRec709Enabled; }
+void videoeffect::recordLogInvocation() { if (logToRec709Calls < INT_MAX) ++logToRec709Calls; }
+
+float videoeffect::decodeCameraLog(float v, int input)
 {
     switch (input) {
     case 0:
@@ -4491,7 +4523,6 @@ float decodeCameraLog(float v, int input)
             / (1.0f - black);
     }
     }
-}
 }
 
 void VideoEffectProcessor::setLogToRec709EnabledForTesting(bool enabled)
@@ -4529,7 +4560,7 @@ void VideoEffectProcessor::logToRec709Gamut(int input, float &r, float &g, float
 QImage VideoEffectProcessor::applyLogToRec709(const QImage &input, const VideoEffect &effect)
 {
     if (!logToRec709Enabled || input.isNull()) return input;
-    if (logToRec709Calls < 2147483647) ++logToRec709Calls;
+    videoeffect::recordLogInvocation();
     const auto bounded = [](double v, double low, double high) {
         return std::isfinite(v) ? std::clamp(v, low, high) : 0.0;
     };
@@ -4551,9 +4582,9 @@ QImage VideoEffectProcessor::applyLogToRec709(const QImage &input, const VideoEf
         auto *pixels = reinterpret_cast<QRgb *>(line);
         for (int x = 0; x < w; ++x) {
             const QRgb p = pixels[x];
-            float r = decodeCameraLog(qRed(p) / 255.0f, camera) * exposure;
-            float g = decodeCameraLog(qGreen(p) / 255.0f, camera) * exposure;
-            float b = decodeCameraLog(qBlue(p) / 255.0f, camera) * exposure;
+            float r = videoeffect::decodeCameraLog(qRed(p) / 255.0f, camera) * exposure;
+            float g = videoeffect::decodeCameraLog(qGreen(p) / 255.0f, camera) * exposure;
+            float b = videoeffect::decodeCameraLog(qBlue(p) / 255.0f, camera) * exposure;
             logToRec709Gamut(camera, r, g, b);
             pixels[x] = qRgba(encode(r), encode(g), encode(b), qAlpha(p));
         }
@@ -4588,6 +4619,9 @@ WarpConfig radialWarpConfig(const QImage &image, WarpType type, double radius)
     return config;
 }
 }
+
+bool videoeffect::warpEnabledForTest() { return g_warpEnabled; }
+void videoeffect::recordWarpInvocation() { ++g_warpInvocations; }
 
 void VideoEffectProcessor::setWarpEnabledForTesting(bool enabled)
 {

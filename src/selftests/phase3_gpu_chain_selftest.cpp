@@ -1,5 +1,5 @@
 // Phase 3 Track B: VRAM 常駐 GPU チェーンと本番耐性の R3 受け入れセルフテスト。
-//   runGpuChainParitySelftest        (--selftest=gpu-chain-parity, 35 gates)
+//   runGpuChainParitySelftest        (--selftest=gpu-chain-parity, 41 gates)
 //     G1: identity チェーンの bit-exact (maxChannelDiff == 0)
 //     G2: 非 identity の Grade / FX で alpha を保持 (alphaDiff == 0)
 //     G3: runFullClipChain vs processGrade -> processFx (maxDiff <= 2, MSE <= 1.0)
@@ -19,13 +19,16 @@
 //     G10-G12: Glow, 3-pass BoxBlur, Mosaic の CPU parity と境界条件。
 //     G13-G16: RGBSplit, FindEdges, LensDistortion and VRAM effect chains.
 //     G17-G20: DirectionalBlur, Emboss, WaveWarp and Ripple CPU parity.
+//     G36-G38: Phase 11 effects (54 total), invalid parameters and 4K timing.
+//     G39-G41: Phase 12 effects (59 total), invalid parameters and 4K timing.
 //     G33-G35: Phase 10 effects, grade fusion, exact-input guards and 4K timing.
 //     G29-G32: Color/tone, fused spatial chain, transitions and 4K timing.
 //     G23-G28: Keyers, Bulge, Twirl and Vibrance CPU and timeline parity.
 //     G22: Native RGBA64 precision, alpha, RAW parity and 4K timing.
 //     G21: LGG / LUT and effect-chain fusion, alpha carry and device removal.
-//   runGpuFallbackRobustnessSelftest (--selftest=gpu-fallback-robustness, 7 gates)
+//   runGpuFallbackRobustnessSelftest (--selftest=gpu-fallback-robustness, 8 gates)
 //     G1: RGBA64 は GPU を辞退し、circuit breaker に数えない
+//     G1b: FP64 非対応ではフラクタル系を辞退し、パイプラインと失敗回数を維持する
 //     G2: 過大サイズ / 空画像は null を返し、クラッシュしない
 //     G3: device removed の注入で CPU fallback し、次の呼び出しで復帰する。本番 renderFrameAt の
 //         fallback フレームは ClipStageCache に残らない
@@ -111,6 +114,7 @@ public:
 
     ~GpuStateRestorer()
     {
+        gpupipe::forceGpuNoDoublesForTest(false);
         gpupipe::injectGpuDeviceRemovedForTest(false);
         gpupipe::resetGpuCircuitBreakerForTest();
         gpupipe::setAllowWarpInProductionForTest(m_allowWarp);
@@ -2066,6 +2070,203 @@ int runGpuChainParitySelftest()
              .arg(samples[1]).arg(d.maxRgb).arg(d.maxAlpha));
     }
 
+    const std::vector<Op> phase11Chain{
+        {Fx::LogToRec709, 1, -0.5, 2}, {Fx::Curves, 15, -20, -10},
+        {Fx::PolarCoordinates, 0, 0.7}, {Fx::MotionTile, 3, 2, 1},
+        {Fx::CornerPinSimple, 32, -17}, {Fx::WarpWave, 12, 4, 0.25},
+        {Fx::WarpRipple, 9, 3.5, 0.45}, {Fx::WarpSpherize, -0.35, 0.4},
+        {Fx::WarpFisheye, 0.5}, {Fx::WarpPinch, 0.6, 0.32}
+    };
+    {
+        bool ok = true;
+        gpupipe::GpuClipChainParams identity;
+        identity.hasGrade = true;
+        auto check = [&](const QImage &image, const Op &op) {
+            const auto cpu = VideoEffectProcessor::applyEffect(image, toEffect(op));
+            QString err;
+            double ms = 0;
+            const auto direct = gpu.applyEffectChain(image, {op}, &ms, &err);
+            const auto shared = gpupipe::tryGpuApplyEffectChain(image, {op});
+            const auto fused = gpu.applyGradeAndEffectChain(image, identity, {op});
+            const auto d = compareRgba(cpu, direct);
+            const bool pass = gpupipe::canGpuApplyEffect(image.size(), op) && ms > 0
+                && direct.format() == cpu.format() && d.maxRgb <= 2 && d.maxAlpha <= 2
+                && shared == direct && fused == direct.convertToFormat(QImage::Format_RGBA8888);
+            std::cout << "  phase11=" << int(op.type) << " p=" << op.param1 << "," << op.param2
+                      << "," << op.param3 << " rgb/alpha=" << d.maxRgb << "/" << d.maxAlpha
+                      << " ok=" << pass << " err=" << err.toStdString() << "\n";
+            ok &= pass;
+            return d;
+        };
+        const auto odd = makeTestImage(257, 145);
+        for (const auto &op : phase11Chain) {
+            check(odd, op);
+            check(src, op);
+        }
+        for (int alpha : {1, 3}) {
+            QImage lowAlpha(odd.size(), QImage::Format_RGBA8888);
+            lowAlpha.fill(QColor(100, 100, 100, alpha));
+            std::cout << "  WarpWave alpha=" << alpha;
+            const auto d = check(lowAlpha, {Fx::WarpWave, 12, 4, 0.25});
+            // Uniform rows have no interpolation error to mask transpose rounding.
+            ok &= d.maxRgb == 0 && d.maxAlpha == 0;
+        }
+        for (int camera = 0; camera < 4; ++camera)
+            for (int output = 0; output < 3; ++output)
+                check(odd, {Fx::LogToRec709, double(camera), 3, double(output)});
+        for (const auto &op : std::vector<Op>{
+                 {Fx::Curves, -100, 100, 100}, {Fx::MotionTile, 2.5, 4.5, 0},
+                 {Fx::PolarCoordinates, 1, 1}, {Fx::CornerPinSimple, -100, 100},
+                 {Fx::WarpWave, 100, 20, 0}, {Fx::WarpRipple, 100, 20, 1},
+                 {Fx::WarpSpherize, 1, 1}, {Fx::WarpFisheye, 1}, {Fx::WarpPinch, 1, 1}})
+            check(makeTestImage(256, 144), op);
+        for (const auto &op : std::vector<Op>{{Fx::Curves}, {Fx::PolarCoordinates, 1, 0},
+                 {Fx::CornerPinSimple}, {Fx::MotionTile, 1, 1, 1}, {Fx::WarpWave, 0, 1},
+                 {Fx::WarpRipple, 10, 1, 0}, {Fx::WarpSpherize, 1, 0},
+                 {Fx::WarpFisheye}, {Fx::WarpPinch, 0, 1}})
+            ok &= gpu.applyEffectChain(src, {op}).cacheKey() == src.cacheKey();
+        gate("G36_Phase11CpuParity", ok);
+    }
+    {
+        bool ok = true;
+        auto reject = [&](const Op &op) {
+            ok &= !gpupipe::canGpuApplyEffect(src.size(), op)
+               && gpu.applyEffectChain(src, {op}).isNull()
+               && declined(gpupipe::tryGpuApplyEffectChain(src, {op}));
+        };
+        for (const auto &op : phase11Chain) {
+            for (double bad : {nanParam, infParam, -infParam}) {
+                for (auto field : {&Op::param1, &Op::param2, &Op::param3, &Op::centerX, &Op::centerY}) {
+                    auto invalid = op;
+                    invalid.*field = bad;
+                    reject(invalid);
+                }
+            }
+            auto outside = op;
+            outside.param1 = 101;
+            reject(outside);
+            ok &= !gpupipe::canGpuApplyEffect(QSize(8193, 1), op);
+        }
+        reject({Fx::WarpRipple, 5, 0, 1});
+        reject({Fx::MotionTile, 1, 11});
+        reject({Fx::LogToRec709, 0, 0, 3});
+        gate("G37_Phase11InvalidParams", ok);
+    }
+    {
+        const auto uhd = makeTestImage(3840, 2160);
+        auto reference = uhd;
+        for (const auto &op : phase11Chain)
+            reference = VideoEffectProcessor::applyEffect(reference, toEffect(op));
+        double cold = 0;
+        const auto d = compareRgba(reference, gpu.applyEffectChain(uhd, phase11Chain, &cold));
+        bool ok = d.maxRgb <= 2 && d.maxAlpha <= 2 && cold > 0;
+        double samples[3]{};
+        for (double &ms : samples) {
+            const auto result = gpu.applyEffectChain(uhd, phase11Chain, &ms);
+            ok &= !result.isNull() && ms > 0;
+        }
+        std::sort(samples, samples+3);
+        if (gpu.adapterName().contains(QStringLiteral("5090"))) ok &= samples[1] < 50;
+        gate("G38_Phase11_4KChainTiming", ok, QStringLiteral("coldMs=%1 median chainMs=%2 rgb=%3 alpha=%4")
+             .arg(cold).arg(samples[1]).arg(d.maxRgb).arg(d.maxAlpha));
+    }
+
+    const std::vector<Op> phase12Chain{
+        {Fx::FractalNoiseGen, 4, 5, 0.375}, {Fx::DisplacementMap, 50, -37, 0},
+        {Fx::GlitchVHS, 0.5, 12, 1}, {Fx::Noise, 20}, {Fx::FilmGrain, 0.3, 2, 0.45}
+    };
+    {
+        bool ok = true;
+        const auto odd = makeTestImage(257, 145);
+        auto check = [&](const QImage &image, const Op &op) {
+            const auto cpu = VideoEffectProcessor::applyEffect(image, toEffect(op));
+            QString err;
+            double ms = 0;
+            const auto direct = gpu.applyEffectChain(image, {op}, &ms, &err);
+            const auto d = compareRgba(cpu, direct);
+            const bool pass = gpupipe::canGpuApplyEffect(image.size(), op) && ms > 0
+                && direct.format() == cpu.format() && d.maxRgb <= 2 && d.maxAlpha == 0
+                && gpupipe::tryGpuApplyEffectChain(image, {op}) == direct;
+            std::cout << "  phase12=" << int(op.type) << " p=" << op.param1 << "," << op.param2
+                      << "," << op.param3 << " rgb/alpha=" << d.maxRgb << "/" << d.maxAlpha
+                      << " ok=" << pass << " err=" << err.toStdString() << "\n";
+            ok &= pass;
+        };
+        for (const auto &op : phase12Chain) {
+            check(odd, op);
+            check(src, op);
+        }
+        for (const auto &op : std::vector<Op>{
+                 {Fx::Noise, 0}, {Fx::Noise, 99.9}, {Fx::FractalNoiseGen, 4, 5, 0},
+                 {Fx::FractalNoiseGen, 100, 8, 359.9}, {Fx::FractalNoiseGen, 0.1, 1, 360},
+                 {Fx::DisplacementMap, -200, 200, 1}, {Fx::DisplacementMap, 127.5, -42.5, 0},
+                 {Fx::GlitchVHS, 1, 4, 1000}, {Fx::GlitchVHS, 0.27, 23.5, 11.5},
+                 {Fx::FilmGrain, 1, 3.5, 1}})
+            check(odd, op);
+        Op seeded{Fx::FilmGrain, 0.3, 1, 0};
+        seeded.keyColor = QColor(1, 0, 0);
+        check(odd, seeded);
+        seeded.keyColor = QColor(255, 12, 34);
+        const auto glitch = phase12Chain[2];
+        const auto moved = VideoEffectProcessor::applyEffect(odd, toEffect(glitch));
+        check(moved, seeded);
+        const auto d = compareRgba(VideoEffectProcessor::applyEffect(moved, toEffect(seeded)),
+                                   gpu.applyEffectChain(odd, {glitch, seeded}));
+        ok &= d.maxRgb <= 2 && d.maxAlpha == 0;
+        for (const auto &op : std::vector<Op>{{Fx::GlitchVHS, 0, 4}, {Fx::DisplacementMap},
+                                              {Fx::FilmGrain, 0, 1}})
+            ok &= gpu.applyEffectChain(src, {op}).cacheKey() == src.cacheKey();
+        ok &= carried(odd, {VideoEffect::createNoise(), VideoEffect::createDisplacementMap(),
+                            VideoEffect::createGlitchVHS(), VideoEffect::createFilmGrain()});
+        ok &= carried(odd, {VideoEffect::createFractalNoise(), VideoEffect::createDisplacementMap(30, -15, 1)});
+        gate("G39_Phase12CpuParity", ok);
+    }
+    {
+        bool ok = true;
+        auto reject = [&](const Op &op) {
+            ok &= !gpupipe::canGpuApplyEffect(src.size(), op)
+               && gpu.applyEffectChain(src, {op}).isNull()
+               && declined(gpupipe::tryGpuApplyEffectChain(src, {op}));
+        };
+        for (const auto &op : phase12Chain) {
+            for (double bad : {nanParam, infParam, -infParam}) {
+                for (auto field : {&Op::param1, &Op::param2, &Op::param3, &Op::centerX, &Op::centerY}) {
+                    auto invalid = op;
+                    invalid.*field = bad;
+                    reject(invalid);
+                }
+            }
+            ok &= !gpupipe::canGpuApplyEffect(QSize(8193, 1), op);
+        }
+        for (const auto &op : std::vector<Op>{
+                 {Fx::Noise, -1}, {Fx::Noise, 101}, {Fx::DisplacementMap, -201, 0, 1},
+                 {Fx::DisplacementMap, 1, 201}, {Fx::DisplacementMap, 0, 0, 2},
+                 {Fx::FractalNoiseGen, 0, 5}, {Fx::FractalNoiseGen, 4, 9}, {Fx::FractalNoiseGen, 4, 5, 361},
+                 {Fx::GlitchVHS, 1.1, 4}, {Fx::GlitchVHS, 1, 3}, {Fx::GlitchVHS, 1, 4, 1001},
+                 {Fx::FilmGrain, -1, 1}, {Fx::FilmGrain, 1, 5}, {Fx::FilmGrain, 1, 1, 2},
+                 {Fx::Echo}, {Fx::RollingShutterRepair}})
+            reject(op);
+        gate("G40_Phase12InvalidParams", ok);
+    }
+    {
+        const auto uhd = makeTestImage(3840, 2160);
+        auto reference = uhd;
+        for (const auto &op : phase12Chain)
+            reference = VideoEffectProcessor::applyEffect(reference, toEffect(op));
+        double cold = 0;
+        const auto d = compareRgba(reference, gpu.applyEffectChain(uhd, phase12Chain, &cold));
+        bool ok = d.maxRgb <= 2 && d.maxAlpha <= 2 && cold > 0;
+        double samples[3]{};
+        for (double &ms : samples) {
+            const auto result = gpu.applyEffectChain(uhd, phase12Chain, &ms);
+            ok &= !result.isNull() && ms > 0;
+        }
+        std::sort(samples, samples+3);
+        if (gpu.adapterName().contains(QStringLiteral("5090"))) ok &= samples[1] < 50;
+        gate("G41_Phase12_4KChainTiming", ok, QStringLiteral("coldMs=%1 median chainMs=%2 rgb=%3 alpha=%4")
+             .arg(cold).arg(samples[1]).arg(d.maxRgb).arg(d.maxAlpha));
+    }
+
     return gate.finish("gpu-chain-parity");
 }
 
@@ -2136,6 +2337,42 @@ int runGpuFallbackRobustnessSelftest()
         gate("G1_Rgba64DeclinesWithoutTrip", ok,
              QStringLiteral("baselineOk=%1 declined=%2 failures=%3 broken=%4")
                  .arg(int(!baseline.isNull())).arg(int(declined)).arg(count).arg(int(broken)));
+    }
+
+    // G1b: FP64 非対応は通常・グレード融合ともに辞退し、既存の LUT を保持する。
+    {
+        using Fx = VideoEffectType;
+        using Op = gpupipe::GpuEffectOp;
+        gpupipe::GpuClipChainParams fusion;
+        fusion.hasGrade = true;
+        fusion.grade.gain[0] = 1.1f;
+        gpupipe::forceGpuNoDoublesForTest(true);
+        const auto declined = [&](const QImage &out) {
+            return out.isNull() && !gpupipe::lastGpuCallHadTransientFailure()
+                && gpupipe::gpuConsecutiveFailureCount() == 0 && !gpupipe::isGpuCircuitBroken()
+                && gpupipe::cachedGpuLutPath() == cubePath;
+        };
+        bool ok = true;
+        for (const auto &op : std::vector<Op>{{Fx::FractalNoiseGen, 4, 5, 0.375},
+                                              {Fx::DisplacementMap, 50, -37, 0}}) {
+            const std::vector<Op> ops{{Fx::Invert}, op};
+            ok &= declined(gpupipe::tryGpuApplyEffectChain(src, {op}));
+            ok &= declined(gpupipe::tryGpuApplyEffectChain(src, ops));
+            ok &= declined(gpupipe::tryGpuApplyGradeAndEffectChain(src, fusion, ops));
+            ok &= probe.applyEffectChain(src, ops).isNull();
+            ok &= probe.applyGradeAndEffectChain(src, fusion, ops).isNull();
+        }
+        ok &= declined(gpupipe::tryGpuApplyEffectChain(src, {{Fx::DisplacementMap}}));
+        ok &= !gpupipe::tryGpuApplyEffectChain(src, {{Fx::Invert}}).isNull();
+        // A decline must also preserve an existing strike, unlike a successful dispatch.
+        ok &= injectedFailure();
+        gpupipe::injectGpuDeviceRemovedForTest(false);
+        ok &= gpupipe::gpuConsecutiveFailureCount() == 1 && gpupipe::lastGpuCallHadTransientFailure();
+        ok &= gpupipe::tryGpuApplyEffectChain(src, {{Fx::FractalNoiseGen, 4, 5}}).isNull();
+        ok &= gpupipe::gpuConsecutiveFailureCount() == 1 && !gpupipe::lastGpuCallHadTransientFailure();
+        gpupipe::forceGpuNoDoublesForTest(false);
+        ok &= matchesBaseline(run()) && gpupipe::gpuConsecutiveFailureCount() == 0;
+        gate("G1b_NoDoublesDeclinesWithoutTrip", ok);
     }
 
     // ── G2: 過大サイズ / 空画像 ─────────────────────────────────────────────

@@ -146,6 +146,7 @@ public:
     ~VideoPlayer();
 
     void loadFile(const QString &filePath);
+    void reloadGpuCompositeSettings();
     // Replace the active playback schedule with a multi-clip sequence. When
     // non-empty, seek/playback are interpreted in timeline-space and files are
     // switched automatically at clip boundaries. Empty argument falls back to
@@ -166,6 +167,10 @@ public:
     // A2/A3/... tracks all sound simultaneously.
     void setAudioSequence(const QVector<PlaybackEntry> &entries,
                           const QVector<bool> &reversedFlags = {});
+    bool gpuCompositeEnabled() { ensureGpuCompositeFlag(); return m_gpuCompositeEnabled; }
+    bool hdr16LiveCompositeEnabled() {
+        return gpuCompositeEnabled() && m_hdr16OverlayEnabled && m_hdr16Export16Enabled;
+    }
     AudioMixer *audioMixer() { return m_mixer; }
     void setMuted(bool muted);
     bool isMuted() const { return m_muted; }
@@ -430,6 +435,7 @@ signals:
     void durationChanged(double durationSeconds);
     void stateChanged(bool playing);
     void playbackSpeedChanged(double speed);
+    void gpuCompositeSettingsChanged();
     // Emitted whenever the composited preview image is refreshed. Hot path
     // (called from each frame tick), so consumers must rate-limit if they
     // do non-trivial work — e.g. LumetriScopes throttles to ~10 fps.
@@ -463,7 +469,7 @@ private:
     double effectiveDisplayAspectRatio() const;
     double streamDisplayAspectRatio() const;
     void refreshDisplayedFrame();
-    bool refreshPreviewClipCpuComposite();
+    bool refreshPreviewClipCpuComposite(bool settingsChanged = false);
     void setupUI();
     void resetDecoder();
     void scheduleNextFrame();
@@ -1004,27 +1010,17 @@ private:
     // m_adaptivePreviewEnabled=false 時は no-op。
     void cachePreviewComposite(const QImage &composed, bool v1StabBaked);
 
-    // ---- STAGE3-GPU: マルチトラックプレビュー GPU 合成 (既定 OFF) -------------
-    // 既定 (VEDITOR_GPU_COMPOSITE 未設定 or "1"以外) では m_gpuCompositeEnabled=false
-    // となり、handlePlaybackTick の合成は従来 CPU 経路 (composeMultiTrackFrameInto
-    // / composeMultiTrackFrame) を一切変えずに通る = 出力ビット同一。
-    //
-    // ON 時 (=="1") かつ 多トラック (overlay layers >= 2) かつ マット無し
-    // (このプレビュー tick の DecodedLayer はマットフィールドを持たず常に matte-free)
-    // かつ compositor.isAvailable() のとき、CPU と同じ layers / 同じ canvas サイズ
-    // (適応縮小後) を GpuLayerInput に詰めて GpuLayerCompositor::composite() で
-    // GPU 合成する。GPU が空 QImage を返したら (GL 失敗) 同 tick 内で CPU 経路へ
-    // フォールバックするので、表示の displayFrame は経路に関わらず常に最大 1 回。
-    //
-    // UI スレッド専用 (GpuLayerCompositor は同一スレッド・非リエントラント契約)。
-    // VideoPlayer は UI スレッドなので OK。書き出しパス (RenderQueue / Exporter /
-    // renderFrameAt) は一切経由しない = 編集↔書き出しピクセル一致 (SSOT) は不変。
-    bool                                m_gpuCompositeChecked = false;
-    bool                                m_gpuCompositeEnabled = false;
-    std::unique_ptr<GpuLayerCompositor> m_gpuCompositor;  // 遅延生成 (初回 GPU 合成時)
-    // 初回 tick で VEDITOR_GPU_COMPOSITE / QSettings を 1 回だけ読み
-    // m_gpuCompositeEnabled をキャッシュする。
+    // GUI-thread live composite settings, refreshed by the playback menu.
+    bool m_gpuCompositeChecked = false;
+    bool m_gpuCompositeEnabled = false;
+    bool m_hdr16OverlayEnabled = false;
+    bool m_hdr16Export16Enabled = false;
+    bool m_hdr16Matte16Enabled = false;
+    bool m_playbackTickInProgress = false;
+    std::unique_ptr<GpuLayerCompositor> m_gpuCompositor;
     void ensureGpuCompositeFlag();
+    bool primaryWantsRgba64();
+    friend int runWave81GpuSettingsToggleSelftest();
     // GPU 合成を試みる純ヘルパー。成功時に canvas-final な合成 QImage を返す。
     // 失敗 / 非対象 (flag OFF / 単一トラック / GL 不可) のときは null QImage を返し、
     // 呼び出し側は従来 CPU 経路へフォールバックする。displayFrame は呼ばない。

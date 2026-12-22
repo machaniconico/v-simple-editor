@@ -1,37 +1,38 @@
 # NLE Feature Audit — v-simple-editor
 
-_Audit date: 2026-06-02 (updated 2026-12-20) · 110 features classified · status independently spot-verified against source._
+_Audit date: 2026-06-02 (updated 2026-12-22) · 110 features classified · status independently spot-verified against source._
 
-> **2026-12-20 改訂サマリー（Wave 90–95 + PR #103–#111 + Phase 6–10 / 4K HW 出力反映）**:
+> **2026-12-22 改訂サマリー（GPU FX Phase 12、HDR16 ライブ合成、MCP Phase 3、ステータスバー）**:
 > 初回監査（2026-06-02）以降に以下のギャップが解消・昇格済みです:
 > - **REAL / WIRED 昇格**: `audiorestore`（`libavcore::MediaDecoder` 実ファイル I/O + STFT オーバーラップ加算スペクトル減算 + 原子的 WAV 保存）、`loudness`（コンテナデコード対応）、`animexport`（RIFF `VP8X`/`ANIM`/`ANMF` アニメーション WebP + 内蔵 VP8L フォールバック）、`multicam`（`MultiCamDialog` 音声クロス相関同期結線）、`colormatch`（選択クリップへの LUT 自動適用）、`import` / `blender`（画像・メッシュ・EXR 先頭フレームのタイムライン取込結線）。
-> - **設定トグル / UX 案内整備**: `VEDITOR_GPU_COMPOSITE` / `VEDITOR_GPU_SHADER_PIPE` の UI 設定トグル、`WhisperTranscribeDialog` / `SubtitleTranslatorDialog` / 配信系ダイアログ（YouTube / Vimeo / Instagram / CloudRender / Twitch）の外部エンジン・クレデンシャル案内および Vimeo Authenticate 結線。
-> - **GPU FX 拡充（Phase 3–10・累計 44 種）& GPU トランジション（17 種）**: `GpuShaderPipeline`（D3D11 HLSL Compute Shader）に空間・歪み・キーヤー・色調・スタイル系 44 エフェクトと 17 トランジション（フェザー/ボーダー対応）を CPU パリティ（8bit 誤差 ≤ 2）で実装し、`TimelineFrameRenderer` / `OverlayRenderer` へ結線。Grade + 複数 FX の VRAM ゼロコピー融合（`applyGradeAndEffectChain`）により RTX 5090 4K で **263.0 ms → 12.2 ms（21.5x）**、Phase 10 4K チェーン **13.5 ms**、4K トランジション **12.9 ms** を達成（`gpu-chain-parity` 35/35 PASS）。
+> - **ステータスバー**: ACES のボタンから `ColorManagementDialog` を開き、有効時はアクセント表示。GPU / HDR16 バッジは有効設定を表示し、既存の「再生」「ツール」メニューと同じ 3 つのトグルを提供。環境変数による上書きもバッジに反映。
+> - **GPU FX 59/59（単フレーム対象の 100%）と GPU トランジション 17 種**: `GpuShaderPipeline` の D3D11 経路に Phase 11 のジオメトリ・ワープ・カラー 10 種、Phase 12 のノイズ・プロシージャル 5 種を追加。対応するトランジションではフェザー・ボーダーを調整できる。対象外の入力や GPU で実行できない場合は CPU にフォールバック。`gpu-chain-parity` の 41 ゲートで Grade + FX チェーン、トランジション、RGBA64 精度と Phase 11/12 のパリティ・4K タイミングを検証。
+> - **HDR16 ライブ合成**: 「再生」メニューと GPU / HDR16 バッジから切り替え。GPU 合成と HDR16 ライブ合成を有効にすると、対応 HDR ソースを V1 / V2 とも RGBA64 で供給。複数の対象 HDR レイヤーを 16-bit で合成し、プレビュー表示時に 8-bit へ変換。SDR 混在時は通常合成へ戻る。切替時はデコードプールとフレームキャッシュを更新し、停止中のプレビューも再合成する。
+> - **MCP Phase 3 / AI チャット**: ローカル MCP は 110 ツール。Phase 3 でトランジション一覧・適用、書き出しプリセット一覧、音声ダッキング設定、カラーパイプライン状態を追加。`AiChatDock` の編集可能な日本語レシピは 6 種（無音カット、シネマティック調色、ダイジェスト作成、SNS 縦動画化、BGM 自動ダッキング、トランジション一括適用）。
+> - **外部エンジン・音声設定の案内**: 速度ランプの atempo チェックボックス、Whisper CLI の検出・実行ファイル指定・未検出時のサンプル出力案内、字幕翻訳のテスト用 Stub 案内と DeepL / Google Translate の API キー入力を提供。配信系ダイアログにもクレデンシャル案内を追加し、Vimeo の Authenticate を接続。
 > - **16-bit HDR ネイティブパイプライン & 4K HW エクスポート高速化**: `SsotDecodeCache` の 10bit+ ソース向けネイティブ 16-bit RGBA64 デコードプール（`hdr-export16` 11/11 PASS）および `R16G16B16A16_UNORM` 16-bit GPU Grade+FX パイプライン（4K 33.5 ms）を実装。さらに `RenderQueue` のインプレース黒合成 RGBA 直渡し、並列帯域 `sws_scale`（バイト一致 RGBA→NV12/YUV420P）、Media Foundation ハードウェア MFT（`hw_encoding=1`, `NVIDIA H.264 Encoder MFT` / 10-bit `hevc_mf` `P010LE`）により 4K 60f E2E エクスポートを **19.2 s (3.12 fps) → 2.02 s (29.66 fps / 9.49x・実時間 1.01x)** へ高速化（`--bench=export4k`）。
 > - **未解消（外部依存・ライセンス制約）**: クラウド/SNS 配信の外部クレデンシャル必須項目、Dolby Vision RPU（ライセンス対象外）。
 
-> **Scope & denominator caveat (revision note).** The first pass anchored on the **90 selftest-registered engines** plus their flags, which silently SKIPPED older, pre-"selftest-split-campaign" core subsystems that never got a selftest (transitions, undo/redo, color grading, scopes, markers, etc.). Those are added in **§3.1b**. This is a **feature-level** catalog (110 entries); MainWindow.cpp actually has **~251 `addAction` calls**, so many sub-actions of these features are not separately counted. Treat the percentages as a feature-level estimate, not an action-level census — and read them as a **lower bound on "usable"**, since the items most likely to be missing are WIRED core features.
+The catalog counts feature rows, including the 11 core subsystems in §3.1b and 16 test-harness entries. Menu actions, MCP tools, individual FX and transition types are counted separately from the feature catalog.
 
-## 1. TL;DR
+## 1. Summary
 
-Of the **110 catalogued features**, **72 (~65%) are genuinely WIRED and usable today** — reachable from a real menu/dock with a real engine behind them and default-on behaviour. That core covers the meat of an NLE: timeline trim/3-point/ripple editing, media pool, source monitor, proxies, in-process libavcore encode/decode, the live audio mixer + bus routing, track mattes (CPU SSOT), HDR export plumbing, ASC-CDL/EDL/FCPXML/DaVinci/Premiere/PPTX export, motion/planar tracking, mograph/lower-thirds/watermark, exposure aids, command palette, local social/mobile export, a localhost MCP server with **105 tools**, and the AI chat dock with edit recipes, optional timeline context and per-provider model selection — **plus the pre-selftest core (§3.1b): transitions, undo/redo + history dock, the color-grading panel (wheels/curves/LUT), scopes/waveform monitors, markers, title presets, the keyframe animation core, autosave/recovery, and in-process AI upscale/frame-interp/mask/smart-reframe (classical engines, not ML models).** The honest weak spots are three "C-like" buckets — **built but not really usable as shipped**: (1) the **entire GPU/HDR compositing path is DORMANT or GATED** — `gpu-composite-math/parity`, `hdr-composite-math/parity` are selftest-only oracles, `live-matte-resolve` only fires behind the default-OFF `VEDITOR_GPU_COMPOSITE` flag, and the HDR16 path (`hdr-composite-parity`/`composite16`) can **never** run live because the overlay decode pool is hard-coded to RGB888 SDR ("Pool stays SDR for the MVP"); (2) **all cloud/social upload integrations are BLOCKED on external credentials** (YouTube, Vimeo, Instagram, X, Frame.io, cloud-render), while provider-backed LLM detection in `transcript-highlighter` needs a configured provider credential and otherwise uses its offline heuristic; (3) a tail of **MVP-depth features** that are reachable but shallow (Dolby Vision XML-sidecar-only, subtitle-translator stub passthrough, Twitch clipboard-only, whisper stub without external binary, audio loudness/restore simplifications). The remaining DORMANT entries are mostly **selftest harnesses / parity oracles**, not user features — they prove engines work but were never meant to be reachable.
+Of the 110 catalogued entries, 76 are wired for normal use. The editor exposes opt-in ACES color management, D3D11 GPU FX and transitions, GPU compositing with live track mattes, and 16-bit HDR compositing. The status bar provides access to color management and preview settings. The remaining limits include external credentials for cloud services, external Whisper and translation engines, and partial workflows such as Dolby Vision XML sidecars.
 
 ## 2. Tally
 
 | Status | Count | % | Meaning |
 |---|---:|---:|---|
-| **WIRED** | 72 | 65.5% | Reachable + real engine + default-on/usable |
-| **MVP** | 12 | 11.1% | Reachable but shallow / partial / sidecar-only |
-| **BLOCKED** | 7 | 6.5% | Wired but needs external creds/dep to function |
-| **GATED** | 3 | 2.8% | Real, but hidden behind a default-OFF flag |
-| **DORMANT** | 16 | 14.8% | Selftest/oracle only — no UI entry point |
+| **WIRED** | 76 | 69.1% | Reachable and usable through the normal workflow |
+| **MVP** | 7 | 6.4% | Partial implementation or sample output without an external engine |
+| **BLOCKED** | 6 | 5.5% | Requires external credentials or a service endpoint |
+| **GATED** | 5 | 4.5% | Real, exposed in the UI, and off by default |
+| **DORMANT** | 16 | 14.5% | Test harness or reference oracle |
 | **TOTAL** | 110 | 100% | |
-
-_(WIRED = 59 selftest-registered + 11 pre-selftest core subsystems from §3.1b + 2 newly documented MCP/AI integrations. The DORMANT 16 are almost entirely test scaffolding, not user features — excluding them, **72 of 94 real features (77%) are usable**.)_
 
 ## 3. By Status
 
-### 3.1 WIRED (61) — usable today
+### 3.1 WIRED (65) — usable today
 
 | Feature | Cluster | UI entry (file:line) | Flag / default | Note |
 |---|---|---|---|---|
@@ -78,15 +79,15 @@ _(WIRED = 59 selftest-registered + 11 pre-selftest core subsystems from §3.1b +
 | pptx-export | import-export | MainWindow.cpp:2635 (Tools>PowerPoint .pptx) | none / on | OOXML deck from captions + markers. |
 | davinci | import-export | MainWindow.cpp:2610 (Tools>DaVinci Resolve XML) | HAVE_DAVINCI_XML / present | FCP7-compatible XML export. |
 | affinity | import-export | MainWindow.cpp:1452 (File>取り込みハブ) Affinity tab | HAVE_IMPORT_HUB / present | PSD/SVG/PDF/TIFF layer load. |
-| import | import-export | MainWindow.cpp:1452 (File>取り込みハブ) | HAVE_IMPORT_HUB / present | Hub shell; only timeline import ingests (image/mesh/exr stubs). |
+| import | import-export | ファイル > 取り込みハブ | HAVE_IMPORT_HUB | Timeline import and image, mesh and EXR still-frame ingest. |
 | batchexport | import-export | MainWindow.cpp:2744 (Tools, action_batch_export) | HAVE_BATCH_EXPORT / present | Batch export dialog. |
 | textexport | import-export | MainWindow.cpp:1763 (Insert>テキスト書き出し SRT/CSV) | none / on | SRT/CSV overlay export. |
 | caption | import-export | MainWindow.cpp:1756 (Insert>字幕エディタ) | none / on | Caption editor, also fed by Whisper. |
 | broadcast-cc | import-export | MainWindow.cpp:2728 (Tools, action_broadcast_caption) | none / on | CEA-608/708 .scc export. |
 | aihighlight | ai-ml | MainWindow.cpp:2430 (Tools>AI自動ハイライト) | none / on | 3-pass FFmpeg DSP heuristic on worker thread. |
 | auto-clip-gen | ai-ml | MainWindow.cpp:2354 (Tools>ハイライトから自動カット) | none / on | Deterministic clip-range planner, offline. |
-| mcp-server | ai-ml | MainWindow.cpp (ツール>MCP サーバ) | none | Localhost MCP server with **105 tools** for Claude Code and Codex CLI. Supports 32 GPU FX, `analyze_clip_cuts`, `detect_highlights`, `get_storyboard`, `compare_frames` (side-by-side PNG and RGB differences), keyframes, markers and atomic `batch_edit`. WIRED |
-| ai-chat-dock | ai-ml | MainWindow.cpp (表示>AI チャット) | Claude Code or Codex CLI | `AiChatDock` offers four editable Japanese recipes, optional timeline context (on by default), per-provider model selection, new sessions and undo for the last AI edit. WIRED |
+| mcp-server | ai-ml | ツール > MCP サーバ | Local server | **110 tools** for Claude Code and Codex CLI. Includes clip analysis, storyboard, frame comparison, keyframes, markers, atomic batch edits, transition listing and editing, export presets, ducking, and color-pipeline status. |
+| ai-chat-dock | ai-ml | 表示 > AI チャット | Claude Code or Codex CLI | Six editable Japanese recipes, optional timeline context (on by default), per-provider model selection, new sessions, and undo for the most recent AI edit. |
 | social | streaming-social | MainWindow.cpp:1433 (File>SNS向けエクスポート) | none / on | Local platform-preset export. |
 | snspack | streaming-social | MainWindow.cpp:1433 (= social) | none / on | SNS preset pack driving SocialExportDialog. |
 | obs | streaming-social | MainWindow.cpp:1452 (File>取り込みハブ) OBS tab | HAVE_IMPORT_HUB / present | OBS folder scan import. |
@@ -94,10 +95,16 @@ _(WIRED = 59 selftest-registered + 11 pre-selftest core subsystems from §3.1b +
 | youtube-chapter | streaming-social | MainWindow.cpp:2105 (Markers>YouTubeチャプター) | none / on | Chapter text from markers. |
 | libavcore-encode | encode-decode-proxy | (internal) Exporter.cpp:203 / RenderQueue.cpp:529 | none / on | In-process HW>SW encoder chain (audio mux NYI). |
 | libavcore-decode | encode-decode-proxy | (internal) ProxyManager.cpp:148 etc. | none / on | Fully in-process demux+decode, no subprocess. |
+| colormatch | color-hdr | ツール > AI カラーマッチ | HAVE_COLORMATCH | Generates a .cube LUT and can apply it to the selected clip. |
+| multicam | editing-workflow | ファイル > マルチカメラ | none | The multicam dialog can align camera sources by audio cross-correlation. |
+| audiorestore | audio | ツール > 音声リストア | none | In-process decode, de-click/de-hum, overlap-add STFT noise reduction, and atomic WAV output. |
+| loudness | audio | ツール > ラウドネスマスタリング | none | BS.1770-4 measurement, with in-process container decode for file measurement. |
+| blender | import-export | ファイル > 取り込みハブ > Blender | VEDITOR_HAVE_ASSIMP (optional formats) | Native OBJ/glTF, optional Assimp for other formats, and mesh still-frame ingest onto the timeline. |
+| transcript-highlighter | ai-ml | ツール > 文字起こしからハイライト検出 | Optional provider API key | Offline heuristic is available. Anthropic, OpenAI and Gemini modes use configured credentials. |
 
-### 3.1b WIRED — pre-selftest core subsystems (11, added in revision)
+### 3.1b WIRED — core subsystems (11)
 
-These predate the selftest-split campaign, so they have no `--selftest=` entry and were missed by the first pass — but all are real engines reachable from default-on menus/docks. (Spot-verified against the cited lines.)
+These core subsystems are accessible through the editor’s menus and docks.
 
 | Feature | UI entry (file:line) | Engine | Note |
 |---|---|---|---|
@@ -113,27 +120,24 @@ These predate the selftest-split campaign, so they have no `--selftest=` entry a
 | ai-mask | Tools:2531 (action_aimask_dialog) | AIMask.cpp + AIMaskDialog | Built-in mask engine + optional ExternalPlugin engine path. |
 | smart-reframe | Tools:2890 (スマートリフレーム 縦/正方形) | SmartReframe.cpp + AspectReframer | Saliency/motion-weighted auto-reframe to vertical/square; real algorithm, not stub. |
 
-### 3.2 GATED (3) — real, hidden behind a default-OFF flag
+### 3.2 GATED (5) — available as opt-in settings
 
 | Feature | Cluster | UI entry (file:line) | Flag / default | Note |
 |---|---|---|---|---|
-| live-matte-resolve | playback-compositing | matte assign at MainWindow.cpp:2954; resolve at VideoPlayer.cpp:4966 | VEDITOR_GPU_COMPOSITE / **OFF** | Live GPU matte resolver only fires when GPU compositing AND GL enabled; default user gets CPU matte-free fallback. |
-| aces-color | color-hdr | MainWindow.cpp:2710 (Tools>カラーマネジメント ACES) | AcesPipeline.enabled / **false** | Wired in preview+export but bit-identical until enabled in dialog. |
-| VEDITOR_AUDIO_ATEMPO | audio | none (speed-ramp playback only) | VEDITOR_AUDIO_ATEMPO / **OFF** | Per-fragment atempo on speed ramps; invisible without env=1. |
+| live-matte-resolve | playback-compositing | 再生 > GPU合成プレビュー / GPU・HDR16 バッジ | `gpuComposite` / off; `VEDITOR_GPU_COMPOSITE` override | GPU multi-layer preview and live matte resolve require OpenGL. The live CPU fallback omits the GPU matte. |
+| aces-color | color-hdr | ツール > カラーマネジメント (ACES) / ACES ボタン | `AcesPipeline.enabled` / false | Project-level preview and export color management. The status button opens the dialog and shows the enabled accent and color-space details on hover. |
+| VEDITOR_AUDIO_ATEMPO | audio | 速度ランプ > 音声を速度に追従 | Clip `atempoEnabled` / off; env force-on | Per-clip flag applies to speed-ramp audio, including linked audio. The dialog labels the current pitch behavior as ピッチ未補正. |
+| gpu-shader-pipeline | color-hdr / tracking-vfx | ツール > GPU シェーダーパイプライン / GPU・HDR16 バッジ | `gpu/shaderPipelineEnabled` / off; `VEDITOR_GPU_SHADER_PIPE` override | D3D11 RAW, LUT, 59 single-frame FX, and 17 GPU transitions. Unsupported cases use the CPU path. |
+| hdr16-live-composite | playback-compositing / color-hdr | 再生 > HDR 16-bit ライブ合成プレビュー / GPU・HDR16 バッジ | `hdr16LiveComposite` / off; GPU compositing and eligible RGBA64 layers required | V1/V2 RGBA64 decode, live 16-bit composition and immediate setting reload. Per-path environment flags take priority. |
 
-### 3.3 MVP (12) — reachable but shallow
+### 3.3 MVP (7) — reachable but shallow
 
 | Feature | Cluster | UI entry (file:line) | Flag / default | Note |
 |---|---|---|---|---|
 | dolby-vision | color-hdr | MainWindow.cpp:2719 (Tools>Dolby Vision メタデータ) | none / off | XML sidecar only; no RPU/pixel grading (Dolby license out of scope). |
-| colormatch | color-hdr | MainWindow.cpp:2575 (Tools>AI カラーマッチ) | HAVE_COLORMATCH | Exports .cube LUT but no auto-apply; manual re-import. |
 | auto-matte | tracking-vfx | MainWindow.cpp:2762 (Tools>自動背景除去/マッティング) | none / on | Deterministic color-distance matte, no ML model. |
-| multicam | editing-workflow | MainWindow.cpp:1408 (File>マルチカメラ) + 2736 sync | none / on | Base sync aligns all to t=0; dedicated sync path has real audio xcorr. |
-| audiorestore | audio | MainWindow.cpp:2771 (Tools>音声リストア) | none / on | deClick/deHum real; NR is simplified block-RMS gate. |
-| loudness | audio | MainWindow.cpp:2693 (Tools>ラウドネスマスタリング) + dock | none / on | Real BS.1770-4 on samples; file path NaN for general containers. |
-| blender | import-export | MainWindow.cpp:1452 (File>取り込みハブ) Blender tab | VEDITOR_HAVE_ASSIMP | Native OBJ/GLTF parse; FBX/Alembic need optional assimp; ingest is TODO. |
-| subxlat | import-export | MainWindow.cpp:2804 (Tools, action_subtitle_translator) | HAVE_..._DIALOG; VEDITOR_TRANSLATE_KEY | Default Stub provider just prepends `[lang]`; real translation needs API key. |
-| whisper-transcribe | ai-ml | MainWindow.cpp:2338 (Tools>動画を文字起こし) | none / on | Stub canned transcript; real ASR needs external whisper-cli on PATH. |
+| subxlat | import-export | ツール > 字幕翻訳 | `VEDITOR_TRANSLATE_KEY` or dialog API key | Default Stub adds a `[lang]` prefix and identifies the result as a test translation. Google Translate and DeepL provide real translation with a key. Provider choice and optional key saving are supported. |
+| whisper-transcribe | ai-ml | ツール > 動画を文字起こし | External `whisper-cli` | Detects the executable and shows its path. When missing, the dialog explains sample transcription, provides setup guidance, and lets the user specify an executable. |
 | twitch | streaming-social | MainWindow.cpp:2594 (Tools>Twitch 配信設定) | stream key in dialog | Builds rtmp ffmpeg command to clipboard; no live launch. |
 | collab | streaming-social | MainWindow.cpp:2565 (Tools>変更履歴) | HAVE_COLLAB / present | Local history/comments only; no server sync. |
 | ytdlp-downloader | streaming-social | MainWindow.cpp:1368 (File>URL から取り込み) | none / on | QProcess wrapper; degrades if yt-dlp.exe absent. |
@@ -145,7 +149,7 @@ These predate the selftest-split campaign, so they have no `--selftest=` entry a
 | gpu-composite-math | playback-compositing | none | VEDITOR_GPU_COMPOSITE_MATH_SELFTEST | 8-bit blend-math parity oracle. |
 | gpu-composite-parity | playback-compositing | none | VEDITOR_GPU_COMPOSITE_PARITY_SELFTEST | GPU-vs-CPU SSIM/MAE harness (16/16). |
 | hdr-composite-math | playback-compositing | none | VEDITOR_HDR_COMPOSITE_MATH_SELFTEST | 16-bit RGBA64 reference oracle. |
-| hdr-composite-parity | playback-compositing | none | VEDITOR_HDR_COMPOSITE_PARITY_SELFTEST | composite16 has zero live callers; overlay pool forces RGB888 SDR. |
+| hdr-composite-parity | playback-compositing | none | VEDITOR_HDR_COMPOSITE_PARITY_SELFTEST | Standalone parity harness for the 16-bit compositor. Live compositing is listed in §3.2. |
 | parity | playback-compositing | none | VEDITOR_PARITY_SELFTEST | Synthetic framediff MSE sanity gate. |
 | e2e | playback-compositing | none | VEDITOR_E2E_SELFTEST | Headless decode+audio harness; skips if test_assets absent. |
 | exportaudit | import-export | none | VEDITOR_EXPORTAUDIT_SELFTEST | Validates single-path export; CLI-only. |
@@ -159,54 +163,31 @@ These predate the selftest-split campaign, so they have no `--selftest=` entry a
 | pro | encode-decode-proxy | none | VEDITOR_PRO_SELFTEST | Optical-flow effects selftest (misnomer). |
 | proext | encode-decode-proxy | none | VEDITOR_PROEXT_SELFTEST | HDR PQ/HLG transfer-fn math selftest (misnomer). |
 
-### 3.5 BLOCKED (7) — wired but needs external creds/dep
+### 3.5 BLOCKED (6) — wired but needs external creds/dep
 
 | Feature | Cluster | UI entry (file:line) | Blocker | Note |
 |---|---|---|---|---|
-| transcript-highlighter | ai-ml | MainWindow.cpp:2346 (Tools>文字起こしからハイライト検出) | provider API key for provider-backed detection (optional) | Supports `anthropic` / `openai` / `gemini` / `offline`. Without an API key, `detectOffline()` falls back to keyword/exclamation-based heuristics. |
 | youtube | streaming-social | MainWindow.cpp:2547 (Tools>YouTube アップロード) | Google OAuth creds | Real resumable QNAM upload, needs CLIENT_ID/SECRET. |
-| vimeo | streaming-social | MainWindow.cpp:2586 (Tools>Vimeo 直送) | Vimeo creds + in-app auth stub | tus upload real; Authenticate button not wired. |
+| vimeo | streaming-social | ツール > Vimeo 直送 | Vimeo account and API credentials | Authenticate opens the OAuth flow. Upload uses tus. |
 | instagram | streaming-social | MainWindow.cpp:2677 (Tools>Instagram Reels) | Meta IG token + user id | Real 2-step Graph API publish. |
 | xupload | streaming-social | MainWindow.cpp:2669 (Tools>X 動画投稿) | X_BEARER_TOKEN | Real chunked media upload. |
 | frameio | streaming-social | MainWindow.cpp:2602 (Tools>Frame.io コメント取り込み) | Frame.io API token | Real REST asset/comment fetch. |
 | cloudrender | streaming-social | MainWindow.cpp:2660 (Tools>クラウドレンダリング) | endpoint + API key | Generic render-farm REST client. |
 
-## 4. The C-Cluster — "built but not really usable today"
+## 4. Remaining limits
 
-These are the features most analogous to the HDR-3 case: the code exists and may pass selftests, but a real user on a default build cannot benefit.
+- GPU compositing requires an available OpenGL compositor. HDR16 composition additionally requires compatible RGBA64 layers. Mixed SDR/HDR input uses the standard compositing path. The GPU badge reports effective settings. Individual frames can still use a fallback.
+- Cloud and social integrations in §3.5 require external credentials. Subtitle translation needs a DeepL or Google Translate key for real output, and Whisper transcription needs its external engine. Both dialogs explain their sample modes.
+- Dolby Vision remains XML sidecar authoring. RPU muxing and Dolby Vision grading are outside the current implementation. Twitch generates a command for the clipboard.
 
-| Feature | Why unusable today | Hard blocker? |
-|---|---|---|
-| **hdr-composite-parity / composite16** | `composite16()` requires **all** layers be RGBA64-premultiplied, but the live overlay decode pool is hard-coded `AV_PIX_FMT_RGB24` / `Format_RGB888` (VideoPlayer.cpp:5083/5087, "Pool stays SDR for the MVP" :5071). The ≥2-all-RGBA64-layers precondition can **never** be met in playback. `VEDITOR_GPU_HDR` has zero readers in VideoPlayer. | Yes — needs an HDR (RGBA64) overlay-decode pool before it can ever fire. |
-| **gpu-composite-math / -parity, hdr-composite-math** | Pure parity oracles/selftests. They prove the GPU/HDR blend math is correct but are never invoked at runtime — not features. | N/A (intentional test scaffolding). |
-| **live-matte-resolve** | Only runs inside `tryGpuComposeLayers`, which early-returns unless `m_gpuCompositeEnabled` (`VEDITOR_GPU_COMPOSITE`, default **false**) AND GL is present AND a matte exists. Default users get the CPU matte-free fallback. | No — flip-a-flag away, but GPU compositing parity must be trusted first. |
-| **aces-color** | Fully wired into preview + export, but `AcesPipeline.enabled` defaults **false**, so output is bit-identical until the user opts in via the dialog. | No — a real, working feature merely hidden by a default. |
-| **youtube / vimeo / instagram / xupload / frameio / cloudrender** | All real network clients, all blocked on user-supplied OAuth/API creds (vimeo additionally has an unwired in-app Authenticate button). | Yes — external accounts/creds. |
-| **dolby-vision** | Authors a sidecar DV XML only; no RPU mux / pixel grading (requires Dolby license). | Yes — license/tooling dep (dovi_tool external). |
-| **subxlat / whisper-transcribe** | Default to offline stubs (passthrough `[lang]` prefix / canned transcript). Real behaviour needs an API key (translate) or external `whisper-cli` binary (ASR). | Partial — degrade gracefully but useless until external dep present. |
+## 5. Regression coverage
 
-## 5. Recommendations (ROI-ordered)
-
-### (a) ENABLE — flip a default / tiny wiring (highest ROI)
-1. **SURFACE aces-color (discoverability, not enable).** It's fully wired in preview AND export and bit-identical when off. Lowest-risk win: keep it default-off but add a visible toggle/indicator in the UI so users discover it (the engine is already trustworthy). *(ROI: high, risk: ~0. NB: this is a discoverability fix — leave the default off.)*
-2. **live-matte-resolve / GPU compositing (`VEDITOR_GPU_COMPOSITE`).** Parity is proven (16/16 SSIM ≥0.98). Promote the flag from env-only to a Preferences toggle (still default-off), so power users get GPU matte preview without env hacking. *(ROI: high, risk: low — parity already gated.)*
-3. **VEDITOR_AUDIO_ATEMPO** — expose as a checkbox on speed-ramp clips; the implementation is complete, only discoverability is missing. *(ROI: medium, risk: low.)*
-
-### (b) POLISH — MVP → full
-4. **whisper-transcribe & subxlat** — bundle/auto-detect `whisper-cli` and add a clear "external engine required" affordance + key entry; today they silently degrade to stubs that look like bugs. *(ROI: high — these read as broken.)*
-5. **loudness** — wire container decode (reuse libavcore-decode) so the file-path overload stops returning NaN for non-PCM. The hard part (BS.1770-4) is done. *(ROI: medium.)*
-6. **import (image/mesh/exr legs)** and **blender ingest** — finish the TODO ingest handlers (currently qInfo-only) so successful loads actually land on the timeline. *(ROI: medium.)*
-7. **audiorestore NR** — upgrade the simplified block-RMS gate to overlap-add spectral subtraction (FFT infra already exists in SpectralEngine). *(ROI: low-medium.)*
-8. **multicam** — route the base dialog through the existing real `MultiCamSync` audio xcorr instead of "align all to t=0". *(ROI: medium — engine already exists.)*
-
-### (c) UNBLOCK — needs external dep (defer / document)
-9. **youtube / vimeo / instagram / xupload / frameio / cloudrender** — leave BLOCKED; add a one-line "set VEDITOR_*_* / sign in" hint in each dialog. Finish vimeo's unwired Authenticate button (small) so it matches the others. *(Defer; these are correct-by-design pending user creds.)*
-10. **dolby-vision** — keep as XML-sidecar MVP; document the dovi_tool external step. Full RPU is license-gated, do not invest. *(Defer.)*
-
-### (d) CUT / keep-as-engine (don't ship as features)
-12. **hdr-composite-parity / composite16 + gpu/hdr-composite-math/parity** — these are **correct as test oracles**. Either (i) build the RGBA64 overlay pool so `composite16` can actually run, or (ii) explicitly label the whole HDR-GPU compositing path as "reference/selftest only" and stop tracking it as a user feature. Do **not** advertise HDR GPU compositing until the SDR overlay-pool ceiling is lifted. *(Decisive: it cannot work today.)*
-13. **parity / e2e / exportaudit / oauth-*-e2e / platform-mock-e2e / cred-* / hwperf / pro / proext** — all legitimate selftest/CI scaffolding. Keep them, but they should **not** appear in any user-facing feature count. They inflate the catalog without being features.
-
----
-
-_Bottom line: of the **real** (non-test) features, **~77% (72/94) are genuinely usable today**, and the WIRED core — timeline edit/trim/transitions, undo/redo, mixer + bus, color grading (wheels/curves/LUT), scopes, markers, keyframe animation, autosave, tracking, proxies, in-process codec, the MCP server, the AI chat dock, and the full export-format set — is real, not faked. The NLE is **NOT broadly "C-like."** The honest gaps are concentrated and explainable in three buckets: (1) the not-yet-live GPU/HDR compositing path (blocked by the SDR overlay-pool ceiling), (2) credential-blocked cloud uploads and provider-backed AI modes, and (3) a short tail of stub-defaulting external-dep features (whisper, subtitle-translate, Dolby Vision sidecar). Caveat: this is a feature-level estimate over 110 catalogued features; the action-level surface (~251 menu actions) is larger, and the uncounted remainder skews WIRED — so 77% is a floor, not a ceiling._
+| Selftest | Coverage |
+|---|---|
+| `gpu-chain-parity` | 41 gates covering GPU FX/transition parity, fused chains, RGBA64 precision, and Phase 11/12 timing. |
+| `gpu-fallback-robustness` | Compute fallback, including the FP64 capability guard. |
+| `wave81-gpu-settings-toggle` | Shared GPU menu actions, effective GPU/HDR16 badge, ACES dialog accept/cancel and accent, setting overrides, and live V1/V2 RGBA64 composition. |
+| `aces-color` | ACES color-space conversions and pipeline behavior. |
+| `atempo-resolve` | Per-clip audio atempo and environment override. |
+| `whisper-guide` / `subxlat` | Whisper CLI resolution, translation preferences, offline Stub behavior, and provider/API-key guidance. |
+| `mcp` | Tool registry and edit behavior, including Phase 3 transitions, presets, ducking and color-pipeline status. |

@@ -55,6 +55,8 @@ private:
     QMetaObject::Connection m_exportCompletedConnection;
     QString m_activeWriteTool;
     QString m_pendingBatchTool;
+    void registerCatalogAndPipelineReads();
+    void registerDuckingWrite();
     void registerAnimationReads();
     void registerAnimationWrites();
     // MCP の export_video ジョブは McpEditorTools の存続中、最終スナップショットを

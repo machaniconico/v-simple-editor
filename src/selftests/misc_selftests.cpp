@@ -21,6 +21,7 @@
 #endif
 #if __has_include("SubtitleTranslator.h")
 #include "SubtitleTranslator.h"
+#include "SubtitleTranslatorDialog.h"
 #define HAVE_SUBTITLE_TRANSLATOR 1
 #endif
 #if __has_include("LowerThirdTemplates.h")
@@ -60,6 +61,9 @@
 #include "TextOverlayBake.h"
 
 #include <QApplication>
+#include <QComboBox>
+#include <QLabel>
+#include <QLineEdit>
 #include <QByteArrayView>
 #include <QColor>
 #include <QDebug>
@@ -624,6 +628,41 @@ int runSubXlatSelftest()
         if (!requireSelftest(captured.clipAt(0).text.startsWith(QStringLiteral("[ja]")),
                              QStringLiteral("SUBXLAT: clip text should start with \"[ja]\""),
                              &error))
+            return 1;
+    }
+    {
+        SubtitleTranslatorDialog dialog;
+        auto *provider = dialog.findChild<QComboBox *>(QStringLiteral("SubtitleTranslationProvider"));
+        auto *key = dialog.findChild<QLineEdit *>(QStringLiteral("SubtitleTranslationApiKey"));
+        auto *notice = dialog.findChild<QLabel *>(QStringLiteral("SubtitleTranslationApiNotice"));
+        if (!requireSelftest(provider && key && notice,
+                             QStringLiteral("SUBXLAT: provider, key and notice widgets exist"), &error))
+            return 1;
+        const auto selectProvider = [provider](subxlat::Provider value) {
+            provider->setCurrentIndex(provider->findData(static_cast<int>(value)));
+        };
+        key->clear();
+        selectProvider(subxlat::Provider::Stub);
+        const QString stubNotice = notice->text();
+        if (!requireSelftest(!notice->isHidden() && !key->isEnabled()
+                             && stubNotice.contains(QStringLiteral("テスト用ダミー翻訳"))
+                             && stubNotice.contains(QStringLiteral("DeepL"))
+                             && stubNotice.contains(QStringLiteral("Google Translate"))
+                             && stubNotice.contains(QStringLiteral("API キー")),
+                             QStringLiteral("SUBXLAT: Stub explains how to use real translation"), &error))
+            return 1;
+        selectProvider(subxlat::Provider::DeepL);
+        if (!requireSelftest(!notice->isHidden() && key->isEnabled()
+                             && notice->text().contains(QStringLiteral("未設定")),
+                             QStringLiteral("SUBXLAT: real provider warns about a missing key"), &error))
+            return 1;
+        key->setText(QStringLiteral("selftest-key"));
+        if (!requireSelftest(notice->isHidden(),
+                             QStringLiteral("SUBXLAT: entering a key hides the warning"), &error))
+            return 1;
+        selectProvider(subxlat::Provider::Stub);
+        if (!requireSelftest(!notice->isHidden() && notice->text() == stubNotice && !key->isEnabled(),
+                             QStringLiteral("SUBXLAT: Stub remains explained with a saved key"), &error))
             return 1;
     }
 #endif
