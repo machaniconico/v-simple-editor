@@ -82,6 +82,12 @@ add_executable(${PROJECT_NAME} ${APP_EXECUTABLE_TYPE}
     src/mcp/McpConnectionInfoDialog.h
     src/mcp/McpConnectionInfoDialog.cpp
     src/AiChatDock.h
+    src/ai/AiEditPresets.h
+    src/ai/AiEditPresets.cpp
+    src/ai/AssetSearchService.h
+    src/ai/AssetSearchService.cpp
+    src/ai/AssetSearchSettingsDialog.h
+    src/ai/AssetSearchSettingsDialog.cpp
     src/AiChatDock.cpp
 
     # PRD-SPLIT-MAIN-1: selftest registry (table + dispatch helpers).

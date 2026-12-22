@@ -1,9 +1,14 @@
 #include "AiChatDock.h"
+#include "ai/AssetSearchService.h"
+#include "ai/AssetSearchSettingsDialog.h"
 
 #include "MainWindow.h"
 #include "UndoManager.h"
 #include "mcp/McpHttpServer.h"
 
+#include <QApplication>
+#include <QButtonGroup>
+#include <QStackedWidget>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QCoreApplication>
@@ -45,6 +50,15 @@ bool containsUnsafeShellCharacter(const QString& value)
         || value.contains(QLatin1Char('\n'));
 }
 
+// Reserve vertical space only for the active mode and its follow-up controls.
+class EditModeStack final : public QStackedWidget
+{
+public:
+    using QStackedWidget::QStackedWidget;
+    QSize sizeHint() const override { return currentWidget() ? currentWidget()->sizeHint() : QSize(); }
+    QSize minimumSizeHint() const override { return currentWidget() ? currentWidget()->minimumSizeHint() : QSize(); }
+};
+
 } // namespace
 
 AiChatDock::AiChatDock(MainWindow *mainWindow, mcp::McpHttpServer *server,
@@ -77,6 +91,7 @@ AiChatDock::AiChatDock(MainWindow *mainWindow, mcp::McpHttpServer *server,
     layout->addLayout(session);
     connect(m_newSessionButton, &QPushButton::clicked, this, [this] {
         m_sessionId.clear();
+        setFollowUps(false, false);
         m_model.clear();
         m_log->clear();
         resetAiUndo();
@@ -86,6 +101,7 @@ AiChatDock::AiChatDock(MainWindow *mainWindow, mcp::McpHttpServer *server,
     if (auto *tl = editorTimeline()) {
         connect(tl->undoManager(), &UndoManager::historyChanged, this, [this] {
             if (m_afterTurnId) resetAiUndo();
+            if (m_modeStack) setFollowUps(false, false);
         });
     }
     connect(m_undoAiButton, &QPushButton::clicked, this, [this] {
@@ -101,47 +117,51 @@ AiChatDock::AiChatDock(MainWindow *mainWindow, mcp::McpHttpServer *server,
     m_log->setObjectName(QStringLiteral("AiChatLog"));
     layout->addWidget(m_log, 1);
 
-    auto *recipes = new QHBoxLayout();
-    recipes->setSpacing(6);
-    m_recipeCombo = new QComboBox(content);
-    m_recipeCombo->setObjectName("AiChatRecipeCombo");
-    m_recipeCombo->setAccessibleName(QStringLiteral("編集レシピ"));
-    m_recipeCombo->setToolTip(QStringLiteral("編集の目的に合うレシピを選びます。"));
-    for (const auto &recipe : editRecipes())
-        m_recipeCombo->addItem(recipe.name);
-    m_applyRecipeButton = new QPushButton(QStringLiteral("レシピを適用"), content);
-    m_applyRecipeButton->setObjectName("AiChatApplyRecipeButton");
-    m_applyRecipeButton->setToolTip(QStringLiteral("入力欄をレシピの指示文に置き換えます。送信前に編集できます。"));
-    connect(m_applyRecipeButton, &QPushButton::clicked, this, [this] {
-        applyRecipe(m_recipeCombo->currentIndex());
-    });
-    m_recipeCombo->hide();
-    m_applyRecipeButton->hide();
-    recipes->addWidget(m_recipeCombo, 1);
-    recipes->addWidget(m_applyRecipeButton);
-    layout->addLayout(recipes);
+    setupEditModes(layout);
 
-    auto *grid = new QGridLayout();
-    grid->setSpacing(6);
-    for (int i = 0; i < editRecipes().size(); ++i) {
-        const auto &recipe = editRecipes().at(i);
-        auto *button = new QPushButton(recipe.name, content);
-        button->setObjectName(QStringLiteral("AiChatRecipeButton%1").arg(i));
-        button->setToolTip(recipe.prompt);
-        button->setMinimumHeight(button->fontMetrics().height() + 12);
-        button->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
-        connect(button, &QPushButton::clicked, this, [this, i] {
-            m_recipeCombo->setCurrentIndex(i);
-            applyRecipe(i);
-        });
-        m_recipeButtons.append(button);
-        grid->addWidget(button, i / 2, i % 2);
-    }
-    layout->addLayout(grid);
+    auto *assets = new QHBoxLayout;
+    assets->setSpacing(6);
+    m_localAssets = new QCheckBox("PC内素材", content);
+    m_localAssets->setObjectName("AiChatLocalAssetsCheck");
+    m_externalAssets = new QCheckBox("外部素材", content);
+    m_externalAssets->setObjectName("AiChatExternalAssetsCheck");
+    m_assetSettings = new QPushButton("素材設定…", content);
+    m_assetSettings->setObjectName("AiChatAssetSettingsButton");
+    assets->addWidget(m_localAssets);
+    assets->addWidget(m_externalAssets);
+    assets->addStretch();
+    assets->addWidget(m_assetSettings);
+    layout->addLayout(assets);
+    const auto reloadAssets = [this] {
+        const auto settings = asset_search::AssetSearchSettings::load();
+        const QSignalBlocker local(m_localAssets), external(m_externalAssets);
+        m_localAssets->setChecked(settings.enableLocalSearch);
+        m_externalAssets->setChecked(settings.enableExternalSearch);
+        m_externalAssets->setToolTip(settings.allowAutoDownload
+            ? "外部検索時は確認なしでダウンロードできます" : "ダウンロードには承認が必要です");
+    };
+    reloadAssets();
+    connect(m_localAssets, &QCheckBox::toggled, this, [](bool on) {
+        QSettings("VSimpleEditor", "Preferences").setValue("assetSearch/enableLocalSearch", on);
+    });
+    connect(m_externalAssets, &QCheckBox::toggled, this, [](bool on) {
+        QSettings("VSimpleEditor", "Preferences").setValue("assetSearch/enableExternalSearch", on);
+    });
+    connect(m_assetSettings, &QPushButton::clicked, this, [this, reloadAssets] {
+        AssetSearchSettingsDialog dialog(this);
+        if (dialog.exec() == QDialog::Accepted) reloadAssets();
+    });
 
     m_input = new QPlainTextEdit(content);
     m_input->setObjectName(QStringLiteral("AiChatInput"));
-    m_input->setPlaceholderText(QStringLiteral("編集の指示を入力…"));
+    m_input->setAccessibleName("編集の指示");
+    m_input->setTabChangesFocus(true);
+    const auto updateHint = [this] {
+        m_input->setPlaceholderText(editMode() == ai_edit::EditMode::Creative
+            ? "追加の希望（空欄でも実行できます）" : "編集の指示を入力…");
+    };
+    connect(m_modeStack, &QStackedWidget::currentChanged, this, updateHint);
+    updateHint();
     m_input->setFixedHeight(72);
     m_input->installEventFilter(this);
     layout->addWidget(m_input);
@@ -164,6 +184,13 @@ AiChatDock::AiChatDock(MainWindow *mainWindow, mcp::McpHttpServer *server,
     });
     buttons->addWidget(m_attachContextCheck);
     buttons->addStretch(1);
+    setTabOrder(m_preciseButton, m_creativeButton);
+    setTabOrder(m_creativeButton, m_recipeCombo);
+    setTabOrder(m_recipeCombo, m_applyRecipeButton);
+    setTabOrder(m_planFirst, m_executePlan);
+    setTabOrder(m_intensity, m_scope);
+    setTabOrder(m_scope, m_visualCheck);
+    setTabOrder(m_refinements.last(), m_input);
     setTabOrder(m_input, m_attachContextCheck);
     setTabOrder(m_attachContextCheck, m_sendButton);
     buttons->addWidget(m_sendButton);
@@ -213,6 +240,7 @@ AiChatDock::AiChatDock(MainWindow *mainWindow, mcp::McpHttpServer *server,
             m_provider = next;
             reloadModels();
             m_sessionId.clear();
+            setFollowUps(false, false);
             m_model.clear();
         }
         QSettings settings(QStringLiteral("VSimpleEditor"), QStringLiteral("Preferences"));
@@ -272,6 +300,214 @@ AiChatDock::AiChatDock(MainWindow *mainWindow, mcp::McpHttpServer *server,
     // Console の従量課金に落ちるため、起動時に childEnvironment() を適用する。
 }
 
+ai_edit::EditMode AiChatDock::editMode() const
+{
+    return m_modeStack->currentIndex() == 1 ? ai_edit::EditMode::Creative : ai_edit::EditMode::Precise;
+}
+
+void AiChatDock::setupEditModes(QVBoxLayout *outer)
+{
+    QSettings prefs("VSimpleEditor", "Preferences");
+    auto *host = outer->parentWidget();
+    auto *modes = new QButtonGroup(this);
+    auto *row = new QHBoxLayout;
+    m_preciseButton = new QPushButton("精密", host);
+    m_creativeButton = new QPushButton("おまかせ", host);
+    m_preciseButton->setObjectName("AiChatModePreciseButton");
+    m_creativeButton->setObjectName("AiChatModeCreativeButton");
+    for (auto *button : {m_preciseButton, m_creativeButton}) {
+        button->setAccessibleName(button->text() + "モード");
+        button->setCheckable(true);
+        modes->addButton(button);
+        row->addWidget(button);
+    }
+    outer->addLayout(row);
+    m_modeStack = new EditModeStack(host);
+    m_modeStack->setObjectName("AiChatModeStack");
+    outer->addWidget(m_modeStack);
+    const auto page = [this] {
+        auto *widget = new QWidget(m_modeStack);
+        auto *box = new QVBoxLayout(widget);
+        box->setContentsMargins(0, 0, 0, 0);
+        box->setSpacing(4);
+        m_modeStack->addWidget(widget);
+        return box;
+    };
+    auto *layout = page();
+    auto *content = layout->parentWidget();
+    auto *recipes = new QHBoxLayout();
+    recipes->setSpacing(6);
+    m_recipeCombo = new QComboBox(content);
+    m_recipeCombo->setObjectName("AiChatRecipeCombo");
+    m_recipeCombo->setAccessibleName(QStringLiteral("編集レシピ"));
+    m_recipeCombo->setToolTip(QStringLiteral("編集の目的に合うレシピを選びます。"));
+    for (const auto &recipe : editRecipes())
+        m_recipeCombo->addItem(recipe.name);
+    m_applyRecipeButton = new QPushButton(QStringLiteral("レシピを適用"), content);
+    m_applyRecipeButton->setObjectName("AiChatApplyRecipeButton");
+    m_applyRecipeButton->setToolTip(QStringLiteral("入力欄をレシピの指示文に置き換えます。送信前に編集できます。"));
+    connect(m_applyRecipeButton, &QPushButton::clicked, this, [this] {
+        applyRecipe(m_recipeCombo->currentIndex());
+    });
+    m_recipeCombo->hide();
+    m_applyRecipeButton->hide();
+    recipes->addWidget(m_recipeCombo, 1);
+    recipes->addWidget(m_applyRecipeButton);
+    layout->addLayout(recipes);
+
+    auto *grid = new QGridLayout();
+    grid->setSpacing(6);
+    for (int i = 0; i < editRecipes().size(); ++i) {
+        const auto &recipe = editRecipes().at(i);
+        auto *button = new QPushButton(recipe.name, content);
+        button->setObjectName(QStringLiteral("AiChatRecipeButton%1").arg(i));
+        button->setToolTip(recipe.prompt);
+        button->setMinimumHeight(button->fontMetrics().height() + 12);
+        button->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        connect(button, &QPushButton::clicked, this, [this, i] {
+            m_recipeCombo->setCurrentIndex(i);
+            applyRecipe(i);
+        });
+        m_recipeButtons.append(button);
+        grid->addWidget(button, i / 2, i % 2);
+    }
+    layout->addLayout(grid);
+
+    auto *plan = new QHBoxLayout;
+    m_planFirst = new QCheckBox("計画を先に確認", content);
+    m_planFirst->setObjectName("AiChatPlanFirstCheck");
+    m_planFirst->setAccessibleName(m_planFirst->text());
+    m_planFirst->setChecked(prefs.value("aiChatPlanFirst", false).toBool());
+    connect(m_planFirst, &QCheckBox::toggled, this, [this](bool on) {
+        QSettings("VSimpleEditor", "Preferences").setValue("aiChatPlanFirst", on);
+        setFollowUps(false, false);
+    });
+    m_executePlan = new QPushButton("この計画を実行", content);
+    m_executePlan->setObjectName("AiChatExecutePlanButton");
+    m_executePlan->setAccessibleName(m_executePlan->text());
+    connect(m_executePlan, &QPushButton::clicked, this, [this] {
+        if (m_hasPendingPlan) submitPrompt(ai_edit::executeApprovedPlanPrompt(), true);
+    });
+    plan->addWidget(m_planFirst);
+    plan->addWidget(m_executePlan);
+    layout->addLayout(plan);
+
+    auto *creative = page();
+    auto *panel = creative->parentWidget();
+    m_styleCombo = new QComboBox(panel);
+    m_styleCombo->setObjectName("AiChatStyleCombo");
+    m_styleCombo->setAccessibleName("編集スタイル");
+    creative->addWidget(m_styleCombo);
+    auto *styles = new QButtonGroup(panel);
+    auto *styleGrid = new QGridLayout;
+    styleGrid->setSpacing(4);
+    creative->addLayout(styleGrid);
+    for (const auto &preset : ai_edit::editStylePresets()) {
+        const int i = m_styleCombo->count();
+        m_styleCombo->addItem(preset.name, preset.id);
+        m_styleCombo->setItemData(i, preset.tagline, Qt::ToolTipRole);
+        auto *button = new QPushButton(preset.name, panel);
+        button->setObjectName(QStringLiteral("AiChatStyleButton%1").arg(i));
+        button->setAccessibleName(preset.name);
+        button->setToolTip(preset.tagline);
+        button->setCheckable(true);
+        button->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+        styles->addButton(button);
+        m_styleButtons.append(button);
+        styleGrid->addWidget(button, i / 4, i % 4);
+        connect(button, &QPushButton::clicked, this, [this, i] { m_styleCombo->setCurrentIndex(i); });
+    }
+    auto *desc = new QLabel(panel);
+    desc->setObjectName("AiChatStyleDescLabel");
+    desc->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    creative->addWidget(desc);
+    const auto showStyle = [this, desc](int index) {
+        m_styleButtons.at(index)->setChecked(true);
+        desc->setText(m_styleCombo->itemData(index, Qt::ToolTipRole).toString());
+        desc->setToolTip(desc->text());
+        m_styleCombo->setToolTip(desc->text());
+    };
+    m_styleCombo->setCurrentIndex(qMax(0, m_styleCombo->findData(prefs.value("aiChatStyleId"))));
+    showStyle(m_styleCombo->currentIndex());
+    connect(m_styleCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this, showStyle](int i) {
+        if (i < 0) return;
+        showStyle(i);
+        QSettings("VSimpleEditor", "Preferences").setValue("aiChatStyleId", m_styleCombo->currentData());
+        setFollowUps(false, false);
+    });
+
+    auto *adjust = new QHBoxLayout;
+    adjust->setSpacing(4);
+    const auto combo = [&](const QString &key, const QString &label, const QStringList &items, int initial) {
+        auto *box = new QComboBox(panel);
+        box->setObjectName("AiChat" + key + "Combo");
+        box->setAccessibleName(label);
+        box->setToolTip(label);
+        box->addItems(items);
+        const QString setting = "aiChat" + key;
+        const int saved = prefs.value(setting, initial).toInt();
+        box->setCurrentIndex(saved >= 0 && saved < box->count() ? saved : initial);
+        connect(box, qOverload<int>(&QComboBox::currentIndexChanged), this, [this, setting](int i) {
+            QSettings("VSimpleEditor", "Preferences").setValue(setting, i);
+            setFollowUps(false, false);
+        });
+        adjust->addWidget(box);
+        return box;
+    };
+    m_intensity = combo("Intensity", "強さ", {"控えめ", "標準", "しっかり"}, 1);
+    m_scope = combo("Scope", "対象範囲", {"タイムライン全体", "選択クリップのみ"}, 0);
+    m_visualCheck = new QCheckBox("視覚確認", panel);
+    m_visualCheck->setObjectName("AiChatVisualCheckBox");
+    m_visualCheck->setAccessibleName("仕上げ視覚チェック");
+    m_visualCheck->setToolTip("仕上がりを画像で確認し、必要なら微調整します。");
+    m_visualCheck->setChecked(prefs.value("aiChatVisualCheck", true).toBool());
+    connect(m_visualCheck, &QCheckBox::toggled, this, [](bool on) {
+        QSettings("VSimpleEditor", "Preferences").setValue("aiChatVisualCheck", on);
+    });
+    adjust->addWidget(m_visualCheck);
+    creative->addLayout(adjust);
+    auto *refine = new QGridLayout;
+    refine->setSpacing(4);
+    refine->setColumnStretch(0, 1);
+    refine->setColumnStretch(1, 1);
+    for (const auto &item : ai_edit::quickRefinements()) {
+        const int i = m_refinements.size();
+        auto *button = new QPushButton(item.label, panel);
+        button->setObjectName(QStringLiteral("AiChatRefineButton%1").arg(i));
+        button->setAccessibleName(item.label);
+        button->setToolTip(item.prompt);
+        connect(button, &QPushButton::clicked, this, [this, item] {
+            if (m_hasCreativeTurn) submitPrompt(item.prompt, false, true);
+        });
+        button->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        refine->addWidget(button, i / 2, i % 2);
+        m_refinements.append(button);
+    }
+    creative->addLayout(refine);
+    const bool savedCreative = prefs.value("aiChatEditMode").toString() == "creative";
+    (savedCreative ? m_creativeButton : m_preciseButton)->setChecked(true);
+    m_modeStack->setCurrentIndex(savedCreative ? 1 : 0);
+    setFollowUps(false, false);
+    connect(m_creativeButton, &QPushButton::toggled, this, [this](bool on) {
+        m_modeStack->setCurrentIndex(on ? 1 : 0);
+        QSettings("VSimpleEditor", "Preferences").setValue("aiChatEditMode", on ? "creative" : "precise");
+        setFollowUps(false, false);
+    });
+}
+
+void AiChatDock::setFollowUps(bool plan, bool refine)
+{
+    m_hasPendingPlan = plan;
+    m_hasCreativeTurn = refine;
+    m_executePlan->setEnabled(plan);
+    m_executePlan->setVisible(plan);
+    for (auto *button : m_refinements) {
+        button->setEnabled(refine);
+        button->setVisible(refine);
+    }
+    m_modeStack->updateGeometry();
+}
+
 Timeline *AiChatDock::editorTimeline() const
 {
     return m_mainWindow ? m_mainWindow->findChild<Timeline *>("mainTimeline") : nullptr;
@@ -303,6 +539,40 @@ QString AiChatDock::buildContextHeader(const Timeline *timeline)
         .arg(video, audio, selection.isEmpty() ? QStringLiteral("none") : selection.join(", "));
 }
 
+QString AiChatDock::buildDetailedContextHeader(const Timeline *timeline, ai_edit::EditMode mode)
+{
+    if (!timeline) return {};
+    QStringList selected, locked, muted;
+    const auto collect = [&](const QString &kind, const QVector<TimelineTrack *> &tracks) {
+        for (int i = 0; i < tracks.size(); ++i) {
+            const auto *track = tracks.at(i);
+            if (!track) continue;
+            const auto name = kind + " trackIndex=" + QString::number(i);
+            if (track->isLocked()) locked << name;
+            if (track->isMuted()) muted << name;
+            for (int index : track->selectedClips())
+                if (index >= 0 && index < track->clipCount())
+                    selected << name + QStringLiteral(" clipIndex=%1 (%2s)").arg(index)
+                        .arg(track->clips().at(index).effectiveDuration(), 0, 'f', 3);
+        }
+    };
+    collect("video", timeline->videoTracks());
+    collect("audio", timeline->audioTracks());
+    const auto &markers = timeline->markers();
+    QJsonArray sample;
+    for (int i = 0; i < 10 && i < markers.size(); ++i) {
+        const auto &marker = markers.at(i);
+        sample.append(QJsonObject{{"timeSec", marker.timelineUs / 1000000.0}, {"label", marker.label}});
+    }
+    return buildContextHeader(timeline)
+        + QStringLiteral("\n素材ツール: get_asset_search_settings search_media_pool list_vfx_footage list_motion_templates "
+                         "search_local_assets preview_local_asset search_external_assets download_external_asset")
+        + QStringLiteral("\n[Editor details] mode=%1\nselectedAll=%2\nlocked=%3\nmuted=%4\nmarkers=%5 ")
+              .arg(mode == ai_edit::EditMode::Creative ? "creative" : "precise")
+              .arg(selected.join(", "), locked.join(", "), muted.join(", ")).arg(markers.size())
+        + QString::fromUtf8(QJsonDocument(sample).toJson(QJsonDocument::Compact));
+}
+
 QString AiChatDock::composePromptWithContext(const QString &userPrompt, const QString &contextHeader)
 {
     return contextHeader.trimmed().isEmpty() ? userPrompt : contextHeader.trimmed() + "\n\n" + userPrompt;
@@ -318,10 +588,31 @@ void AiChatDock::resizeEvent(QResizeEvent *event)
         widest = qMax(widest, button->sizeHint().width());
     const bool compact = event->size().height() < 28 * fontMetrics().height()
         || event->size().width() < 2 * widest + 24;
+    const bool recipeFocus = m_recipeCombo->hasFocus() || m_applyRecipeButton->hasFocus()
+        || m_recipeButtons.contains(qobject_cast<QPushButton *>(QApplication::focusWidget()));
+    const bool styleFocus = m_styleCombo->hasFocus()
+        || m_styleButtons.contains(qobject_cast<QPushButton *>(QApplication::focusWidget()));
+    int styleWidth = 0;
+    for (auto *button : m_styleButtons) styleWidth = qMax(styleWidth, button->sizeHint().width());
+    const bool small = event->size().height() < 30 * fontMetrics().height()
+        || event->size().width() < 4 * styleWidth + 32;
+    const bool changeStyleFocus = styleFocus && small == m_styleCombo->isHidden();
+    m_styleCombo->setVisible(small);
+    for (auto *button : m_styleButtons) button->setVisible(!small);
+    if (changeStyleFocus && m_styleCombo->currentIndex() >= 0) {
+        if (small) m_styleCombo->setFocus();
+        else m_styleButtons.at(m_styleCombo->currentIndex())->setFocus();
+    }
+    const bool recipeChanged = compact == m_recipeCombo->isHidden();
     m_recipeCombo->setVisible(compact);
     m_applyRecipeButton->setVisible(compact);
     for (auto *button : m_recipeButtons)
         button->setVisible(!compact);
+    if (recipeChanged && recipeFocus && m_recipeCombo->currentIndex() >= 0) {
+        if (compact) m_recipeCombo->setFocus();
+        else m_recipeButtons.at(m_recipeCombo->currentIndex())->setFocus();
+    }
+    m_modeStack->updateGeometry();
 }
 
 const QList<AiChatDock::EditRecipe>& AiChatDock::editRecipes()
@@ -366,10 +657,16 @@ void AiChatDock::reloadModels()
 
 void AiChatDock::setTurnControlsEnabled(bool enabled)
 {
+    m_preciseButton->setEnabled(enabled);
+    m_creativeButton->setEnabled(enabled);
+    m_modeStack->setEnabled(enabled);
     m_newSessionButton->setEnabled(enabled);
     m_recipeCombo->setEnabled(enabled);
     m_applyRecipeButton->setEnabled(enabled);
     for (auto *button : m_recipeButtons) button->setEnabled(enabled);
+    m_localAssets->setEnabled(enabled);
+    m_externalAssets->setEnabled(enabled);
+    m_assetSettings->setEnabled(enabled);
     m_attachContextCheck->setEnabled(enabled);
     m_providerCombo->setEnabled(enabled);
     m_modelCombo->setEnabled(enabled);
@@ -384,8 +681,11 @@ void AiChatDock::resetAiUndo()
     m_undoAiButton->setText(QStringLiteral("AI編集を戻す"));
 }
 
-void AiChatDock::beginAiTurn()
+void AiChatDock::beginAiTurn(bool followUp)
 {
+    m_retryPendingPlan = followUp && m_hasPendingPlan;
+    m_retryCreativeTurn = followUp && m_hasCreativeTurn;
+    setFollowUps(false, false);
     resetAiUndo();
     setTurnControlsEnabled(false);
     if (auto *tl = editorTimeline())
@@ -395,15 +695,44 @@ void AiChatDock::beginAiTurn()
 void AiChatDock::finishAiTurn()
 {
     setTurnControlsEnabled(true);
-    auto *tl = editorTimeline();
-    if (!tl || !m_beforeTurnId) return;
-    auto *history = tl->undoManager();
-    const int before = history->indexOfId(m_beforeTurnId);
-    if (before < 0 || before >= history->currentIndex()) return;
-    m_afterTurnId = history->currentId();
-    m_turnSteps = history->currentIndex() - before;
-    m_undoAiButton->setText(QStringLiteral("AI編集を戻す (%1)").arg(m_turnSteps));
-    m_undoAiButton->setEnabled(true);
+    if (auto *tl = editorTimeline(); tl && m_beforeTurnId) {
+        auto *history = tl->undoManager();
+        const int before = history->indexOfId(m_beforeTurnId);
+        if (before >= 0 && before < history->currentIndex()) {
+            m_afterTurnId = history->currentId();
+            m_turnSteps = history->currentIndex() - before;
+            m_undoAiButton->setText(QStringLiteral("AI編集を戻す (%1)").arg(m_turnSteps));
+            m_undoAiButton->setEnabled(true);
+        }
+    }
+
+    const bool sessionValid = !m_sessionId.isEmpty() && !m_sessionResumeFailureReported;
+    const bool failed = m_gotError || !m_gotResult;
+    if (failed) {
+        const bool canRetry = sessionValid && !m_turnSteps;
+        setFollowUps(canRetry && m_retryPendingPlan, canRetry && m_retryCreativeTurn);
+    } else {
+        setFollowUps(sessionValid && m_planning && m_planReady && !m_turnSteps,
+                     sessionValid && editMode() == ai_edit::EditMode::Creative);
+    }
+    m_retryPendingPlan = m_retryCreativeTurn = false;
+
+    if (m_planning && m_turnSteps > 0)
+        appendLog("計画確認中に編集が実行されました。元に戻すには『AI編集を戻す』を使用してください。", QColor(Qt::red));
+    else if (m_hasPendingPlan && !failed)
+        appendLog("内容を確認し、よければ「この計画を実行」を押してください。");
+    else if (m_planning && !failed)
+        appendLog("承認できる計画がありません。回答を確認して再送信してください。");
+}
+
+void AiChatDock::restoreFocusAfterTurn()
+{
+    if (isVisible() && isActiveWindow() && !QApplication::focusWidget()) {
+        if (m_executePlan->isVisible() && m_executePlan->isEnabled())
+            m_executePlan->setFocus(Qt::OtherFocusReason);
+        else
+            focusPrompt();
+    }
 }
 
 void AiChatDock::focusPrompt()
@@ -470,8 +799,11 @@ void AiChatDock::processCodexOutputLine(const QJsonObject& object)
         const QString itemType = item.value(QStringLiteral("type")).toString();
         const bool completed = type == QStringLiteral("item.completed");
         if (itemType == QStringLiteral("agent_message")) {
-            if (completed)
-                appendLog(item.value(QStringLiteral("text")).toString());
+            if (completed) {
+                const auto text = item.value(QStringLiteral("text")).toString();
+                m_planReady = text.trimmed().endsWith("[PLAN_READY]");
+                appendLog(text);
+            }
         } else if (itemType == QStringLiteral("mcp_tool_call")) {
             const QString tool = item.value(QStringLiteral("server")).toString()
                 + QLatin1Char('/') + item.value(QStringLiteral("tool")).toString();
@@ -849,13 +1181,31 @@ bool AiChatDock::writeMcpConfig()
     return writeOk;
 }
 
-QString AiChatDock::promptForSend(const QString &prompt) const
+QString AiChatDock::promptForSend(const QString &prompt, bool approved, bool refine) const
 {
-    return m_attachContextCheck->isChecked()
-        ? composePromptWithContext(prompt, buildContextHeader(editorTimeline())) : prompt;
+    const auto mode = editMode();
+    const auto header = m_attachContextCheck->isChecked()
+        ? buildDetailedContextHeader(editorTimeline(), mode) : QString();
+    const auto settings = asset_search::AssetSearchSettings::load();
+    const ai_edit::AssetSearchDirective assets{m_localAssets->isChecked(), m_externalAssets->isChecked(),
+                                               settings.allowPaidProviders, settings.allowAutoDownload};
+    if (approved)
+        return ai_edit::composePrecisePrompt(prompt, header, {}, assets);
+    if (refine)
+        return ai_edit::composeRefinementPrompt(prompt, header, m_visualCheck->isChecked());
+    if (mode == ai_edit::EditMode::Creative)
+        return ai_edit::composeCreativePrompt(prompt, header, {m_styleCombo->currentData().toString(),
+            static_cast<ai_edit::EditIntensity>(m_intensity->currentIndex()),
+            static_cast<ai_edit::EditScope>(m_scope->currentIndex()), m_visualCheck->isChecked()}, assets);
+    return ai_edit::composePrecisePrompt(prompt, header, {m_planFirst->isChecked(), true}, assets);
 }
 
 void AiChatDock::sendPrompt()
+{
+    submitPrompt(m_input->toPlainText());
+}
+
+void AiChatDock::submitPrompt(const QString &prompt, bool approved, bool refine)
 {
     if (m_process && m_process->state() != QProcess::NotRunning) {
         appendLog(QStringLiteral("実行中です。完了または停止を待ってください。"),
@@ -863,9 +1213,20 @@ void AiChatDock::sendPrompt()
         return;
     }
 
-    const QString prompt = m_input ? m_input->toPlainText() : QString();
-    if (prompt.trimmed().isEmpty())
-        return;
+    const bool creative = editMode() == ai_edit::EditMode::Creative;
+    if (!creative && prompt.trimmed().isEmpty()) return;
+    if (creative && !refine && m_scope->currentIndex() == 1) {
+        const auto *tl = editorTimeline();
+        bool selected = false;
+        if (tl) {
+            for (auto *track : tl->videoTracks() + tl->audioTracks())
+                if (track && !track->selectedClips().isEmpty()) selected = true;
+        }
+        if (!selected) {
+            appendLog("対象のクリップを選択してから再送信してください。");
+            return;
+        }
+    }
 
     const QSettings settings(QStringLiteral("VSimpleEditor"),
                              QStringLiteral("Preferences"));
@@ -907,6 +1268,11 @@ void AiChatDock::sendPrompt()
     if (!m_sessionWorkDir.isEmpty() && m_sessionWorkDir != resolvedWorkDir)
         m_sessionId.clear();
     m_sessionWorkDir = resolvedWorkDir;
+    if ((approved || refine) && m_sessionId.isEmpty()) {
+        setFollowUps(false, false);
+        appendLog("会話が切り替わりました。編集内容を再送信してください。");
+        return;
+    }
 
     if (!writeMcpConfig()) {
         if (!m_configPath.isEmpty()) {
@@ -969,8 +1335,11 @@ void AiChatDock::sendPrompt()
         QProcessEnvironment::systemEnvironment()));
     m_process->setWorkingDirectory(resolvedWorkDir);
 
-    appendLog(QStringLiteral("You: ") + prompt);
-    m_input->clear();
+    appendLog(QStringLiteral("You: ") + (prompt.trimmed().isEmpty()
+        ? "おまかせ / " + m_styleCombo->currentText() : prompt));
+    if (!approved && !refine) m_input->clear();
+    m_planning = !creative && !approved && !refine && m_planFirst->isChecked();
+    m_planReady = false;
     m_sendButton->setEnabled(false);
     m_stopButton->setEnabled(true);
     m_stdoutBuffer.clear();
@@ -985,8 +1354,8 @@ void AiChatDock::sendPrompt()
     if (m_statusTimer)
         m_statusTimer->start();
 
-    const auto request = promptForSend(prompt);
-    beginAiTurn();
+    const auto request = promptForSend(prompt, approved, refine);
+    beginAiTurn(approved || refine);
     if (cli.needsShell) {
 #ifdef Q_OS_WIN
         const QString comspec = qEnvironmentVariable("COMSPEC").isEmpty()
@@ -1011,6 +1380,7 @@ void AiChatDock::stopProcess()
 {
     if (!m_process || m_process->state() == QProcess::NotRunning)
         return;
+    m_gotError = true;
     if (m_watchdog)
         m_watchdog->stop();
 #ifdef Q_OS_WIN
@@ -1159,6 +1529,7 @@ void AiChatDock::processOutputLine(const QByteArray& line)
                 }
             }
         } else {
+            m_planReady = result.trimmed().endsWith("[PLAN_READY]");
             appendLog(result);
         }
     } else if (type == QStringLiteral("rate_limit_event")) {
@@ -1204,7 +1575,6 @@ void AiChatDock::processFinished(int exitCode, QProcess::ExitStatus exitStatus)
         m_sessionResumeFailureReported = true;
     }
 
-    finishAiTurn();
     const bool abnormalExit = exitStatus == QProcess::CrashExit || exitCode != 0;
     if (abnormalExit) {
         QString message = QStringLiteral("%1 が終了コード %2 で終了しました")
@@ -1222,10 +1592,12 @@ void AiChatDock::processFinished(int exitCode, QProcess::ExitStatus exitStatus)
         appendLog(QStringLiteral("応答が返りませんでした。"), QColor(Qt::red));
         m_gotError = true;
     }
+    finishAiTurn();
     if (m_sendButton)
         m_sendButton->setEnabled(true);
     if (m_stopButton)
         m_stopButton->setEnabled(false);
+    restoreFocusAfterTurn();
     if (m_statusLabel)
         m_statusLabel->setText(m_gotError ? QStringLiteral("エラー")
                                           : QStringLiteral("完了"));
@@ -1243,7 +1615,6 @@ void AiChatDock::processError(QProcess::ProcessError error)
         m_statusTimer->stop();
     m_gotError = true;
     if (error == QProcess::FailedToStart) {
-        finishAiTurn();
         const QString command = QSettings(QStringLiteral("VSimpleEditor"),
                                           QStringLiteral("Preferences"))
             .value(QStringLiteral("aiChatCommand"), QStringLiteral("claude"))
@@ -1251,6 +1622,7 @@ void AiChatDock::processError(QProcess::ProcessError error)
         appendLog(QStringLiteral("%1 が見つかりません。Claude Code をインストールし、PATH を通してください "
                                "(npm i -g @anthropic-ai/claude-code)。設定の aiChatCommand で別の CLI を指定できます。")
                       .arg(command), QColor(Qt::red));
+        finishAiTurn();
     } else if (m_process) {
         appendLog(QStringLiteral("AI チャットのプロセスでエラーが発生しました: ")
                       + m_process->errorString(), QColor(Qt::red));
@@ -1263,6 +1635,7 @@ void AiChatDock::processError(QProcess::ProcessError error)
         m_sendButton->setEnabled(true);
     if (m_stopButton)
         m_stopButton->setEnabled(false);
+    restoreFocusAfterTurn();
     if (m_statusLabel)
         m_statusLabel->setText(QStringLiteral("エラー"));
 }
