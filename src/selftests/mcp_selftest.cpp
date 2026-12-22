@@ -1,4 +1,7 @@
 #include "../ClipGeometry.h"
+#include "../ai/AssetSearchService.h"
+#include <QTcpServer>
+#include <QBuffer>
 #include <QEventLoop>
 #include <QApplication>
 #include <QDoubleSpinBox>
@@ -1285,7 +1288,7 @@ int runMcpSelftest()
             rpcRequest(73, QStringLiteral("tools/list")))))
         .value(QStringLiteral("result")).toObject()
         .value(QStringLiteral("tools")).toArray();
-    constexpr int kExpectedProjectInfoToolCount = 36 + 1 + 2 + 2 + 1 + 2 + 3 + 1 + 2 + 1 + 1 + 2 + 3 /* US-1711 */ + 4 /* US-1911 */ + 2 /* Wave 32: get/set_clip_puppet */ + 3 /* Wave 36: ripple_delete_range / blade_all_tracks / ripple_insert_clip */ + 6 /* Wave 63: camera_raw / surround / external_plugin_chains */ + 4 /* Wave 70: gpu_pipeline / dng_cache / audit_shortcuts / measure_surround_preview */ + 1 /* Wave 74: audit_project_health */ + 5 /* Wave 90: sandboxed_plugins / gpu_cache / pro_raw / templates / transcript_cuts */ + 1 /* Wave 93: get_local_ai_status */ + 2 /* Wave 94: get_blender_status / export_blender_camera_script */ + 1 /* Wave 95: render_cel_animation */ + 3 /* import_xmeml / import_prproj / import_drp */ + 8 /* effects, analysis and storyboard */ + 7 /* keyframes, markers and batch_edit */ + 1 /* compare_frames */ + 5 /* Phase 3 catalogs, audio and color */;
+    constexpr int kExpectedProjectInfoToolCount = 36 + 1 + 2 + 2 + 1 + 2 + 3 + 1 + 2 + 1 + 1 + 2 + 3 /* US-1711 */ + 4 /* US-1911 */ + 2 /* Wave 32: get/set_clip_puppet */ + 3 /* Wave 36: ripple_delete_range / blade_all_tracks / ripple_insert_clip */ + 6 /* Wave 63: camera_raw / surround / external_plugin_chains */ + 4 /* Wave 70: gpu_pipeline / dng_cache / audit_shortcuts / measure_surround_preview */ + 1 /* Wave 74: audit_project_health */ + 5 /* Wave 90: sandboxed_plugins / gpu_cache / pro_raw / templates / transcript_cuts */ + 1 /* Wave 93: get_local_ai_status */ + 2 /* Wave 94: get_blender_status / export_blender_camera_script */ + 1 /* Wave 95: render_cel_animation */ + 3 /* import_xmeml / import_prproj / import_drp */ + 8 /* effects, analysis and storyboard */ + 7 /* keyframes, markers and batch_edit */ + 1 /* compare_frames */ + 5 /* Phase 3 catalogs, audio and color */ + 1 /* list_edit_styles */ + 7 /* asset search */;
     // These existing tools were registered without the optional outputSchema.
     // All other descriptors must advertise an object schema, including the XML import tools.
     const QSet<QString> toolsWithOptionalSchema{
@@ -1303,7 +1306,6 @@ int runMcpSelftest()
         QStringLiteral("scan_plugins_sandboxed"),
         QStringLiteral("get_gpu_cache_stats"),
         QStringLiteral("inspect_pro_raw"),
-        QStringLiteral("list_motion_templates"),
         QStringLiteral("generate_transcript_cuts"),
         QStringLiteral("get_local_ai_status"),
         QStringLiteral("get_blender_status"),
@@ -8514,7 +8516,7 @@ int runMcpSelftest()
 
     // Use the public JSON-RPC path for every edit and readback.
     if (!projectTimeline) {
-        for (int gate = 209; gate <= 237; ++gate)
+        for (int gate = 209; gate <= 255; ++gate)
             tallyObserved(gate, false, "Missing timeline");
     } else {
         int requestId = 20900;
@@ -8582,7 +8584,11 @@ int runMcpSelftest()
         audioClip.outPoint = 7;
         audioClip.leadInSec = 2;
         audioClip.speed = 2;
-        projectTimeline->restoreFromProject(QVector<QVector<ClipInfo>>{{video}},
+        // Gate 238 needs a video destination without a matching audio track.
+        video.linkGroup = audioClip.linkGroup = 238;
+        QVector<QVector<ClipInfo>> videoTracksForMove{{video}};
+        videoTracksForMove.resize(qMax(1, projectTimeline->audioTrackCount()) + 1);
+        projectTimeline->restoreFromProject(videoTracksForMove,
             QVector<QVector<ClipInfo>>{{audioClip}}, 0, -1, -1, 100);
         projectTimeline->applyTrackFlagsFromJson({});
         auto *undo = projectTimeline->undoManager();
@@ -8801,6 +8807,77 @@ int runMcpSelftest()
             success("undo");
             const auto serial = undo->saveSerial();
             const auto history = undo->historyDescriptions();
+            const auto dry = [&](const QJsonArray &ops) {
+                auto args = batch(ops);
+                args.insert("dryRun", true);
+                return args;
+            };
+            const auto preview = success("batch_edit", dry({effectOp, keyOp, markerOp}));
+            const auto missingClip = success("batch_edit", dry({op("delete_clip", {{"clipIndex", 999}})}));
+            const auto addTrack = op("add_track", {{"kind", "video"}});
+            const auto moveClip = op("move_clip", {{"clipIndex", 0}, {"newStartSec", 0},
+                {"newTrackIndex", projectTimeline->videoTrackCount()}});
+            const auto dependentMove = success("batch_edit", dry({addTrack, moveClip}));
+            const auto dependentWarnings = dependentMove.value("warnings").toArray();
+            const auto missingTrack = success("batch_edit", dry({moveClip})).value("warnings").toArray();
+            const auto reversedWarnings = success("batch_edit", dry({moveClip, addTrack})).value("warnings").toArray();
+            const auto split = op("split_clip", {{"clipIndex", 0}, {"timeSec", 2}});
+            const auto dependentClip = success("batch_edit", dry({split, op("delete_clip", {{"clipIndex", 1}})}))
+                .value("warnings").toArray();
+            auto *videoTrack = projectTimeline->trackAt(false, 0);
+            const bool wasLocked = videoTrack->isLocked();
+            videoTrack->setLocked(true);
+            const auto lockedWarnings = success("batch_edit", dry({effectOp})).value("warnings").toArray();
+            const auto unlock = op("set_track_locked", {{"kind", "video"}, {"trackIndex", 0}, {"locked", false}});
+            const auto dependentLock = success("batch_edit", dry({unlock, effectOp})).value("warnings").toArray();
+            videoTrack->setLocked(wasLocked);
+
+            const int partnerIndex = projectTimeline->audioTrackCount();
+            const auto linkedMove = op("move_clip", {{"clipIndex", 0}, {"newStartSec", 0},
+                                                     {"newTrackIndex", partnerIndex}});
+            const auto lockPartner = op("set_track_locked", {{"kind", "audio"}, {"trackIndex", partnerIndex},
+                                                              {"locked", true}});
+            const auto partnerWarnings = success("batch_edit", dry({linkedMove, lockPartner})).value("warnings").toArray();
+            auto *audioTrack = projectTimeline->trackAt(true, 0);
+            const bool audioWasLocked = audioTrack->isLocked();
+            audioTrack->setLocked(true);
+            const auto deleteAudio = op("delete_clip", {{"kind", "audio"}, {"clipIndex", 0}});
+            const auto existingLock = success("batch_edit", dry({linkedMove, deleteAudio})).value("warnings").toArray();
+            audioTrack->setLocked(audioWasLocked);
+
+            const auto addNamed = op("add_marker", {{"timeSec", 1.0}, {"name", "m"}});
+            const auto removeMissing = op("remove_marker", {{"id", 999999}});
+            const auto markerWarnings = success("batch_edit", dry({addNamed, removeMissing})).value("warnings").toArray();
+            const auto beforeAdd = success("batch_edit", dry({removeMissing, addNamed})).value("warnings").toArray();
+            tallyObserved(238, preview.value("dryRun") == true && preview.value("validatedCount") == 3
+                && preview.value("executedCount") == 0 && preview.value("results") == QJsonArray{}
+                && preview.value("warnings") == QJsonArray{} && !missingClip.value("warnings").toArray().isEmpty()
+                && dependentMove.value("ok") == true && dependentMove.value("validatedCount") == 2
+                && dependentMove.value("executedCount") == 0 && dependentWarnings.size() == 1
+                && dependentWarnings.at(0).toString().startsWith("unverified: operations[1] (move_clip)")
+                && dependentWarnings.at(0).toString().contains("track not found")
+                && missingTrack.size() == 1 && missingTrack.at(0).toString().startsWith("operations[0] (move_clip)")
+                && missingTrack.at(0).toString().contains("track not found") && reversedWarnings == missingTrack
+                && dependentClip.size() == 1 && dependentClip.at(0).toString().startsWith("unverified:")
+                && dependentClip.at(0).toString().contains("clip not found")
+                && lockedWarnings.size() == 1 && lockedWarnings.at(0).toString().startsWith("operations[0]")
+                && lockedWarnings.at(0).toString().contains("track locked")
+                && dependentLock.size() == 1 && dependentLock.at(0).toString().startsWith("unverified:")
+                && dependentLock.at(0).toString().contains("track locked")
+                && partnerWarnings.size() == 1 && partnerWarnings.at(0).toString().startsWith("unverified: operations[1] (set_track_locked)")
+                && partnerWarnings.at(0).toString().contains("track not found")
+                && projectTimeline->audioTrackCount() == partnerIndex
+                && existingLock.size() == 1 && existingLock.at(0).toString().startsWith("operations[1] (delete_clip)")
+                && existingLock.at(0).toString().contains("track locked")
+                && markerWarnings.size() == 1 && markerWarnings.at(0).toString().startsWith("unverified: operations[1] (remove_marker): marker not found")
+                && beforeAdd == QJsonArray{"operations[0] (remove_marker): marker not found"}
+                && rejected("batch_edit", dry({addTrack, op("move_clip", {{"clipIndex", 0}, {"newStartSec", "invalid"}})}))
+                && rejected("batch_edit", dry({op("undo")}))
+                && rejected("batch_edit", dry({op("invalid_tool")}))
+                && rejected("batch_edit", dry({op("add_marker", {{"timeSec", "one"}})}))
+                && rejected("batch_edit", {{"dryRun", 1}, {"operations", QJsonArray{markerOp}}})
+                && pristine() && undo->saveSerial() == serial && undo->currentIndex() == batchBase
+                && undo->historyDescriptions() == history, "Dry run mutated history, skipped checks or executed edits");
             const auto failed = call("batch_edit", batch({markerOp, keyOp, effectOp, op("set_keyframe", key(-1, 1))}));
             const auto reason = toolErrorText(failed);
             tallyObserved(220, toolResult(failed).value("isError").toBool() && reason.contains("[3]")
@@ -8821,6 +8898,167 @@ int runMcpSelftest()
                 && AiChatDock::composePromptWithContext("edit", {}) == "edit", "Prompt context incomplete");
 
             auto *dock = projectInfoWindow.findChild<AiChatDock *>("AiChatDock");
+            const std::function<void()> testEditModes = [&] {
+                QSet<QString> ids;
+                bool complete = true;
+                for (const auto &p : ai_edit::editStylePresets()) {
+                    ids.insert(p.id);
+                    complete &= !p.id.isEmpty() && !p.name.isEmpty() && !p.tagline.isEmpty()
+                        && !p.cuttingGuide.isEmpty() && !p.colorGuide.isEmpty() && !p.transitionGuide.isEmpty()
+                        && !p.audioGuide.isEmpty() && !p.avoidGuide.isEmpty() && !p.recommendedTools.isEmpty()
+                        && ai_edit::findEditStylePreset(p.id) == &p;
+                }
+                const auto styles = success("list_edit_styles");
+                tallyObserved(239, complete && ids.size() == 8 && ai_edit::editStylePresets().size() == 8
+                    && styles.value("count") == 8 && styles.value("styles").toArray() == ai_edit::editStylePresetsToJson()
+                    && rejected("list_edit_styles", {{"extra", true}})
+                    && ai_edit::quickRefinements().size() == 4, "Style catalog incomplete");
+                const auto plan = ai_edit::composePrecisePrompt("edit", {}, {true, true});
+                const auto run = ai_edit::composePrecisePrompt("edit", {}, {});
+                ai_edit::CreativeOptions opts{"retro_film", ai_edit::EditIntensity::Bold,
+                                              ai_edit::EditScope::SelectedClips, true};
+                const auto automatic = ai_edit::composeCreativePrompt({}, {}, opts);
+                opts.selfVisualCheck = false;
+                const auto unchecked = ai_edit::composeCreativePrompt("draft", {}, opts);
+                const auto refinement = ai_edit::composeRefinementPrompt("少し明るく", "[Editor]", true);
+                const auto uncheckedRefinement = ai_edit::composeRefinementPrompt("少し明るく", {}, false);
+                const auto approved = ai_edit::executeApprovedPlanPrompt();
+                tallyObserved(240, plan.contains("[Mode: PRECISE]") && plan.contains("編集禁止")
+                    && plan.contains("読み取り専用") && !run.contains("[Plan First]")
+                    && run.contains("batch_edit") && run.contains("実数値")
+                    && automatic.contains("[Mode: CREATIVE / Style: retro_film]") && automatic.contains("自律実行")
+                    && automatic.contains("しっかり") && automatic.contains("選択クリップのみ")
+                    && automatic.contains("compare_frames") && automatic.contains("get_storyboard")
+                    && !unchecked.contains("compare_frames") && !unchecked.contains("get_storyboard")
+                    && refinement.contains("直前の変更箇所") && refinement.contains("指定された微調整だけ")
+                    && refinement.contains("compare_frames") && refinement.contains("簡潔に報告")
+                    && refinement.endsWith("[Editor]\n\n少し明るく")
+                    && !refinement.contains("Step ") && !refinement.contains("強さ")
+                    && !refinement.contains("タイムライン全体") && !uncheckedRefinement.contains("compare_frames")
+                    && approved.contains("unverified:") && approved.contains("本実行に進んでよい")
+                    && unchecked.endsWith("draft"), "Mode contract mismatch");
+
+                auto *audio = projectTimeline->audioTracks().value(0);
+                bool detailed = false;
+                if (audio) {
+                    const auto selection = audio->selectedClips();
+                    const bool locked = audio->isLocked(), muted = audio->isMuted();
+                    audio->restoreClipSelection({0});
+                    audio->setLocked(true);
+                    audio->setMuted(true);
+                    const auto info = AiChatDock::buildDetailedContextHeader(projectTimeline, ai_edit::EditMode::Precise);
+                    const auto check = success("batch_edit", dry({op("delete_clip", {{"kind", "audio"}, {"clipIndex", 0}})}));
+                    detailed = info.contains("selectedAll=video trackIndex=0 clipIndex=0")
+                        && info.contains("audio trackIndex=0 clipIndex=0") && info.contains("locked=audio trackIndex=0")
+                        && info.contains("muted=audio trackIndex=0") && info.contains("markers=1")
+                        && info.contains("Intro") && info.contains("1.25") && !check.value("warnings").toArray().isEmpty();
+                    audio->setLocked(locked);
+                    audio->setMuted(muted);
+                    audio->restoreClipSelection(selection);
+                }
+                tallyObserved(241, detailed, "Selection, track flags, dry run warning or markers missing");
+
+                QSettings prefs("VSimpleEditor", "Preferences");
+                QHash<QString, QVariant> saved;
+                for (const QString key : {"aiChatEditMode", "aiChatPlanFirst", "aiChatStyleId",
+                                          "aiChatIntensity", "aiChatScope", "aiChatVisualCheck"}) {
+                    saved.insert(key, prefs.value(key));
+                    prefs.remove(key);
+                }
+                AiChatDock probe(&projectInfoWindow, nullptr);
+                const QSignalBlocker noSave(probe.m_attachContextCheck);
+                probe.m_attachContextCheck->setChecked(true);
+                bool ui = probe.editMode() == ai_edit::EditMode::Precise && !probe.m_planFirst->isChecked()
+                    && probe.m_executePlan->isHidden() && !probe.m_executePlan->isEnabled()
+                    && probe.m_visualCheck->isChecked() && probe.m_styleButtons.size() == 8;
+                QResizeEvent narrow(QSize(360, 240), probe.size());
+                probe.resizeEvent(&narrow);
+                ui &= !probe.m_styleCombo->isHidden();
+                for (auto *button : probe.m_styleButtons) ui &= button->isHidden();
+                QResizeEvent wide(QSize(1024, 1280), narrow.size());
+                probe.resizeEvent(&wide);
+                ui &= probe.m_styleCombo->isHidden();
+                for (auto *button : probe.m_styleButtons) ui &= !button->isHidden();
+                probe.m_planFirst->click();
+                ui &= prefs.value("aiChatPlanFirst").toBool() && probe.promptForSend("edit").contains("[Plan First]");
+                probe.setFollowUps(true, false);
+                probe.m_creativeButton->click();
+                ui &= !probe.m_hasPendingPlan && probe.m_executePlan->isHidden()
+                    && prefs.value("aiChatEditMode").toString() == "creative";
+                if (ui) probe.m_styleButtons.at(6)->click();
+                probe.m_intensity->setCurrentIndex(2);
+                probe.m_scope->setCurrentIndex(1);
+                probe.m_visualCheck->click();
+                const auto prompt = probe.promptForSend({});
+                ui &= probe.editMode() == ai_edit::EditMode::Creative && prompt.contains("Style: retro_film")
+                    && prompt.contains("selectedAll=") && prompt.contains("しっかり") && prompt.contains("選択クリップのみ")
+                    && prefs.value("aiChatStyleId").toString() == "retro_film"
+                    && prefs.value("aiChatIntensity").toInt() == 2 && prefs.value("aiChatScope").toInt() == 1
+                    && !prefs.value("aiChatVisualCheck", true).toBool();
+                probe.setFollowUps(false, true);
+                probe.beginAiTurn();
+                ui &= !probe.m_creativeButton->isEnabled() && !probe.m_styleCombo->isEnabled()
+                    && !probe.m_refinements.first()->isEnabled();
+                probe.finishAiTurn();
+                probe.m_newSessionButton->click();
+                ui &= probe.m_refinements.first()->isHidden();
+
+                const auto &refineRequest = ai_edit::quickRefinements().first().prompt;
+                ui &= probe.promptForSend(refineRequest, false, true)
+                    == ai_edit::composeRefinementPrompt(refineRequest,
+                        AiChatDock::buildDetailedContextHeader(projectTimeline, ai_edit::EditMode::Creative), false);
+                probe.m_sessionId = "retry-session";
+                probe.setFollowUps(false, true);
+                probe.beginAiTurn(true);
+                ui &= !probe.m_hasCreativeTurn && !probe.m_refinements.first()->isEnabled();
+                probe.m_gotResult = false;
+                probe.m_gotError = false;
+                probe.processFinished(0, QProcess::NormalExit);
+                ui &= probe.m_hasCreativeTurn && !probe.m_hasPendingPlan;
+                for (auto *button : probe.m_refinements)
+                    ui &= button->isEnabled() && !button->isHidden();
+
+                const auto checkPartialFailure = [&] {
+                    probe.beginAiTurn(true);
+                    success("set_keyframe", key(2, 1));
+                    probe.processFinished(1, QProcess::CrashExit);
+                    ui &= probe.m_turnSteps == 1 && !probe.m_sessionId.isEmpty()
+                        && !probe.m_hasPendingPlan && !probe.m_executePlan->isEnabled()
+                        && probe.m_executePlan->isHidden() && probe.m_undoAiButton->isEnabled()
+                        && !probe.m_hasCreativeTurn && !probe.m_refinements.first()->isEnabled();
+                    probe.m_undoAiButton->click();
+                    ui &= edited();
+                };
+                checkPartialFailure();
+
+                probe.m_preciseButton->click();
+                probe.setFollowUps(true, false);
+                probe.beginAiTurn(true);
+                ui &= !probe.m_hasPendingPlan && !probe.m_executePlan->isEnabled();
+                probe.m_gotResult = true;
+                probe.m_gotError = true;
+                probe.processFinished(0, QProcess::NormalExit);
+                ui &= probe.m_hasPendingPlan && !probe.m_hasCreativeTurn
+                    && probe.m_executePlan->isEnabled() && !probe.m_executePlan->isHidden();
+                probe.beginAiTurn(true);
+                probe.m_gotError = false;
+                probe.m_gotResult = false;
+                probe.processError(QProcess::FailedToStart);
+                ui &= probe.m_hasPendingPlan && probe.m_executePlan->isEnabled();
+                checkPartialFailure();
+
+                probe.setFollowUps(true, false);
+                probe.beginAiTurn(true);
+                probe.m_stderrText = "No conversation found";
+                probe.processFinished(1, QProcess::NormalExit);
+                ui &= probe.m_sessionId.isEmpty() && !probe.m_hasPendingPlan && probe.m_executePlan->isHidden();
+                for (auto it = saved.cbegin(); it != saved.cend(); ++it) {
+                    if (it.value().isValid()) prefs.setValue(it.key(), it.value());
+                    else prefs.remove(it.key());
+                }
+                tallyObserved(242, ui, "Chat defaults, persistence, follow-up retry/reset or mode switching failed");
+            };
+            testEditModes();
             auto *fresh = dock ? dock->findChild<QPushButton *>("AiChatNewSessionButton") : nullptr;
             auto *back = dock ? dock->findChild<QPushButton *>("AiChatUndoAiButton") : nullptr;
             bool controls = fresh && back;
@@ -8837,9 +9075,18 @@ int runMcpSelftest()
                 back->click();
                 controls &= !back->isEnabled() && edited();
                 dock->beginAiTurn();
+                const bool wasPlanning = dock->m_planning;
+                const bool hadPlan = dock->m_planReady;
+                const bool hadResult = dock->m_gotResult;
+                dock->m_planning = dock->m_planReady = dock->m_gotResult = true;
                 success("set_keyframe", key(2, 1));
                 dock->finishAiTurn();
+                dock->m_planning = wasPlanning;
+                dock->m_planReady = hadPlan;
+                dock->m_gotResult = hadResult;
                 controls &= back->isEnabled();
+                controls &= !dock->m_hasPendingPlan && dock->m_log->toPlainText().contains(
+                    "計画確認中に編集が実行されました。元に戻すには『AI編集を戻す』を使用してください。");
                 success("undo");
                 controls &= !back->isEnabled();
                 fresh->click();
@@ -8965,10 +9212,20 @@ int runMcpSelftest()
                 const bool saved = attach->isChecked();
                 chat &= saved == QSettings("VSimpleEditor", "Preferences").value("aiChatAttachContext", true).toBool();
                 attach->setChecked(false);
-                chat &= dock->promptForSend(" edit ") == " edit ";
+                const auto expectedPrompt = [dock](const QString &text, const QString &context) {
+                    if (dock->editMode() == ai_edit::EditMode::Precise)
+                        return ai_edit::composePrecisePrompt(text, context, {dock->m_planFirst->isChecked(), true});
+                    return ai_edit::composeCreativePrompt(text, context, {dock->m_styleCombo->currentData().toString(),
+                        static_cast<ai_edit::EditIntensity>(dock->m_intensity->currentIndex()),
+                        static_cast<ai_edit::EditScope>(dock->m_scope->currentIndex()), dock->m_visualCheck->isChecked()});
+                };
+                chat &= AiChatDock::composePromptWithContext(" edit ", {}) == " edit "
+                    && dock->promptForSend(" edit ") == expectedPrompt(" edit ", {});
                 attach->setChecked(true);
                 const auto header = AiChatDock::buildContextHeader(projectTimeline);
-                chat &= header.contains("compare_frames") && dock->promptForSend("edit") == header + "\n\nedit";
+                chat &= header.contains("compare_frames") && AiChatDock::composePromptWithContext("edit", header) == header + "\n\nedit"
+                    && dock->promptForSend("edit") == expectedPrompt("edit",
+                        AiChatDock::buildDetailedContextHeader(projectTimeline, dock->editMode()));
                 attach->setChecked(saved);
                 dock->beginAiTurn();
                 chat &= !attach->isEnabled() && !recipes->isEnabled() && !apply->isEnabled() && !models->isEnabled();
@@ -9197,6 +9454,411 @@ int runMcpSelftest()
                 "Failed ducking dialog changed settings or disturbed move undo/redo");
         };
         testPhase3();
+        const auto testAssetSearch = [&] {
+            using namespace asset_search;
+            QSettings prefs("VSimpleEditor", "Preferences");
+            prefs.beginGroup("assetSearch");
+            QMap<QString, QVariant> previous;
+            for (const auto &key : prefs.allKeys()) previous[key] = prefs.value(key);
+            prefs.remove("");
+            const auto originalPool = projectInfoWindow.m_mediaPool;
+            const auto originalPath = projectInfoWindow.m_projectFilePath;
+            QTemporaryDir allowed, outside, project;
+            projectInfoWindow.m_projectFilePath = project.filePath("test.veditor");
+            auto s = AssetSearchSettings::load();
+            const bool defaults = s.enableLocalSearch && !s.enableExternalSearch
+                && !s.allowPaidProviders && !s.allowAutoDownload;
+            s.allowedLocalDirs = {allowed.path()};
+            s.providers["pexels"].apiKey = "never-show-this-api-key";
+            s.save();
+            const auto file = allowed.filePath("forest.png");
+            const auto other = outside.filePath("forest.png");
+            const auto poolFile = outside.filePath("pool.png");
+            QImage sample(80, 40, QImage::Format_RGB32);
+            sample.fill(Qt::green);
+            const bool ready = allowed.isValid() && outside.isValid() && project.isValid()
+                && sample.save(file) && sample.save(other) && sample.save(poolFile);
+            mediapool::MediaAsset asset;
+            asset.filePath = poolFile;
+            asset.displayName = "MCP-green-forest";
+            asset.type = mediapool::MediaType::Image;
+            asset.flag = mediapool::AssetFlag::Favorite;
+            asset.stars = 4;
+            projectInfoWindow.m_mediaPool.clear();
+            projectInfoWindow.m_mediaPool.addAsset(asset);
+            const auto pool = success("search_media_pool", {{"query", "green"}, {"favoritesOnly", true},
+                {"type", "image"}, {"minStars", 4}, {"unusedOnly", true}, {"limit", 1}});
+            const auto templates = success("list_motion_templates");
+            tallyObserved(243, ready && pool["count"] == 1
+                && success("search_media_pool", {{"minStars", 5}})["count"] == 0
+                && success("list_vfx_footage")["results"].isArray()
+                && templates["templates"].toArray().size() == 10
+                && success("list_motion_templates", {{"query", "nonexistent-000"}})["count"] == 0,
+                "Pool filters, VFX or motion catalog failed");
+
+            const auto traversal = allowed.path() + "/../" + QFileInfo(allowed.path()).fileName() + "/forest.png";
+            const auto local = success("search_local_assets", {{"query", "forest"}, {"mediaType", "image"}});
+            bool safe = !isPathWithinAllowedRoots(other, s.allowedLocalDirs)
+                && !isPathWithinAllowedRoots(traversal, s.allowedLocalDirs);
+            const auto movedProject = success("save_project", {{"path", outside.filePath("moved.veditor")}});
+            const auto afterSave = success("search_local_assets", {{"query", "forest"}, {"mediaType", "any"}});
+            const bool keptBoundary = QFileInfo(movedProject["path"].toString()).canonicalPath()
+                    == QFileInfo(outside.path()).canonicalFilePath()
+                && afterSave["count"] == 1 && afterSave["results"][0]["filePath"] == QFileInfo(file).canonicalFilePath()
+                && rejected("preview_local_asset", {{"filePath", other}})
+                && rejected("search_local_assets", {{"mediaType", "invalid"}});
+            projectInfoWindow.m_projectFilePath = project.filePath("test.veditor");
+#ifndef Q_OS_WIN
+            const auto link = allowed.filePath("escape.png");
+            safe &= QFile::link(other, link) && !isPathWithinAllowedRoots(link, s.allowedLocalDirs)
+                && rejected("preview_local_asset", {{"filePath", link}});
+#endif
+            tallyObserved(244, safe && keptBoundary && local["count"] == 1
+                && local["results"][0]["filePath"] == QFileInfo(file).canonicalFilePath()
+                && rejected("search_local_assets", {{"roots", outside.path()}})
+                && rejected("preview_local_asset", {{"filePath", other}})
+                && rejected("preview_local_asset", {{"filePath", traversal}}),
+                "Local search or canonical boundary failed");
+            const auto preview = call("preview_local_asset", {{"filePath", file}, {"maxWidth", 32}});
+            const auto png = toolResult(preview).value("content").toArray().at(0).toObject();
+            tallyObserved(245, png["mimeType"] == "image/png"
+                && QImage::fromData(QByteArray::fromBase64(png["data"].toString().toLatin1()), "PNG").size() == QSize(32,16)
+                && success("preview_local_asset", {{"filePath", poolFile}})["width"] == 80,
+                "PNG preview or exact MediaPool permission failed");
+
+            const auto response = [](const char *json) { return QJsonDocument::fromJson(json).object(); };
+            const auto wikiHits = [](const QString &mime, const QString &url,
+                                     const QString &media = {}, const QString &title = {}) {
+                QJsonObject item{{"mime", mime}, {"url", url}};
+                if (!media.isEmpty()) item["mediatype"] = media;
+                const QJsonObject page{{"title", title}, {"imageinfo", QJsonArray{item}}};
+                return parseWikimediaResponse({{"query", QJsonObject{{"pages", QJsonArray{page}}}}});
+            };
+            const auto tierConflict = [&](const QString &provider, const QString &tier) {
+                auto settings = s;
+                settings.enableExternalSearch = true;
+                QStringList skipped, warnings;
+                const auto hits = searchExternalProviders(settings, "forest", "image", tier, provider,
+                    1, &skipped, &warnings, nullptr);
+                return hits.isEmpty() && skipped.contains(provider) && warnings.join(' ').contains(tier);
+            };
+            tallyObserved(246,
+                parseOpenverseResponse(response(R"({"results":[{"creator":"a","license":"by","url":"u"}]})")).value(0).attributionRequired
+                && parseWikimediaResponse(response(R"({"query":{"pages":{"2":{"imageinfo":[{"url":"w"}]}}}})")).value(0).downloadUrl == "w"
+                && wikiHits("image/svg+xml", "https://upload.wikimedia.org/a.svg").isEmpty()
+                && wikiHits("image/vnd.djvu", "a.djvu").isEmpty()
+                && wikiHits("application/pdf", "a.pdf").isEmpty()
+                && wikiHits("video/example+xml", "a.xml").isEmpty()
+                && wikiHits("application/ogg", "https://upload.wikimedia.org/a.ogv", "VIDEO").value(0).mediaType == "video"
+                && wikiHits("application/ogg", "a.ogg", "Video").value(0).mediaType == "video"
+                && wikiHits("application/ogg", "a.ogv").value(0).mediaType == "video"
+                && wikiHits("application/ogg", "a.ogg", {}, "File:a.OGV").value(0).mediaType == "video"
+                && wikiHits("application/ogg", "a.ogg").value(0).mediaType == "audio"
+                && parsePexelsResponse(response(R"({"photos":[{"src":{"original":"p"}}]})")).value(0).downloadUrl == "p"
+                && parsePexelsResponse(response(R"({"videos":[{"video_files":[{"link":"v"}]}]})")).value(0).downloadUrl == "v"
+                && parsePixabayResponse(response(R"({"hits":[{"largeImageURL":"x"}]})")).value(0).downloadUrl == "x"
+                && parseFreesoundResponse(response(R"({"results":[{"previews":{"preview-hq-mp3":"f"}}]})")).value(0).previewUrl == "f"
+                && parseShutterstockResponse(response(R"({"data":[{"id":"s","assets":{"preview":{"url":"s"}}}]})")).value(0).previewUrl == "s"
+                && parseCustomPaidResponse(response(R"({"results":[{"downloadUrl":"c"}]})")).value(0).tier == "paid",
+                "Provider fixture parse failed");
+
+            const auto info = call("get_asset_search_settings");
+            bool blocked = true;
+            for (const auto url : {"http://example.org", "file:///tmp/test", "https://127.0.0.1",
+                    "https://192.168.1.1", "https://169.254.169.254", "https://localhost",
+                    "https://abc.local", "https://10.2.1.1", "https://172.30.1.1", "https://[::1]",
+                    "https://[::ffff:127.0.0.1]", "https://[fe80::1]"}) blocked &= !isSafeDownloadUrl(QUrl(url));
+            tallyObserved(247, defaults && blocked && isSafeDownloadUrl(QUrl("https://example.org/asset"))
+                && tierConflict("shutterstock", "free") && tierConflict("openverse", "paid")
+                && !compact(info).contains("never-show-this-api-key")
+                && toolPayload(info).value("providers")["pexels"]["configured"].toBool()
+                && rejected("get_asset_search_settings", {{"apiKey", true}})
+                && rejected("search_external_assets", {{"query", "offline"}}),
+                "Unsafe URL, settings disclosure or unsafe defaults");
+
+            AiChatDock dock(&projectInfoWindow, nullptr);
+            auto *pc = dock.findChild<QCheckBox *>("AiChatLocalAssetsCheck");
+            auto *external = dock.findChild<QCheckBox *>("AiChatExternalAssetsCheck");
+            auto *button = dock.findChild<QPushButton *>("AiChatAssetSettingsButton");
+            bool ui = pc && external && button && pc->isChecked() && !external->isChecked();
+            if (ui) {
+                pc->click();
+                external->click();
+                const auto changed = AssetSearchSettings::load();
+                const auto prompt = dock.promptForSend("test");
+                dock.setTurnControlsEnabled(false);
+                ui &= !pc->isEnabled() && !external->isEnabled() && !button->isEnabled()
+                    && !changed.enableLocalSearch && changed.enableExternalSearch
+                    && prompt.contains("PC内素材検索は禁止") && prompt.contains("無料限定")
+                    && rejected("search_local_assets", {});
+                dock.setTurnControlsEnabled(true);
+            }
+            const ai_edit::AssetSearchDirective directive{true, true, true, true};
+            tallyObserved(248, ui && ai_edit::composeCreativePrompt({}, {}, {}, directive).contains("自動ダウンロード可")
+                && ai_edit::composePrecisePrompt({}, {}, {}, directive).contains("無料・有料")
+                && ai_edit::composePrecisePrompt({}, {}, {true,true}, directive).contains("ダウンロード禁止"),
+                "Asset controls, settings or prompt policy failed");
+
+            s.enableExternalSearch = true;
+            s.allowPaidProviders = true;
+            s.providers["shutterstock"] = {true, "shutterstock-test-key", {}};
+            s.providers["custom_paid"] = {true, "custom-test-key", "https://example.org/search?collection=stock"};
+            s.save();
+            QTcpServer mock;
+            const bool listening = mock.listen(QHostAddress::LocalHost, 0);
+            const auto origin = QString("http://127.0.0.1:%1/").arg(mock.serverPort());
+            int requests = 0;
+            QByteArray body;
+            QBuffer buffer(&body);
+            buffer.open(QIODevice::WriteOnly);
+            sample.save(&buffer, "PNG");
+            buffer.close();
+            QFile wav(musicRemixWav.fileName());
+            const bool haveAudio = musicRemixWavReady && wav.open(QIODevice::ReadOnly);
+            const auto audio = haveAudio ? wav.readAll() : QByteArray{};
+            wav.close();
+            const auto providerImage = [&](const QString &path) -> QJsonObject {
+                return {{"id", path}, {"url", origin + path}, {"title", "../../bad:name\nline"},
+                    {"creator", "Test Author\nLine"}, {"license", "CC BY\nLine"},
+                    {"foreign_landing_url", "https://example.org/source"}};
+            };
+            auto sound = providerImage("sound.wav");
+            sound["duration"] = 2000;
+            auto badSound = providerImage("bad-sound.wav");
+            badSound["duration"] = 2000;
+            const QJsonObject openverse{{"results", QJsonArray{providerImage("test.png"), providerImage("redirect"),
+                providerImage("html.png"), providerImage("invalid.png"), sound, badSound}}};
+            const QJsonObject shutterstock{{"data", QJsonArray{QJsonObject{{"id", "paid"},
+                {"description", "Paid fixture"}, {"download_url", origin + "test.png"}}}}};
+            const auto wikiResponse = [&](bool wantImage) -> QJsonObject {
+                const QJsonObject info{{"mime", wantImage ? "image/png" : "application/ogg"},
+                    {"url", origin + (wantImage ? "test.png" : "clip.ogg")}};
+                return {{"query", QJsonObject{{"pages", QJsonArray{QJsonObject{{"pageid", 1},
+                    {"imageinfo", QJsonArray{info}}}}}}}};
+            };
+            QList<QByteArray> searchTargets;
+            QObject::connect(&mock, &QTcpServer::newConnection, &mock, [&] {
+                auto *socket = mock.nextPendingConnection();
+                QObject::connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
+                QObject::connect(socket, &QTcpSocket::readyRead, socket, [&, socket] {
+                    if (!socket->peek(socket->bytesAvailable()).contains("\r\n\r\n")) return;
+                    const auto target = socket->readAll().split(' ').value(1);
+                    QByteArray payload = body;
+                    QByteArray mime = "image/png";
+                    if (target.startsWith("/search-")) {
+                        searchTargets.append(target);
+                        mime = "application/json";
+                        QJsonObject data;
+                        if (target.startsWith("/search-openverse") || target.startsWith("/search-drip")) data = openverse;
+                        if (target.startsWith("/search-shutterstock")) data = shutterstock;
+                        if (target.startsWith("/search-wikimedia")) {
+                            const QUrlQuery query(QUrl::fromEncoded(target));
+                            data = wikiResponse(query.queryItemValue("gsrsearch", QUrl::FullyDecoded).contains("bitmap|drawing"));
+                        }
+                        payload = QJsonDocument(data).toJson(QJsonDocument::Compact);
+                    } else {
+                        ++requests;
+                    }
+                    if (target == "/redirect") {
+                        socket->write("HTTP/1.1 302 Found\r\nLocation: https://169.254.169.254/\r\nContent-Length: 0\r\n\r\n");
+                        socket->disconnectFromHost();
+                        return;
+                    }
+                    if (target == "/sound.wav") {
+                        mime = "audio/wav";
+                        payload = audio;
+                    } else if (target == "/html.png") {
+                        mime = "text/html; charset=UTF-8";
+                        payload = "<!doctype html><html>provider error</html>";
+                    } else if (target == "/invalid.png") {
+                        payload = "<!doctype html><html>not an image</html>";
+                    } else if (target == "/bad-sound.wav") {
+                        mime = "audio/wav";
+                        payload = R"({"error":"not audio"})";
+                    }
+                    socket->write("HTTP/1.1 200 OK\r\nContent-Type: " + mime + "\r\nContent-Length: "
+                        + QByteArray::number(payload.size()) + "\r\nConnection: close\r\n\r\n");
+                    if (target == "/drip.png" || target.startsWith("/search-drip")) {
+                        const auto chunk = payload.size() / 4;
+                        socket->write(payload.left(chunk));
+                        for (int i = 1; i <= 3; ++i) {
+                            QTimer::singleShot(100 * i, socket, [socket, payload, i, chunk] {
+                                socket->write(i == 3 ? payload.mid(i * chunk) : payload.mid(i * chunk, chunk));
+                                if (i == 3) socket->disconnectFromHost();
+                            });
+                        }
+                    } else if (target != "/stall.png") {
+                        socket->write(payload);
+                        socket->disconnectFromHost();
+                    }
+                });
+            });
+            projectInfoTools.m_assetSearchEndpointsForTest = {{"openverse", origin + "search-openverse"},
+                {"wikimedia", origin + "search-wikimedia"}, {"shutterstock", origin + "search-shutterstock"},
+                {"custom_paid", origin + "search-custom?collection=stock&literal=a%2Bb"}};
+            const auto search = [&](const QString &provider, const QString &type, const QString &query = "forest") {
+                return success("search_external_assets", {{"provider", provider}, {"mediaType", type}, {"query", query}});
+            };
+            const auto openverseHits = search("openverse", "any")["results"].toArray();
+            const auto paidHits = search("shutterstock", "image")["results"].toArray();
+            const auto candidate = [](const QJsonArray &hits, const QString &id) {
+                for (const QJsonValue hit : hits)
+                    if (hit["id"].toString() == id) return hit["candidateId"].toString();
+                return QString();
+            };
+            const auto download = [&](const QString &name) -> QJsonObject {
+                return {{"candidateId", candidate(openverseHits, name)}};
+            };
+            auto args = download("test.png");
+            const bool denied = rejected("download_external_asset", args);
+            projectInfoTools.m_allowLoopbackForTest = true;
+            s.allowPaidProviders = false;
+            s.save();
+            const int searchCount = searchTargets.size();
+            const auto paidDisabled = search("shutterstock", "image");
+            const bool paidSkipped = searchTargets.size() == searchCount && paidDisabled["count"] == 0
+                && paidDisabled["skippedProviders"].toArray().contains(QJsonValue("shutterstock"))
+                && compact(paidDisabled).contains("paid providers are disabled");
+            const QJsonObject paidArgs{{"candidateId", candidate(paidHits, "paid")}};
+            const auto paidDenied = call("download_external_asset", paidArgs);
+            const auto unknown = call("download_external_asset", {{"candidateId", "unknown"}});
+            auto overridden = args;
+            overridden["url"] = origin + "redirect";
+            overridden["provider"] = "openverse";
+            overridden["tier"] = "free";
+
+            bool approvalTextSafe = false;
+            QTimer decline;
+            QObject::connect(&decline, &QTimer::timeout, &mock, [&] {
+                if (auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget())) {
+                    approvalTextSafe = box->informativeText().split('\n').mid(2)
+                        == QStringList{"../../bad:name line", "Test Author Line", "CC BY Line"};
+                    box->button(QMessageBox::No)->click();
+                }
+            });
+            auto approvalArgs = args;
+            approvalArgs["approvedByUser"] = true;
+            decline.start(10);
+            const auto declined = toolPayload(call("download_external_asset", approvalArgs));
+            decline.stop();
+
+            QSet<QString> candidates;
+            for (const QJsonValue hit : openverseHits) candidates.insert(hit["candidateId"].toString());
+            tallyObserved(249, listening && denied && paidSkipped && paidHits.size() == 1
+                && toolResult(paidDenied)["isError"].toBool() && toolErrorText(paidDenied).contains("Provider disabled")
+                && toolResult(unknown)["isError"].toBool() && toolErrorText(unknown).contains("Unknown asset candidateId")
+                && !candidates.contains(QString()) && candidates.size() == 6
+                && rejected("download_external_asset", {{"url", origin + "test.png"}})
+                && rejected("download_external_asset", overridden)
+                && toolPayload(call("download_external_asset", args)).value("needsApproval").toBool()
+                && approvalTextSafe && declined["ok"] == false && declined["needsApproval"] == false
+                && declined["reason"].toString().contains("User declined") && requests == 0,
+                "Candidate binding, approval or paid restriction failed");
+            QTimer approve;
+            QObject::connect(&approve, &QTimer::timeout, &mock, [] {
+                if (auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget()))
+                    box->button(QMessageBox::Yes)->click();
+            });
+            approve.start(10);
+            const auto approved = success("download_external_asset", approvalArgs);
+            approve.stop();
+            s.allowAutoDownload = true;
+            s.save();
+            const auto automatic = success("download_external_asset", args);
+            const QFileInfo first(approved["savedPath"].toString()), second(automatic["savedPath"].toString());
+            const QDir assets(project.filePath("_downloaded_assets"));
+            QFile json(automatic["creditsJsonPath"].toString()), txt(automatic["creditsTextPath"].toString());
+            const auto readFile = [](QFile &file) {
+                if (!file.open(QIODevice::ReadOnly)) return QByteArray{};
+                const auto bytes = file.readAll();
+                file.close();
+                return bytes;
+            };
+            const auto jsonBefore = readFile(json);
+            const auto txtBefore = readFile(txt);
+            tallyObserved(250, requests == 2 && first.isFile() && second.isFile() && first != second
+                && first.canonicalPath() == QFileInfo(assets.absolutePath()).canonicalFilePath()
+                && !first.fileName().contains("..") && !first.fileName().contains(':')
+                && QJsonDocument::fromJson(jsonBefore).array().size() == 2
+                && txtBefore.count("Test Author") == 2,
+                "Approved or automatic download, filename or credit append failed");
+            const auto redirect = call("download_external_asset", download("redirect"));
+            tallyObserved(251, toolResult(redirect)["isError"].toBool()
+                && toolErrorText(redirect).contains("Unsafe asset URL") && requests == 3
+                && rejected("download_external_asset", {{"allowLoopbackForTest", true}}),
+                "Redirect validation or test flag isolation failed");
+
+            const auto entriesBefore = assets.entryList(QDir::Files | QDir::Hidden | QDir::System);
+            const auto invalidDownload = [&](const QString &name, const QString &reason) {
+                const auto reply = call("download_external_asset", download(name));
+                return toolResult(reply)["isError"].toBool() && toolErrorText(reply).contains(reason);
+            };
+            const bool mimeRejected = invalidDownload("html.png", "Unexpected asset Content-Type");
+            const bool imageRejected = invalidDownload("invalid.png", "Invalid asset content");
+            const bool audioRejected = invalidDownload("bad-sound.wav", "Invalid asset content");
+            const bool invalidBodiesLeaveNoFiles = mimeRejected && imageRejected && audioRejected && requests == 6
+                && entriesBefore == assets.entryList(QDir::Files | QDir::Hidden | QDir::System)
+                && readFile(json) == jsonBefore && readFile(txt) == txtBefore;
+
+            args = download("sound.wav");
+            args["importToTimeline"] = true;
+            const int beforeClips = projectTimeline->audioTracks().first()->clipCount();
+            const auto imported = success("download_external_asset", args);
+            tallyObserved(252, haveAudio && imported["imported"] == true
+                && projectTimeline->audioTracks().first()->clipCount() == beforeClips + 1
+                && success("preview_local_asset", {{"filePath", imported["savedPath"]}})["height"] == 120
+                && success("undo")["ok"] == true
+                && projectTimeline->audioTracks().first()->clipCount() == beforeClips,
+                "Automatic import, audio waveform or single-step undo failed");
+            tallyObserved(253, invalidBodiesLeaveNoFiles,
+                "Invalid MIME or media body produced a saved asset or a credit");
+
+            QTemporaryDir timeoutTarget;
+            ExternalAssetHit hit = parseOpenverseResponse(openverse).value(0);
+            hit.downloadUrl = origin + "drip.png";
+            const auto active = downloadExternalAsset(s, hit, timeoutTarget.path(), false, true, {250, 2000});
+            const auto deadline = downloadExternalAsset(s, hit, timeoutTarget.path(), false, true, {250, 220});
+            hit.downloadUrl = origin + "stall.png";
+            const auto stalled = downloadExternalAsset(s, hit, timeoutTarget.path(), false, true, {150, 2000});
+            QStringList timeoutWarnings;
+            const auto searchDeadline = searchExternalProviders(s, "forest", "image", "free", "openverse",
+                1, nullptr, &timeoutWarnings, nullptr, {{"openverse", origin + "search-drip"}}, 220);
+            tallyObserved(254, timeoutTarget.isValid() && active.ok && !deadline.ok
+                && deadline.error.contains("total deadline") && !stalled.ok && stalled.error.contains("inactivity")
+                && searchDeadline.isEmpty() && timeoutWarnings.join(' ').contains("total deadline"),
+                "Download activity, inactivity or request deadline failed");
+
+            const auto wikiImage = search("wikimedia", "image", "C++");
+            const auto wikiImageTarget = searchTargets.value(searchTargets.size() - 1);
+            const auto wikiAudio = search("wikimedia", "audio");
+            const auto customSkipped = search("custom_paid", "image");
+            s.allowPaidProviders = true;
+            s.save();
+            const auto custom = search("custom_paid", "image", "C++ & R%26");
+            const auto customTarget = searchTargets.value(searchTargets.size() - 1);
+            const QUrlQuery customParams(QUrl::fromEncoded(customTarget));
+            const QUrlQuery wikiParams(QUrl::fromEncoded(wikiImageTarget));
+            tallyObserved(255, wikiImage["count"] == 1
+                && wikiParams.queryItemValue("iiprop", QUrl::FullyDecoded) == "url|size|mime|mediatype|extmetadata"
+                && wikiImageTarget.contains("gsrsearch=C%2B%2B")
+                && QUrl::fromPercentEncoding(wikiParams.queryItemValue("gsrsearch", QUrl::FullyEncoded).toUtf8())
+                    == "C++ filetype:bitmap|drawing"
+                && wikiAudio["count"] == 1 && wikiAudio["results"][0]["mediaType"] == "audio"
+                && customSkipped["skippedProviders"].toArray().contains(QJsonValue("custom_paid"))
+                && custom["count"] == 0 && custom["warnings"].toArray().isEmpty()
+                && customTarget.startsWith("/search-custom?") && customTarget.contains("literal=a%2Bb")
+                && customTarget.contains("q=C%2B%2B") && customParams.queryItemValue("collection") == "stock"
+                && QUrl::fromPercentEncoding(customParams.queryItemValue("q", QUrl::FullyEncoded).toUtf8()) == "C++ & R%26",
+                "Provider query encoding, Wikimedia media filters or custom base query failed");
+
+            projectInfoTools.m_assetSearchEndpointsForTest.clear();
+            projectInfoTools.m_allowLoopbackForTest = false;
+            projectInfoWindow.m_projectFilePath = originalPath;
+            projectInfoWindow.m_mediaPool = originalPool;
+            prefs.remove("");
+            for (auto it = previous.cbegin(); it != previous.cend(); ++it) prefs.setValue(it.key(), it.value());
+        };
+        testAssetSearch();
 
 
     }

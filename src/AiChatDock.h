@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ai/AiEditPresets.h"
 #include <QDockWidget>
 #include <QColor>
 #include <QElapsedTimer>
@@ -16,6 +17,8 @@ class QPlainTextEdit;
 class QComboBox;
 class QCheckBox;
 class QPushButton;
+class QStackedWidget;
+class QVBoxLayout;
 class QTimer;
 
 namespace mcp { class McpHttpServer; }
@@ -52,6 +55,7 @@ public:
     static const QList<EditRecipe>& editRecipes();
     void applyRecipe(int index);
     static QString buildContextHeader(const Timeline *timeline);
+    static QString buildDetailedContextHeader(const Timeline *timeline, ai_edit::EditMode mode);
     static QString composePromptWithContext(const QString &userPrompt, const QString &contextHeader);
 
     // Dock が起動する CLI。Claude Code は HTTP の MCP 設定ファイル、Codex CLI は
@@ -82,12 +86,34 @@ private slots:
 private:
     friend int runMcpSelftest();
     Timeline *editorTimeline() const;
-    QString promptForSend(const QString &prompt) const;
+    QString promptForSend(const QString &prompt, bool approved = false, bool refine = false) const;
+    void setupEditModes(QVBoxLayout *layout);
+    void setFollowUps(bool plan, bool refine);
+    void submitPrompt(const QString &prompt, bool approved = false, bool refine = false);
+    ai_edit::EditMode editMode() const;
+    QPushButton *m_preciseButton = nullptr;
+    QPushButton *m_creativeButton = nullptr;
+    QStackedWidget *m_modeStack = nullptr;
+    QCheckBox *m_planFirst = nullptr;
+    QPushButton *m_executePlan = nullptr;
+    QComboBox *m_styleCombo = nullptr;
+    QList<QPushButton *> m_styleButtons;
+    QComboBox *m_intensity = nullptr;
+    QComboBox *m_scope = nullptr;
+    QCheckBox *m_visualCheck = nullptr;
+    QList<QPushButton *> m_refinements;
+    bool m_hasPendingPlan = false;
+    bool m_hasCreativeTurn = false;
+    bool m_retryPendingPlan = false;
+    bool m_retryCreativeTurn = false;
+    bool m_planning = false;
+    bool m_planReady = false;
     QString modelSettingsKey() const;
     void reloadModels();
     void setTurnControlsEnabled(bool enabled);
-    void beginAiTurn();
+    void beginAiTurn(bool followUp = false);
     void finishAiTurn();
+    void restoreFocusAfterTurn();
     void resetAiUndo();
     QPushButton *m_newSessionButton = nullptr;
     QPushButton *m_undoAiButton = nullptr;
@@ -121,6 +147,9 @@ private:
     QList<QPushButton *> m_recipeButtons;
     QComboBox *m_recipeCombo = nullptr;
     QPushButton *m_applyRecipeButton = nullptr;
+    QCheckBox *m_localAssets = nullptr;
+    QCheckBox *m_externalAssets = nullptr;
+    QPushButton *m_assetSettings = nullptr;
     QCheckBox *m_attachContextCheck = nullptr;
     Provider m_provider = Provider::Claude;
     QString m_model;              // 起動した CLI が報告したモデル (Claude の init イベント)

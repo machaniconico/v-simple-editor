@@ -1,4 +1,9 @@
 #include "McpEditorTools.h"
+#include "../ai/AssetSearchService.h"
+#include "../libavcore/FrameGrab.h"
+#include "../VfxFootageLibrary.h"
+#include <QImageReader>
+#include <QMessageBox>
 #include "../AIHighlight.h"
 #include "../AudioMixer.h"
 #include "../ExportDialog.h"
@@ -69,6 +74,7 @@ double exporter_loudnessGainDb();
 #include "../gpu/GpuSmartRenderCache.h"
 #include "../color/ProRawFormatBridge.h"
 #include "../templates/MotionTemplateLibrary.h"
+#include "../ai/AiEditPresets.h"
 #include "../ai/TranscriptTextEditor.h"
 #include "../ai/LocalAiRuntimeBridge.h"
 #include "../BlenderVfxRoundtrip.h"
@@ -812,6 +818,49 @@ const QJsonObject boolField{{"type", "boolean"}};
 QJsonObject arrayField(const QJsonObject &items)
 {
     return {{"type", "array"}, {"items", items}};
+}
+
+// Validate the subset used by the batch tool descriptors without calling handlers.
+bool validateBatchValue(const QJsonValue &value, const QJsonObject &schema,
+                        const QString &path, QString *err)
+{
+    const auto type = schema.value("type").toString();
+    const double number = value.toDouble();
+    if ((type == "integer" && (!value.isDouble() || std::trunc(number) != number))
+        || (type == "number" && !value.isDouble())
+        || (type == "string" && !value.isString())
+        || (type == "boolean" && !value.isBool())
+        || (type == "object" && !value.isObject())
+        || (type == "array" && !value.isArray()))
+        return setError(err, path + " must be " + type);
+    if (schema.contains("enum") && !schema.value("enum").toArray().contains(value))
+        return setError(err, path + " has an unsupported value");
+    if (value.isDouble() && (!std::isfinite(number)
+        || (schema.contains("minimum") && number < schema.value("minimum").toDouble())
+        || (schema.contains("maximum") && number > schema.value("maximum").toDouble())))
+        return setError(err, path + " out of range");
+    if (value.isObject()) {
+        const auto obj = value.toObject();
+        const auto props = schema.value("properties").toObject();
+        if (schema.value("additionalProperties") == false
+            && !rejectUnknownArguments(obj, props.keys(), err)) return false;
+        for (const auto key : schema.value("required").toArray())
+            if (!obj.contains(key.toString()))
+                return setError(err, path + "." + key.toString() + " is required");
+        for (auto it = obj.begin(); it != obj.end(); ++it)
+            if (props.contains(it.key()) && !validateBatchValue(it.value(), props.value(it.key()).toObject(),
+                                                               path + "." + it.key(), err)) return false;
+    } else if (value.isArray()) {
+        const auto items = value.toArray();
+        if (items.size() < schema.value("minItems").toInt()
+            || (schema.contains("maxItems") && items.size() > schema.value("maxItems").toInt()))
+            return setError(err, path + " invalid array length");
+        const auto itemSchema = schema.value("items").toObject();
+        for (int i = 0; !itemSchema.isEmpty() && i < items.size(); ++i)
+            if (!validateBatchValue(items.at(i), itemSchema, path + QStringLiteral("[%1]").arg(i), err))
+                return false;
+    }
+    return true;
 }
 
 struct EffectSpec {
@@ -2255,6 +2304,8 @@ const QJsonObject markerFields{
     {"color", QJsonObject{{"type", "string"}, {"pattern", "^#[0-9a-fA-F]{6}$"}}}, {"comment", stringField}
 };
 
+const QJsonObject markerInputs = mergedProperties(markerFields, {{"name", stringField}});
+
 QJsonObject markerJson(const Marker &m)
 {
     return {{"id", m.id}, {"timeSec", m.timelineUs / 1e6}, {"durationSec", m.durationUs / 1e6},
@@ -2429,14 +2480,15 @@ void McpEditorTools::registerAnimationWrites()
         return activeWriteTool() == "batch_edit" ? edit() : timeline()->runAtomicEdit(label, edit);
     };
     m_registry->registerTool(withOutputSchema({
-        "add_marker", "Add a point or duration marker in timeline seconds.", schemaWithRequired(markerFields, {"timeSec"}),
+        "add_marker", "Add a point or duration marker in timeline seconds. label takes precedence over name.",
+        schemaWithRequired(markerInputs, {"timeSec"}),
         guardedWrite("add_marker", [this, markerEdit](const QJsonObject &args, QString *err) -> QJsonObject {
             if (!timeline()) return setError(err, "editor not available"), QJsonObject{};
             qint64 time, duration = 0;
-            if (!rejectUnknownArguments(args, markerFields.keys(), err)
+            if (!rejectUnknownArguments(args, markerInputs.keys(), err)
                 || !markerTime(args, "timeSec", &time, err)
                 || (args.contains("durationSec") && !markerTime(args, "durationSec", &duration, err))) return {};
-            for (const QString key : {"label", "comment", "color"})
+            for (const QString key : {"label", "name", "comment", "color"})
                 if (args.contains(key) && !args.value(key).isString())
                     return setError(err, key + " must be a string"), QJsonObject{};
             const QString color = args.value("color").toString("#ff5050");
@@ -2444,7 +2496,8 @@ void McpEditorTools::registerAnimationWrites()
                 return setError(err, "color must be #RRGGBB"), QJsonObject{};
             Marker m;
             if (!markerEdit("Add marker", [&] {
-                const int id = timeline()->addMarker(time, args.value("label").toString(), QColor(color));
+                const auto label = args.value("label").toString(args.value("name").toString());
+                const int id = timeline()->addMarker(time, label, QColor(color));
                 m = timeline()->markerById(id);
                 m.durationUs = duration;
                 m.note = args.value("comment").toString();
@@ -2487,11 +2540,14 @@ void McpEditorTools::registerAnimationWrites()
         "list_transitions", "list_export_presets", "get_color_pipeline_status"
     };
     m_registry->registerTool(withOutputSchema({
-        "batch_edit", "Execute 1–64 operations as one undo step. Allowed tools: " + batchTools.join(", "),
-        schemaWithRequired({{"operations", operations}, {"label", stringField}}, {"operations"}),
+        "batch_edit", "Execute 1–64 operations as one undo step. dryRun checks the current timeline without simulating earlier edits. Warnings prefixed with 'unverified:' depend on earlier operations. Allowed tools: " + batchTools.join(", "),
+        schemaWithRequired({{"operations", operations}, {"label", stringField},
+                            {"dryRun", QJsonObject{{"type", "boolean"}, {"default", false}}}}, {"operations"}),
         guardedWrite("batch_edit", [this](const QJsonObject &args, QString *err) -> QJsonObject {
             if (!timeline()) return setError(err, "editor not available"), QJsonObject{};
-            if (!rejectUnknownArguments(args, {"operations", "label"}, err)) return {};
+            if (!rejectUnknownArguments(args, {"operations", "label", "dryRun"}, err)) return {};
+            if (args.contains("dryRun") && !args.value("dryRun").isBool())
+                return setError(err, "dryRun must be boolean"), QJsonObject{};
             const auto ops = args.value("operations").toArray();
             if (ops.isEmpty() || ops.size() > 64)
                 return setError(err, "operations must be an array of 1 to 64 items"), QJsonObject{};
@@ -2511,6 +2567,102 @@ void McpEditorTools::registerAnimationWrites()
                     failure(i, tool, "expected tool and arguments object");
                     return {};
                 }
+            }
+            if (args.value("dryRun").toBool()) {
+                QHash<QString, QJsonObject> schemas;
+                for (const auto entry : m_registry->listToolsJson()) {
+                    const auto descriptor = entry.toObject();
+                    schemas.insert(descriptor.value("name").toString(), descriptor.value("inputSchema").toObject());
+                }
+                QJsonArray warnings;
+                QStringList errors;
+                struct TrackDependencies {
+                    bool structure = false;
+                    bool autoTrackCreated = false;
+                    QSet<int> locks;
+                };
+                TrackDependencies videoDependencies, audioDependencies;
+                bool priorClipMutation = false;
+                bool markerAdded = false;
+                for (int i = 0; i < ops.size(); ++i) {
+                    const auto op = ops.at(i).toObject();
+                    const auto tool = op.value("tool").toString();
+                    const auto values = op.value("arguments").toObject();
+                    const auto prefix = QStringLiteral("operations[%1] (%2): ").arg(i).arg(tool);
+                    QString reason;
+                    if (!validateBatchValue(values, schemas.value(tool), "arguments", &reason)) {
+                        errors << prefix + reason;
+                        continue;
+                    }
+                    const auto warn = [&](const QString &message, bool dependsOnEarlier) {
+                        if (dependsOnEarlier)
+                            warnings.append(QStringLiteral("unverified: ") + message
+                                            + QStringLiteral(" (depends on earlier operation)"));
+                        else
+                            warnings.append(message);
+                    };
+                    const auto checkTrack = [&](bool audio, int index, int clip, const QString &key) {
+                        const auto &prior = audio ? audioDependencies : videoDependencies;
+                        auto *track = timeline()->trackAt(audio, index);
+                        const auto location = prefix + key + "=" + QString::number(index);
+                        if (!track) {
+                            warn(location + " track not found", prior.structure || prior.autoTrackCreated);
+                            return;
+                        }
+                        if (track->isLocked() && tool != "set_track_locked")
+                            warn(location + " track locked", prior.structure || prior.locks.contains(index));
+                        if (clip != -1 && (clip < 0 || clip >= track->clipCount()))
+                            warn(location + " clip not found: " + QString::number(clip),
+                                 prior.structure || priorClipMutation);
+                    };
+                    const bool audio = values.value("kind") == "audio";
+                    int track = 0, clip = -1;
+                    if (values.contains("clipIndex") || values.contains("trackIndex")) {
+                        if (!nonNegativeInteger(values, "trackIndex", 0, &track, &reason)
+                            || !nonNegativeInteger(values, "clipIndex", -1, &clip, &reason))
+                            errors << prefix + reason;
+                        else
+                            checkTrack(audio, track, clip, "trackIndex");
+                    }
+                    for (const QString key : {"newTrackIndex", "triggerTrack", "duckTrack"}) {
+                        if (!values.contains(key)) continue;
+                        int index = -1;
+                        if (nonNegativeInteger(values, key, -1, &index, &reason))
+                            checkTrack(key == "newTrackIndex" ? audio : true, index, -1, key);
+                        else
+                            errors << prefix + reason;
+                    }
+                    if (values.contains("anchorClipIndex")) {
+                        int anchorTrack = 0, anchorClip = -1;
+                        if (nonNegativeInteger(values, "anchorTrackIndex", 0, &anchorTrack, &reason)
+                            && nonNegativeInteger(values, "anchorClipIndex", -1, &anchorClip, &reason))
+                            checkTrack(false, anchorTrack, anchorClip, "anchorTrackIndex");
+                        else
+                            errors << prefix + reason;
+                    }
+                    if (tool == "remove_marker" && timeline()->markerById(values.value("id").toInt()).id < 0)
+                        warn(prefix + "marker not found", markerAdded);
+                    if (tool == "add_marker")
+                        markerAdded = true;
+
+                    // Linked moves can append partner tracks without shifting existing locks.
+                    if (tool == "move_clip" || values.contains("newTrackIndex"))
+                        (audio ? videoDependencies : audioDependencies).autoTrackCreated = true;
+
+                    auto &dependencies = audio ? audioDependencies : videoDependencies;
+                    if (tool == "add_track" || tool == "remove_track" || tool == "move_track")
+                        dependencies.structure = true;
+                    if (tool == "set_track_locked")
+                        dependencies.locks.insert(track);
+                    // Clip edits can also change indices of linked clips on other tracks.
+                    if (tool == "split_clip" || tool == "delete_clip" || tool == "move_clip"
+                        || tool == "ripple_delete_range" || tool == "blade_all_tracks"
+                        || tool == "ripple_insert_clip" || tool == "add_text_overlay")
+                        priorClipMutation = true;
+                }
+                if (!errors.isEmpty()) return setError(err, errors.join("\n")), QJsonObject{};
+                return {{"ok", true}, {"executedCount", 0}, {"results", QJsonArray{}},
+                        {"dryRun", true}, {"validatedCount", ops.size()}, {"warnings", warnings}};
             }
             QJsonArray results;
             const bool committed = timeline()->runAtomicEdit(args.value("label").toString("Batch edit"), [&] {
@@ -2532,8 +2684,10 @@ void McpEditorTools::registerAnimationWrites()
             if (!committed) return {};
             return {{"ok", true}, {"executedCount", results.size()}, {"results", results}};
         })
-    }, allRequired({{"ok", boolField}, {"executedCount", integerField},
-        {"results", arrayField(allRequired({{"index", integerField}, {"tool", stringField}, {"result", object}}))}})));
+    }, outputSchemaOf({{"ok", boolField}, {"executedCount", integerField},
+        {"dryRun", boolField}, {"validatedCount", integerField}, {"warnings", arrayField(stringField)},
+        {"results", arrayField(allRequired({{"index", integerField}, {"tool", stringField}, {"result", object}}))}},
+        {"ok", "executedCount", "results"})));
 }
 
 namespace {
@@ -2568,8 +2722,319 @@ QJsonObject duckingProperties(bool input)
 }
 }
 
+void McpEditorTools::registerAssetReads()
+{
+    using namespace asset_search;
+    using Library = vfxfootage::VfxFootageLibrary;
+    const QJsonObject object{{"type", "object"}};
+    const QJsonObject limit{{"type", "integer"}, {"minimum", 1}, {"maximum", 100}};
+    const auto listSchema = allRequired({{"ok", boolField}, {"count", integerField},
+                                       {"results", arrayField(object)}});
+    const auto result = [](const QJsonArray &items) -> QJsonObject {
+        return {{"ok", true}, {"count", items.size()}, {"results", items}};
+    };
+    const auto roots = [this] {
+        auto paths = AssetSearchSettings::load().allowedLocalDirs;
+        paths << Library::defaultDirectory();
+        if (m_window) {
+            if (!m_window->m_projectFilePath.isEmpty()) {
+                const auto base = QFileInfo(QFileInfo(m_window->m_projectFilePath).absolutePath()).canonicalFilePath();
+                const auto home = QDir(QDir::homePath()).canonicalPath();
+                const QDir projectDir(base);
+                QDir parent(projectDir);
+                const QFileInfo downloads(projectDir.filePath("_downloaded_assets"));
+                if (!base.isEmpty() && !projectDir.isRoot() && parent.cdUp() && !parent.isRoot()
+                    && base.compare(home, Qt::CaseInsensitive) != 0
+                    && parent.absolutePath().compare(home, Qt::CaseInsensitive) != 0
+                    && downloads.isDir() && !downloads.isSymLink() && !downloads.isJunction()
+                    && downloads.canonicalFilePath() == downloads.absoluteFilePath()) {
+                    paths << downloads.absoluteFilePath();
+                }
+            }
+            for (const auto &asset : m_window->m_mediaPool.assets())
+                if (QFileInfo(asset.filePath).isFile()) paths << asset.filePath;
+        }
+        return paths;
+    };
+    // validateBatchValue includes rejectUnknownArguments on closed object schemas.
+    const auto read = [this](const QString &name, const QString &description, const QJsonObject &input,
+                             const QJsonObject &output, ToolHandler handler, bool local = true) {
+        m_registry->registerTool(withOutputSchema({name, description, input,
+            [=](const QJsonObject &args, QString *err) -> QJsonObject {
+                if (!validateBatchValue(args, input, name, err)) return {};
+                if (local && !AssetSearchSettings::load().enableLocalSearch)
+                    return setError(err, "Local asset search disabled"), QJsonObject{};
+                return handler(args, err);
+            }
+        }, output));
+    };
+    read("get_asset_search_settings", "素材検索の許可範囲と API キー設定の有無を確認する。",
+        objectSchema(), allRequired({{"ok", boolField}, {"enableLocalSearch", boolField},
+            {"enableExternalSearch", boolField}, {"allowPaidProviders", boolField},
+            {"allowAutoDownload", boolField}, {"allowedLocalDirs", arrayField(stringField)}, {"providers", object}}),
+        [](const QJsonObject &, QString *) {
+            auto info = AssetSearchSettings::load().toSafeJson();
+            info["ok"] = true;
+            return info;
+        }, false);
+
+    read("search_media_pool", "登録素材を名前・タグ・評価・使用状況で検索する。",
+        objectSchema({{"query", stringField}, {"type", stringField}, {"limit", limit},
+            {"minStars", QJsonObject{{"type", "integer"}, {"minimum", 0}, {"maximum", 5}}},
+            {"favoritesOnly", boolField}, {"unusedOnly", boolField}}), listSchema,
+        [this, result](const QJsonObject &args, QString *err) -> QJsonObject {
+            if (!m_window || !timeline()) return setError(err, "Editor unavailable"), QJsonObject{};
+            QSet<QString> used;
+            if (args["unusedOnly"].toBool()) {
+                const auto collect = [&](const auto &tracks) {
+                    for (auto *track : tracks)
+                        if (track) for (const auto &clip : track->clips()) used.insert(clip.filePath);
+                };
+                collect(timeline()->videoTracks());
+                collect(timeline()->audioTracks());
+            }
+            QJsonArray items;
+            for (const auto &a : m_window->m_mediaPool.search(args["query"].toString())) {
+                const bool favorite = a.flag == mediapool::AssetFlag::Favorite;
+                const auto type = mediapool::mediaTypeToString(a.type);
+                if (used.contains(a.filePath) || (args["favoritesOnly"].toBool() && !favorite)
+                    || a.stars < args["minStars"].toInt()
+                    || (!args["type"].toString().isEmpty() && args["type"] != "all" && args["type"] != type)) continue;
+                items.append(QJsonObject{{"id", a.id}, {"filePath", a.filePath}, {"name", a.displayName},
+                    {"type", type}, {"stars", a.stars}, {"favorite", favorite}, {"tags", QJsonArray::fromStringList(a.tags)},
+                    {"durationSec", a.durationMs / 1000.0}, {"width", a.width}, {"height", a.height}});
+                if (items.size() >= args["limit"].toInt(30)) break;
+            }
+            return result(items);
+        });
+
+    const auto catalog = objectSchema({{"query", stringField}, {"category", stringField}});
+    read("list_vfx_footage", "VFX 素材をカテゴリ・名前・タグで検索する。", catalog, listSchema,
+        [result](const QJsonObject &args, QString *) {
+            QJsonArray items;
+            const auto root = Library::defaultDirectory();
+            for (const auto &fi : QDir(root).entryInfoList(QDir::Files | QDir::NoSymLinks)) {
+                if (!Library::isSupportedVideoFile(fi.fileName())
+                    || !isPathWithinAllowedRoots(fi.absoluteFilePath(), {root})) continue;
+                const auto category = Library::inferCategory(fi.fileName());
+                const auto tags = Library::inferTags(fi.fileName(), category);
+                if ((!args["category"].toString().isEmpty() && args["category"] != category)
+                    || !(fi.fileName() + " " + tags.join(" ")).contains(args["query"].toString(), Qt::CaseInsensitive)) continue;
+                items.append(QJsonObject{{"name", fi.completeBaseName()}, {"filePath", fi.canonicalFilePath()},
+                    {"category", category}, {"tags", QJsonArray::fromStringList(tags)}});
+            }
+            return result(items);
+        });
+    read("list_motion_templates", "組み込みモーションテンプレートを検索する。", catalog,
+        allRequired({{"ok", boolField}, {"count", integerField}, {"results", arrayField(object)},
+                     {"templates", arrayField(object)}}),
+        [result](const QJsonObject &args, QString *) {
+            QJsonArray items;
+            for (const auto &p : mogrtpack::builtinPresets()) {
+                if ((!args["category"].toString().isEmpty() && args["category"] != p.category)
+                    || !(p.id + " " + p.displayName).contains(args["query"].toString(), Qt::CaseInsensitive)) continue;
+                items.append(QJsonObject{{"id", p.id}, {"name", p.displayName}, {"category", p.category},
+                    {"displayName", p.displayName}, {"defaultDurationSec", p.defaultDurationSec}, {"filePath", "motion:" + p.id}});
+            }
+            auto out = result(items);
+            out["templates"] = items;
+            return out;
+        }, false);
+
+    const QJsonObject mediaType{{"type", "string"}, {"enum", QJsonArray{"any", "video", "audio", "image"}}};
+    const QJsonObject search{{"query", stringField}, {"mediaType", mediaType}, {"maxResults", limit}};
+    read("search_local_assets", "登録ファイルと許可フォルダを横断検索。mediaType は any/video/audio/image。",
+        objectSchema(search), allRequired({{"ok", boolField}, {"results", arrayField(object)},
+            {"count", integerField}, {"truncated", boolField}}),
+        [roots, result](const QJsonObject &args, QString *) {
+            bool truncated = false;
+            QJsonArray items;
+            for (const auto &h : searchLocalDirectories(roots(), args["query"].toString(),
+                    args["mediaType"].toString(), args["maxResults"].toInt(30), &truncated)) {
+                items.append(QJsonObject{{"filePath", h.filePath}, {"fileName", h.fileName},
+                    {"folderName", h.folderName}, {"mediaType", h.mediaType}, {"modifiedIso", h.modifiedIso},
+                    {"fileSizeBytes", h.fileSizeBytes}, {"width", h.width}, {"height", h.height}});
+            }
+            auto out = result(items);
+            out["truncated"] = truncated;
+            return out;
+        });
+
+    const auto preview = schemaWithRequired({{"filePath", stringField}, {"maxWidth",
+        QJsonObject{{"type", "integer"}, {"minimum", 1}, {"maximum", 1280}}}}, {"filePath"});
+    m_registry->registerTool(withOutputSchema({
+        "preview_local_asset", "許可済み画像・動画・音声波形・motion:ID の縮小 PNG を返す。",
+        preview, {}, [roots, preview](const QJsonObject &args, QString *err, QJsonArray *content) -> QJsonObject {
+            if (!validateBatchValue(args, preview, "preview_local_asset", err)) return {};
+            if (!content || !AssetSearchSettings::load().enableLocalSearch)
+                return setError(err, "Local preview disabled or unavailable"), QJsonObject{};
+            auto path = args["filePath"].toString();
+            const int width = args["maxWidth"].toInt(480);
+            double duration = 0;
+            QImage image;
+            if (path.startsWith("motion:")) {
+                const auto preset = mogrtpack::findPreset(path.mid(7));
+                if (preset.id.isEmpty()) return setError(err, "Unknown template"), QJsonObject{};
+                mogrtpack::MotionTemplateParams params;
+                params.templateId = preset.id;
+                params.title = preset.defaultTitle;
+                params.subtitle = preset.defaultSubtitle;
+                params.accentColor = preset.accentColor;
+                duration = preset.defaultDurationSec;
+                image = mogrtpack::renderTemplateFrame(params, QSize(960, 540), 0.5);
+            } else {
+                path = allowedCanonicalPath(path, roots());
+                if (path.isEmpty()) return setError(err, "Path outside allowed roots"), QJsonObject{};
+                const auto kind = localMediaType(path);
+                if (!QFileInfo(path).isFile() || kind.isEmpty())
+                    return setError(err, "Invalid asset"), QJsonObject{};
+                if (Library::isSupportedVideoFile(path)) {
+                    image = Library::representativeFrame(path, &duration);
+                } else if (kind == "video") {
+                    image = libavcore::grabFrameAt(path, 0.0, QSize(width, 1280));
+                } else if (kind == "audio") {
+                    const auto wave = WaveformGenerator::generate(path, 20);
+                    if (wave.isEmpty()) return setError(err, "No audio waveform"), QJsonObject{};
+                    duration = wave.duration;
+                    image = QImage(width, 120, QImage::Format_RGB32);
+                    image.fill(QColor(24, 29, 36));
+                    QPainter painter(&image);
+                    painter.setPen(QColor(105, 212, 205));
+                    for (int x = 0; x < width; ++x) {
+                        const auto n = wave.peaks.size();
+                        const auto begin = x * n / width;
+                        const auto end = qMax(begin + 1, (x + 1) * n / width);
+                        float peak = 0;
+                        for (auto i = begin; i < end; ++i) peak = qMax(peak, wave.peaks.at(i));
+                        const int y = qRound(peak * 56);
+                        painter.drawLine(x, 60 - y, x, 60 + y);
+                    }
+                } else {
+                    QImageReader reader(path);
+                    if (reader.size().width() > width) reader.setScaledSize(reader.size().scaled(width, 1280, Qt::KeepAspectRatio));
+                    image = reader.read();
+                }
+            }
+            if (image.isNull()) return setError(err, "No preview available"), QJsonObject{};
+            if (image.width() > width || image.height() > 1280)
+                image = image.scaled(width, 1280, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+            return pngResponse(image, content, err, {{"filePath", path}, {"durationSec", duration}});
+        }
+    }, allRequired({{"ok", boolField}, {"width", integerField}, {"height", integerField},
+        {"byteSize", integerField}, {"base64Bytes", integerField}, {"filePath", stringField}, {"durationSec", numberField}})));
+
+    const auto candidate = allRequired({{"candidateId", stringField}, {"downloadable", boolField},
+        {"id", stringField}, {"provider", stringField}, {"tier", stringField}, {"mediaType", mediaType},
+        {"title", stringField}, {"author", stringField}, {"license", stringField},
+        {"sourceUrl", stringField}, {"previewUrl", stringField}, {"attributionRequired", boolField},
+        {"durationSec", numberField}, {"width", integerField}, {"height", integerField}});
+    read("search_external_assets", "外部ストック候補を検索。tier=free/paid/all。downloadable=true の候補は candidateId で取得できる。",
+        schemaWithRequired(mergedProperties(search, {{"tier", stringField}, {"provider", stringField}}), {"query"}),
+        allRequired({{"ok", boolField}, {"results", arrayField(candidate)}, {"count", integerField},
+                     {"skippedProviders", arrayField(stringField)}, {"warnings", arrayField(stringField)}}),
+        [this, result](const QJsonObject &args, QString *err) -> QJsonObject {
+            QStringList skipped, warnings;
+            const auto hits = searchExternalProviders(AssetSearchSettings::load(), args["query"].toString(),
+                args["mediaType"].toString(), args["tier"].toString(), args["provider"].toString(),
+                args["maxResults"].toInt(20), &skipped, &warnings, err, m_assetSearchEndpointsForTest);
+            if (err && !err->isEmpty()) return {};
+            QJsonArray items;
+            constexpr int maxCachedCandidates = 256;
+            for (const auto &h : hits) {
+                if (m_assetCandidateOrder.size() == maxCachedCandidates)
+                    m_assetCandidates.remove(m_assetCandidateOrder.dequeue());
+                const auto id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+                m_assetCandidates.insert(id, h);
+                m_assetCandidateOrder.enqueue(id);
+                items.append(QJsonObject{{"candidateId", id}, {"downloadable", !h.downloadUrl.isEmpty()},
+                    {"id", h.id}, {"provider", h.provider}, {"tier", h.tier},
+                    {"mediaType", h.mediaType}, {"title", h.title}, {"author", h.author}, {"license", h.license},
+                    {"sourceUrl", h.sourceUrl}, {"previewUrl", h.previewUrl},
+                    {"attributionRequired", h.attributionRequired}, {"durationSec", h.durationSec},
+                    {"width", h.width}, {"height", h.height}});
+            }
+            auto out = result(items);
+            out["skippedProviders"] = QJsonArray::fromStringList(skipped);
+            out["warnings"] = QJsonArray::fromStringList(warnings);
+            return out;
+        }, false);
+}
+
+void McpEditorTools::registerAssetWrite()
+{
+    using namespace asset_search;
+    const auto input = schemaWithRequired({{"candidateId", stringField}, {"approvedByUser", boolField},
+        {"importToTimeline", boolField}}, {"candidateId"});
+    m_registry->registerTool(withOutputSchema({
+        "download_external_asset",
+        "検索で発行された candidateId を指定。自動取得無効時は候補提示後に approvedByUser=true で確認画面を開く。保存済みプロジェクトが必要。",
+        input, guardedWrite("download_external_asset",
+        [this, input](const QJsonObject &args, QString *err) -> QJsonObject {
+            if (!validateBatchValue(args, input, "download_external_asset", err)) return {};
+            if (!m_window || !timeline()) return setError(err, "Editor unavailable"), QJsonObject{};
+            const auto it = m_assetCandidates.constFind(args["candidateId"].toString());
+            if (it == m_assetCandidates.cend()) return setError(err, "Unknown asset candidateId"), QJsonObject{};
+            const auto h = it.value(); // A nested event loop can run searches and evict entries.
+            if (h.downloadUrl.isEmpty()) return setError(err, "Asset candidate is not downloadable"), QJsonObject{};
+            const auto project = m_window->m_projectFilePath;
+            const auto base = project.isEmpty() ? QString() : QFileInfo(project).absolutePath();
+            const auto settings = AssetSearchSettings::load();
+            const bool place = args["importToTimeline"].toBool();
+            auto r = downloadExternalAsset(settings, h, base, false, m_allowLoopbackForTest);
+            if (r.needsApproval && args["approvedByUser"].toBool()) {
+                QMessageBox approval(QMessageBox::Question, "外部素材の取得",
+                    place ? "ダウンロードしてタイムラインに配置しますか？" : "ダウンロードしますか？",
+                    QMessageBox::Yes | QMessageBox::No, m_window);
+                approval.setTextFormat(Qt::PlainText);
+                approval.setInformativeText(QStringList{QUrl(h.downloadUrl).host(), h.provider,
+                    h.title.simplified().left(160), h.author.simplified().left(160),
+                    h.license.simplified().left(160)}.join("\n"));
+                approval.setDefaultButton(QMessageBox::No);
+                if (approval.exec() != QMessageBox::Yes)
+                    return {{"ok", false}, {"needsApproval", false}, {"reason", "User declined the download"}};
+                if (project != m_window->m_projectFilePath)
+                    return setError(err, "Project changed"), QJsonObject{};
+                r = downloadExternalAsset(AssetSearchSettings::load(), h, base, true, m_allowLoopbackForTest);
+            }
+            if (r.needsApproval) return {{"ok", false}, {"needsApproval", true}};
+            if (!r.ok) return setError(err, r.error), QJsonObject{};
+            QJsonObject response{{"ok", true}, {"needsApproval", false}, {"savedPath", r.savedPath},
+                {"creditsJsonPath", r.creditsJsonPath}, {"creditsTextPath", r.creditsTextPath}, {"imported", false}};
+            if (place) {
+                QString failure;
+                Timeline::MediaImportResult added;
+                if (project != m_window->m_projectFilePath || !timeline()
+                    || !timeline()->importMedia(r.savedPath, 0, -1, &added, &failure, Timeline::ImportMediaKind::Auto)) {
+                    response["ok"] = false;
+                    response["importError"] = failure.isEmpty() ? QString("Project changed") : failure;
+                    return response;
+                }
+                m_window->hideWelcomeScreen();
+                m_window->updateStatusInfo();
+                m_window->updateEditActions();
+                response["imported"] = true;
+            }
+            return response;
+        })
+    }, outputSchemaOf({{"ok", boolField}, {"needsApproval", boolField}, {"savedPath", stringField},
+        {"creditsJsonPath", stringField}, {"creditsTextPath", stringField}, {"imported", boolField},
+        {"importError", stringField}, {"reason", stringField}}, {"ok", "needsApproval"})));
+}
+
 void McpEditorTools::registerCatalogAndPipelineReads()
 {
+    const auto style = allRequired({{"id", stringField}, {"name", stringField}, {"tagline", stringField},
+        {"cuttingGuide", stringField}, {"colorGuide", stringField}, {"transitionGuide", stringField},
+        {"audioGuide", stringField}, {"avoidGuide", stringField}, {"recommendedTools", arrayField(stringField)}});
+    m_registry->registerTool(withOutputSchema({
+        "list_edit_styles", "おまかせ編集のスタイル、編集方針、推奨ツールを返す。", objectSchema(),
+        [](const QJsonObject &args, QString *err) -> QJsonObject {
+            if (!rejectUnknownArguments(args, {}, err)) return {};
+            const auto styles = ai_edit::editStylePresetsToJson();
+            return {{"ok", true}, {"styles", styles}, {"count", styles.size()}};
+        }
+    }, allRequired({{"ok", boolField}, {"styles", arrayField(style)}, {"count", integerField}})));
+
     const auto transition = allRequired({{"name", stringField}, {"gpuAccelerated", boolField},
         {"supportsFeatherBorder", boolField}, {"defaultDurationSec", numberField}});
     m_registry->registerTool(withOutputSchema({
@@ -2716,6 +3181,7 @@ void McpEditorTools::registerReadTools()
         return;
     registerAnimationReads();
     registerCatalogAndPipelineReads();
+    registerAssetReads();
 
     m_registry->registerTool(withOutputSchema({
         QStringLiteral("get_sequences"),
@@ -3427,6 +3893,7 @@ void McpEditorTools::registerWriteTools()
         return;
     registerAnimationWrites();
     registerDuckingWrite();
+    registerAssetWrite();
 
     m_registry->registerTool(withOutputSchema({
         QStringLiteral("import_edl"),
@@ -8011,29 +8478,6 @@ void McpEditorTools::registerWriteTools()
                     {QStringLiteral("decodeRoute"), info.decodeRoute},
                     {QStringLiteral("vendorSdkAvailable"), info.vendorSdkAvailable},
                     {QStringLiteral("error"), info.error}
-                };
-            }
-        });
-        // 9. Wave 90: list_motion_templates (81)
-        reg->registerTool({
-            QStringLiteral("list_motion_templates"),
-            QStringLiteral("組み込みアニメーション MOGRT テンプレート一覧（10種）を返す。"),
-            schemaWithRequired(QJsonObject{}, {}),
-            [](const QJsonObject &, QString *) -> QJsonObject {
-                const auto presets = mogrtpack::builtinPresets();
-                QJsonArray arr;
-                for (const auto &p : presets) {
-                    arr.append(QJsonObject{
-                        {QStringLiteral("id"), p.id},
-                        {QStringLiteral("category"), p.category},
-                        {QStringLiteral("displayName"), p.displayName},
-                        {QStringLiteral("defaultDurationSec"), p.defaultDurationSec}
-                    });
-                }
-                return QJsonObject{
-                    {QStringLiteral("ok"), true},
-                    {QStringLiteral("count"), presets.size()},
-                    {QStringLiteral("templates"), arr}
                 };
             }
         });

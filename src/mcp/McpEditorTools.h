@@ -3,10 +3,13 @@
 #include <QHash>
 #include <QJsonObject>
 #include <QMetaObject>
+#include <QQueue>
 #include <QString>
 
 #include "McpToolRegistry.h"
+#include "../ai/AssetSearchService.h"
 
+int runMcpSelftest();
 class MainWindow;
 class Timeline;
 class RenderQueue;
@@ -55,6 +58,13 @@ private:
     QMetaObject::Connection m_exportCompletedConnection;
     QString m_activeWriteTool;
     QString m_pendingBatchTool;
+    friend int ::runMcpSelftest();
+    bool m_allowLoopbackForTest = false;
+    QMap<QString, QString> m_assetSearchEndpointsForTest;
+    QHash<QString, asset_search::ExternalAssetHit> m_assetCandidates;
+    QQueue<QString> m_assetCandidateOrder;
+    void registerAssetReads();
+    void registerAssetWrite();
     void registerCatalogAndPipelineReads();
     void registerDuckingWrite();
     void registerAnimationReads();
