@@ -1,3 +1,4 @@
+#include "McpEditPrompts.h"
 #include "McpHttpServer.h"
 
 #include "McpToolRegistry.h"
@@ -178,7 +179,7 @@ McpHttpServer::McpHttpServer(McpToolRegistry* registry, QObject* parent)
     , m_server(new QTcpServer(this))
     , m_idleTimer(new QTimer(this))
     , m_registry(registry)
-    , m_protocol(registry, ServerInfo{})
+    , m_protocol(registry, ServerInfo{}, makeEditPromptProvider())
 {
     connect(m_server, &QTcpServer::newConnection,
             this, &McpHttpServer::onNewConnection);

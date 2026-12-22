@@ -3,6 +3,7 @@
 #include "ai/AiEditPresets.h"
 #include <QDockWidget>
 #include <QColor>
+#include <QHash>
 #include <QElapsedTimer>
 #include <QProcess>
 #include <QProcessEnvironment>
@@ -13,6 +14,7 @@ class MainWindow;
 class Timeline;
 class QEvent;
 class QLabel;
+class QButtonGroup;
 class QPlainTextEdit;
 class QComboBox;
 class QCheckBox;
@@ -86,7 +88,7 @@ private slots:
 private:
     friend int runMcpSelftest();
     Timeline *editorTimeline() const;
-    QString promptForSend(const QString &prompt, bool approved = false, bool refine = false) const;
+    QString promptForSend(const QString &prompt, bool approved = false, bool refine = false);
     void setupEditModes(QVBoxLayout *layout);
     void setFollowUps(bool plan, bool refine);
     void submitPrompt(const QString &prompt, bool approved = false, bool refine = false);
@@ -97,7 +99,13 @@ private:
     QCheckBox *m_planFirst = nullptr;
     QPushButton *m_executePlan = nullptr;
     QComboBox *m_styleCombo = nullptr;
-    QList<QPushButton *> m_styleButtons;
+    QHash<QString, QPushButton *> m_styleButtons;
+    QButtonGroup *m_styleGroup = nullptr;
+    QLabel *m_styleDesc = nullptr;
+    void refreshEditStyles(const QString &preferredId = {});
+    void setStyleItem(int index, const ai_edit::EditStylePreset &style);
+    void syncEditStyle();
+    void updateStyleLayout(const QSize &size);
     QComboBox *m_intensity = nullptr;
     QComboBox *m_scope = nullptr;
     QCheckBox *m_visualCheck = nullptr;

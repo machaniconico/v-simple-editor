@@ -3027,7 +3027,7 @@ void McpEditorTools::registerCatalogAndPipelineReads()
         {"cuttingGuide", stringField}, {"colorGuide", stringField}, {"transitionGuide", stringField},
         {"audioGuide", stringField}, {"avoidGuide", stringField}, {"recommendedTools", arrayField(stringField)}});
     m_registry->registerTool(withOutputSchema({
-        "list_edit_styles", "おまかせ編集のスタイル、編集方針、推奨ツールを返す。", objectSchema(),
+        "list_edit_styles", "おまかせ編集の標準・カスタムスタイル、編集方針、推奨ツールを返す。", objectSchema(),
         [](const QJsonObject &args, QString *err) -> QJsonObject {
             if (!rejectUnknownArguments(args, {}, err)) return {};
             const auto styles = ai_edit::editStylePresetsToJson();
