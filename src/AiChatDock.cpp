@@ -1,6 +1,7 @@
 #include "AiChatDock.h"
 #include "ai/AssetSearchService.h"
 #include "ai/AssetSearchSettingsDialog.h"
+#include "ai/EditStyleManagerDialog.h"
 
 #include "MainWindow.h"
 #include "UndoManager.h"
@@ -228,6 +229,7 @@ AiChatDock::AiChatDock(MainWindow *mainWindow, mcp::McpHttpServer *server,
     });
     auto *models = new QHBoxLayout();
     models->setSpacing(6);
+    m_modelCombo->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
     models->addWidget(m_providerCombo);
     models->addWidget(m_modelCombo, 1);
     layout->addLayout(models);
@@ -397,41 +399,53 @@ void AiChatDock::setupEditModes(QVBoxLayout *outer)
     m_styleCombo = new QComboBox(panel);
     m_styleCombo->setObjectName("AiChatStyleCombo");
     m_styleCombo->setAccessibleName("編集スタイル");
-    creative->addWidget(m_styleCombo);
-    auto *styles = new QButtonGroup(panel);
+    m_styleCombo->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    auto *styleRow = new QHBoxLayout;
+    auto *manage = new QPushButton("スタイル管理…", panel);
+    manage->setObjectName("AiChatStyleManageButton");
+    manage->setAccessibleName("編集スタイルを管理");
+    styleRow->addWidget(m_styleCombo, 1);
+    styleRow->addWidget(manage);
+    creative->addLayout(styleRow);
+    setTabOrder(m_styleCombo, manage);
+    connect(manage, &QPushButton::clicked, this, [this, manage] {
+        auto *dialog = new EditStyleManagerDialog(this, m_styleCombo->currentData().toString());
+        dialog->setAttribute(Qt::WA_DeleteOnClose);
+        connect(dialog, &EditStyleManagerDialog::stylesChanged, this, [this] {
+            refreshEditStyles();
+            setFollowUps(false, false);
+        });
+        connect(dialog, &QDialog::finished, manage, [manage] { manage->setFocus(); });
+        dialog->open();
+    });
+    m_styleGroup = new QButtonGroup(panel);
     auto *styleGrid = new QGridLayout;
     styleGrid->setSpacing(4);
     creative->addLayout(styleGrid);
-    for (const auto &preset : ai_edit::editStylePresets()) {
-        const int i = m_styleCombo->count();
-        m_styleCombo->addItem(preset.name, preset.id);
-        m_styleCombo->setItemData(i, preset.tagline, Qt::ToolTipRole);
+    for (const auto &preset : ai_edit::builtInEditStylePresets()) {
+        const int i = int(m_styleButtons.size());
         auto *button = new QPushButton(preset.name, panel);
         button->setObjectName(QStringLiteral("AiChatStyleButton%1").arg(i));
         button->setAccessibleName(preset.name);
         button->setToolTip(preset.tagline);
         button->setCheckable(true);
         button->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
-        styles->addButton(button);
-        m_styleButtons.append(button);
+        m_styleGroup->addButton(button);
+        m_styleButtons.insert(preset.id, button);
         styleGrid->addWidget(button, i / 4, i % 4);
-        connect(button, &QPushButton::clicked, this, [this, i] { m_styleCombo->setCurrentIndex(i); });
+        connect(button, &QPushButton::clicked, this, [this, id = preset.id] {
+            m_styleCombo->setCurrentIndex(m_styleCombo->findData(id));
+        });
     }
-    auto *desc = new QLabel(panel);
-    desc->setObjectName("AiChatStyleDescLabel");
-    desc->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
-    creative->addWidget(desc);
-    const auto showStyle = [this, desc](int index) {
-        m_styleButtons.at(index)->setChecked(true);
-        desc->setText(m_styleCombo->itemData(index, Qt::ToolTipRole).toString());
-        desc->setToolTip(desc->text());
-        m_styleCombo->setToolTip(desc->text());
-    };
-    m_styleCombo->setCurrentIndex(qMax(0, m_styleCombo->findData(prefs.value("aiChatStyleId"))));
-    showStyle(m_styleCombo->currentIndex());
-    connect(m_styleCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this, showStyle](int i) {
+    m_styleDesc = new QLabel(panel);
+    m_styleDesc->setTextFormat(Qt::PlainText);
+    m_styleDesc->setObjectName("AiChatStyleDescLabel");
+    m_styleDesc->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    creative->addWidget(m_styleDesc);
+    refreshEditStyles(prefs.value("aiChatStyleId", "youtube_explainer").toString());
+    connect(m_styleCombo, &QComboBox::currentIndexChanged, this, [this](int i) {
         if (i < 0) return;
-        showStyle(i);
+        syncEditStyle();
         QSettings("VSimpleEditor", "Preferences").setValue("aiChatStyleId", m_styleCombo->currentData());
         setFollowUps(false, false);
     });
@@ -451,7 +465,8 @@ void AiChatDock::setupEditModes(QVBoxLayout *outer)
             QSettings("VSimpleEditor", "Preferences").setValue(setting, i);
             setFollowUps(false, false);
         });
-        adjust->addWidget(box);
+        box->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+        adjust->addWidget(box, key == "Scope" ? 2 : 1);
         return box;
     };
     m_intensity = combo("Intensity", "強さ", {"控えめ", "標準", "しっかり"}, 1);
@@ -578,6 +593,75 @@ QString AiChatDock::composePromptWithContext(const QString &userPrompt, const QS
     return contextHeader.trimmed().isEmpty() ? userPrompt : contextHeader.trimmed() + "\n\n" + userPrompt;
 }
 
+void AiChatDock::setStyleItem(int index, const ai_edit::EditStylePreset &style)
+{
+    m_styleCombo->setItemText(index, style.name);
+    m_styleCombo->setItemData(index, style.tagline, Qt::UserRole + 1);
+    const auto tip = style.tagline.isEmpty() ? QString()
+        : QStringLiteral("<span>%1</span>").arg(style.tagline.toHtmlEscaped());
+    m_styleCombo->setItemData(index, tip, Qt::ToolTipRole);
+}
+
+void AiChatDock::refreshEditStyles(const QString &preferredId)
+{
+    const auto id = preferredId.isEmpty() ? m_styleCombo->currentData().toString() : preferredId;
+    const QSignalBlocker blocked(m_styleCombo);
+    m_styleCombo->clear();
+    QString loadError;
+    for (const auto &style : ai_edit::editStylePresets(&loadError)) {
+        m_styleCombo->addItem(style.name, style.id);
+        setStyleItem(m_styleCombo->count() - 1, style);
+    }
+    int index = m_styleCombo->findData(id);
+    if (!loadError.isEmpty()) {
+        appendLog(loadError, QColor(Qt::red));
+        if (index < 0) {
+            // Keep the unavailable ID selected so a retry cannot send a different style.
+            index = m_styleCombo->count();
+            m_styleCombo->addItem("読み込み不可 / " + id, id);
+        }
+    } else if (index < 0) {
+        index = m_styleCombo->findData("free_creative");
+        QSettings("VSimpleEditor", "Preferences").setValue("aiChatStyleId", "free_creative");
+    }
+    m_styleCombo->setCurrentIndex(index);
+    syncEditStyle();
+    updateStyleLayout(size());
+}
+
+void AiChatDock::syncEditStyle()
+{
+    const auto id = m_styleCombo->currentData().toString();
+    m_styleGroup->setExclusive(false);
+    for (auto it = m_styleButtons.begin(); it != m_styleButtons.end(); ++it)
+        it.value()->setChecked(it.key() == id);
+    m_styleGroup->setExclusive(true);
+    const auto text = m_styleCombo->currentData(Qt::ToolTipRole).toString();
+    m_styleDesc->setText(m_styleCombo->currentData(Qt::UserRole + 1).toString());
+    m_styleDesc->setToolTip(text);
+    m_styleCombo->setToolTip(text);
+}
+
+void AiChatDock::updateStyleLayout(const QSize &size)
+{
+    int widest = 0;
+    bool gridFocus = false;
+    for (auto *button : m_styleButtons) {
+        widest = qMax(widest, button->sizeHint().width());
+        gridFocus |= button->hasFocus();
+    }
+    const bool small = size.height() < 30 * fontMetrics().height() || size.width() < 4 * widest + 32;
+    const bool showCombo = small || m_styleCombo->count() > m_styleButtons.size();
+    const bool comboFocus = m_styleCombo->hasFocus();
+    m_styleCombo->setVisible(showCombo);
+    for (auto *button : m_styleButtons) button->setVisible(!small);
+    if (small && gridFocus) m_styleCombo->setFocus();
+    if (!showCombo && comboFocus) {
+        if (auto *button = m_styleButtons.value(m_styleCombo->currentData().toString())) button->setFocus();
+    }
+    m_modeStack->updateGeometry();
+}
+
 void AiChatDock::resizeEvent(QResizeEvent *event)
 {
     QDockWidget::resizeEvent(event);
@@ -590,19 +674,7 @@ void AiChatDock::resizeEvent(QResizeEvent *event)
         || event->size().width() < 2 * widest + 24;
     const bool recipeFocus = m_recipeCombo->hasFocus() || m_applyRecipeButton->hasFocus()
         || m_recipeButtons.contains(qobject_cast<QPushButton *>(QApplication::focusWidget()));
-    const bool styleFocus = m_styleCombo->hasFocus()
-        || m_styleButtons.contains(qobject_cast<QPushButton *>(QApplication::focusWidget()));
-    int styleWidth = 0;
-    for (auto *button : m_styleButtons) styleWidth = qMax(styleWidth, button->sizeHint().width());
-    const bool small = event->size().height() < 30 * fontMetrics().height()
-        || event->size().width() < 4 * styleWidth + 32;
-    const bool changeStyleFocus = styleFocus && small == m_styleCombo->isHidden();
-    m_styleCombo->setVisible(small);
-    for (auto *button : m_styleButtons) button->setVisible(!small);
-    if (changeStyleFocus && m_styleCombo->currentIndex() >= 0) {
-        if (small) m_styleCombo->setFocus();
-        else m_styleButtons.at(m_styleCombo->currentIndex())->setFocus();
-    }
+    updateStyleLayout(event->size());
     const bool recipeChanged = compact == m_recipeCombo->isHidden();
     m_recipeCombo->setVisible(compact);
     m_applyRecipeButton->setVisible(compact);
@@ -1181,7 +1253,7 @@ bool AiChatDock::writeMcpConfig()
     return writeOk;
 }
 
-QString AiChatDock::promptForSend(const QString &prompt, bool approved, bool refine) const
+QString AiChatDock::promptForSend(const QString &prompt, bool approved, bool refine)
 {
     const auto mode = editMode();
     const auto header = m_attachContextCheck->isChecked()
@@ -1193,10 +1265,24 @@ QString AiChatDock::promptForSend(const QString &prompt, bool approved, bool ref
         return ai_edit::composePrecisePrompt(prompt, header, {}, assets);
     if (refine)
         return ai_edit::composeRefinementPrompt(prompt, header, m_visualCheck->isChecked());
-    if (mode == ai_edit::EditMode::Creative)
-        return ai_edit::composeCreativePrompt(prompt, header, {m_styleCombo->currentData().toString(),
+    if (mode == ai_edit::EditMode::Creative) {
+        const auto id = m_styleCombo->currentData().toString();
+        QString loadError;
+        const auto resolved = ai_edit::findEditStylePreset(id, &loadError);
+        if (!resolved) {
+            appendLog(loadError.isEmpty()
+                ? QStringLiteral("編集スタイル「%1」が削除されたため、送信を中止しました。スタイルを選び直してください。").arg(id)
+                : QStringLiteral("編集スタイル「%1」を読み込めないため、送信を中止しました。JSON ファイルを確認してください。").arg(id),
+                QColor(Qt::red));
+            refreshEditStyles();
+            return {};
+        }
+        setStyleItem(m_styleCombo->currentIndex(), *resolved);
+        syncEditStyle();
+        return ai_edit::composeCreativePrompt(prompt, header, {resolved->id,
             static_cast<ai_edit::EditIntensity>(m_intensity->currentIndex()),
-            static_cast<ai_edit::EditScope>(m_scope->currentIndex()), m_visualCheck->isChecked()}, assets);
+            static_cast<ai_edit::EditScope>(m_scope->currentIndex()), m_visualCheck->isChecked()}, *resolved, assets);
+    }
     return ai_edit::composePrecisePrompt(prompt, header, {m_planFirst->isChecked(), true}, assets);
 }
 
@@ -1215,6 +1301,8 @@ void AiChatDock::submitPrompt(const QString &prompt, bool approved, bool refine)
 
     const bool creative = editMode() == ai_edit::EditMode::Creative;
     if (!creative && prompt.trimmed().isEmpty()) return;
+    const auto request = promptForSend(prompt, approved, refine);
+    if (request.isEmpty()) return;
     if (creative && !refine && m_scope->currentIndex() == 1) {
         const auto *tl = editorTimeline();
         bool selected = false;
@@ -1354,7 +1442,6 @@ void AiChatDock::submitPrompt(const QString &prompt, bool approved, bool refine)
     if (m_statusTimer)
         m_statusTimer->start();
 
-    const auto request = promptForSend(prompt, approved, refine);
     beginAiTurn(approved || refine);
     if (cli.needsShell) {
 #ifdef Q_OS_WIN

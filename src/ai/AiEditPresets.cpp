@@ -1,9 +1,18 @@
 #include "AiEditPresets.h"
 
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QJsonDocument>
 #include <QJsonObject>
+#include <QLockFile>
+#include <QRegularExpression>
+#include <QSaveFile>
+#include <QSet>
+#include <QStandardPaths>
 
 namespace ai_edit {
-const QList<EditStylePreset>& editStylePresets()
+const QList<EditStylePreset>& builtInEditStylePresets()
 {
     static const QList<EditStylePreset> styles{
         {"youtube_explainer", "YouTube解説", "話の要点をテンポよく伝える",
@@ -34,11 +43,11 @@ const QList<EditStylePreset>& editStylePresets()
     return styles;
 }
 
-const EditStylePreset* findEditStylePreset(const QString& id)
+std::optional<EditStylePreset> findEditStylePreset(const QString& id, QString *loadError)
 {
-    for (const auto &style : editStylePresets())
-        if (style.id == id) return &style;
-    return nullptr;
+    for (const auto &style : editStylePresets(loadError))
+        if (style.id == id) return style;
+    return std::nullopt;
 }
 
 const QList<QuickRefinement>& quickRefinements()
@@ -52,15 +61,212 @@ const QList<QuickRefinement>& quickRefinements()
     return items;
 }
 
-QJsonArray editStylePresetsToJson()
+namespace {
+QString overridePath;
+using Styles = QList<EditStylePreset>;
+
+QJsonObject styleJson(const EditStylePreset &p)
 {
-    QJsonArray result;
-    for (const auto &p : editStylePresets())
-        result.append(QJsonObject{{"id", p.id}, {"name", p.name}, {"tagline", p.tagline},
+    return {{"id", p.id}, {"name", p.name}, {"tagline", p.tagline},
             {"cuttingGuide", p.cuttingGuide}, {"colorGuide", p.colorGuide},
             {"transitionGuide", p.transitionGuide}, {"audioGuide", p.audioGuide},
-            {"avoidGuide", p.avoidGuide}, {"recommendedTools", QJsonArray::fromStringList(p.recommendedTools)}});
+            {"avoidGuide", p.avoidGuide}, {"recommendedTools", QJsonArray::fromStringList(p.recommendedTools)}};
+}
+
+QJsonArray serialize(const Styles &styles)
+{
+    QJsonArray result;
+    for (const auto &p : styles) result.append(styleJson(p));
     return result;
+}
+
+QByteArray encode(const Styles &styles)
+{
+    return QJsonDocument(QJsonObject{{"version", 1}, {"styles", serialize(styles)}}).toJson();
+}
+
+bool fail(QString *error, const QString &message)
+{
+    if (error) *error = message;
+    return false;
+}
+
+bool normalize(EditStylePreset &style, QString *error)
+{
+    static const QRegularExpression pattern(QStringLiteral("^[a-zA-Z][a-zA-Z0-9_]{0,47}$"));
+    style.id = style.id.trimmed();
+    if (!pattern.match(style.id).hasMatch())
+        return fail(error, "ID は英字で始まる半角英数字と _ の48文字以内で指定してください。");
+    style.id = style.id.toLower();
+    for (const auto &builtin : builtInEditStylePresets())
+        if (builtin.id == style.id) return fail(error, "標準スタイルの ID は使用できません: " + style.id);
+    style.name = style.name.trimmed();
+    if (style.name.isEmpty()) return fail(error, "スタイル名を入力してください: " + style.id);
+    style.isCustom = true;
+    return true;
+}
+
+bool validate(Styles &styles, QString *error)
+{
+    if (styles.size() > 64) return fail(error, "カスタムスタイルは64件までです。");
+    QSet<QString> ids;
+    for (auto &style : styles) {
+        if (!normalize(style, error)) return false;
+        if (ids.contains(style.id)) return fail(error, "ID が重複しています: " + style.id);
+        ids.insert(style.id);
+    }
+    return true;
+}
+
+bool decode(const QByteArray &bytes, Styles &styles, QString *error)
+{
+    QJsonParseError parse;
+    const auto doc = QJsonDocument::fromJson(bytes, &parse);
+    if (parse.error != QJsonParseError::NoError)
+        return fail(error, "JSON を確認してください: " + parse.errorString());
+    const auto root = doc.object();
+    if (root.size() != 2 || root.value("version") != 1 || !root.value("styles").isArray())
+        return fail(error, "version が 1 で styles が配列の JSON を指定してください。");
+    const auto rows = root.value("styles").toArray();
+    static const auto fields = styleJson({}).keys();
+    for (const auto &row : rows) {
+        const auto obj = row.toObject();
+        if (!obj.value("id").isString() || !obj.value("name").isString())
+            return fail(error, QStringLiteral("%1件目の id と name は文字列で指定してください。").arg(styles.size() + 1));
+        for (auto it = obj.begin(); it != obj.end(); ++it) {
+            if (!fields.contains(it.key()) || (it.key() == "recommendedTools"
+                    ? !it.value().isArray() : !it.value().isString()))
+                return fail(error, "項目名または型を確認してください: " + it.key());
+        }
+        QStringList tools;
+        for (const auto &tool : obj.value("recommendedTools").toArray()) {
+            if (!tool.isString()) return fail(error, "recommendedTools は文字列の配列で指定してください。");
+            tools.append(tool.toString());
+        }
+        styles.append(EditStylePreset{obj["id"].toString(), obj["name"].toString(), obj["tagline"].toString(),
+            obj["cuttingGuide"].toString(), obj["colorGuide"].toString(), obj["transitionGuide"].toString(),
+            obj["audioGuide"].toString(), obj["avoidGuide"].toString(), tools});
+    }
+    return validate(styles, error);
+}
+
+template<class Modify>
+bool transact(Modify modify, QString *error)
+{
+    const QString path = customEditStylesFilePath();
+    if (!QDir().mkpath(QFileInfo(path).absolutePath()))
+        return fail(error, "保存先を作成できません: " + path);
+    QLockFile lock(path + ".lock");
+    if (!lock.tryLock(150)) return fail(error, "保存先をロックできません。再試行してください: " + path);
+    QString problem;
+    auto styles = loadCustomEditStyles(&problem);
+    if (!problem.isEmpty()) return fail(error, problem);
+    if (!modify(styles) || !validate(styles, error)) return false;
+    QSaveFile file(path);
+    file.setDirectWriteFallback(false);
+    const auto bytes = encode(styles);
+    if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() || !file.commit())
+        return fail(error, "保存できません: " + path + " " + file.errorString());
+    if (error) error->clear();
+    return true;
+}
+} // namespace
+
+ScopedCustomEditStylesPathOverride::ScopedCustomEditStylesPathOverride(const QString &path)
+    : previous(overridePath)
+{
+    overridePath = path;
+}
+
+ScopedCustomEditStylesPathOverride::~ScopedCustomEditStylesPathOverride()
+{
+    overridePath = previous;
+}
+
+QString customEditStylesFilePath()
+{
+    if (!overridePath.isEmpty()) return overridePath;
+    return QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) + "/custom_edit_styles.json";
+}
+
+QList<EditStylePreset> loadCustomEditStyles(QString *error)
+{
+    if (error) error->clear();
+    QFile file(customEditStylesFilePath());
+    const QFileInfo info(file);
+    if (!info.exists() && !info.isSymLink()) return {};
+    Styles styles;
+    QString problem;
+    if (!info.isFile()) {
+        problem = "保存先が通常のファイルではありません。";
+    } else if (file.open(QIODevice::ReadOnly)) {
+        const auto bytes = file.readAll();
+        if (file.error() == QFileDevice::NoError && decode(bytes, styles, &problem)) return styles;
+    }
+    if (error) *error = "読み込めません: " + file.fileName() + " "
+        + (problem.isEmpty() ? file.errorString() : problem);
+    return {};
+}
+
+bool saveCustomEditStyles(const Styles &styles, QString *error)
+{
+    return transact([&](Styles &current) { current = styles; return true; }, error);
+}
+
+bool upsertCustomEditStyle(const EditStylePreset &style, QString *error)
+{
+    auto item = style;
+    if (!normalize(item, error)) return false;
+    return transact([&](Styles &styles) {
+        for (auto &existing : styles) {
+            if (existing.id == item.id) {
+                existing = item;
+                return true;
+            }
+        }
+        styles.append(item);
+        return true;
+    }, error);
+}
+
+bool removeCustomEditStyle(const QString &id, QString *error)
+{
+    EditStylePreset key{id, id};
+    if (!normalize(key, error)) return false;
+    return transact([&](Styles &styles) {
+        return styles.removeIf([&](const auto &p) { return p.id == key.id; }) > 0
+            || fail(error, "スタイルが見つかりません: " + key.id);
+    }, error);
+}
+
+bool importCustomEditStylesJson(const QByteArray &bytes, int *importedCount, QString *error)
+{
+    if (importedCount) *importedCount = 0;
+    if (error) error->clear();
+    Styles incoming;
+    if (!decode(bytes, incoming, error)) return false;
+    if (incoming.isEmpty()) return true;
+    if (!transact([&](Styles &styles) { styles += incoming; return true; }, error)) return false;
+    if (importedCount) *importedCount = int(incoming.size());
+    return true;
+}
+
+QByteArray exportCustomEditStylesJson(QString *error)
+{
+    QString problem;
+    const auto styles = loadCustomEditStyles(&problem);
+    if (error) *error = problem;
+    return problem.isEmpty() ? encode(styles) : QByteArray{};
+}
+
+QList<EditStylePreset> editStylePresets(QString *loadError)
+{
+    return builtInEditStylePresets() + loadCustomEditStyles(loadError);
+}
+
+QJsonArray editStylePresetsToJson()
+{
+    return serialize(editStylePresets());
 }
 
 static QString withRequest(QString contract, const QString &context, const QString &request)
@@ -126,8 +332,14 @@ QString composeRefinementPrompt(const QString &refinementPrompt, const QString &
 
 QString composeCreativePrompt(const QString &userPrompt, const QString &contextHeader, const CreativeOptions &options, const AssetSearchDirective &assets)
 {
-    const auto *p = findEditStylePreset(options.styleId);
-    if (!p) p = findEditStylePreset("free_creative");
+    const auto preset = findEditStylePreset(options.styleId);
+    return composeCreativePrompt(userPrompt, contextHeader, options,
+        preset ? *preset : builtInEditStylePresets().last(), assets); // free_creative
+}
+
+QString composeCreativePrompt(const QString &userPrompt, const QString &contextHeader, const CreativeOptions &options,
+                              const EditStylePreset &preset, const AssetSearchDirective &assets)
+{
     const QString strength = options.intensity == EditIntensity::Subtle ? "控えめ（必要最小限）"
         : options.intensity == EditIntensity::Bold ? "しっかり（特徴を強調）" : "標準（自然に整える）";
     const QString scope = options.scope == EditScope::SelectedClips
@@ -137,9 +349,9 @@ QString composeCreativePrompt(const QString &userPrompt, const QString &contextH
         "[Mode: CREATIVE / Style: %1]\nStep 1 観察。get_timeline と get_audio_mix で素材と選択を確認。"
         "ロック中のトラックは解除も編集もしない。\nStep 2 設計。%2 / 強さ=%3 / 範囲=%4\n"
         "カット=%5\n色=%6\n転換=%7\n音=%8\nAvoid=%9\n")
-        .arg(p->id, p->name, strength, scope, p->cuttingGuide, p->colorGuide,
-             p->transitionGuide, p->audioGuide, p->avoidGuide);
-    contract += "推奨ツール=" + p->recommendedTools.join(", ");
+        .arg(preset.id, preset.name, strength, scope, preset.cuttingGuide, preset.colorGuide,
+             preset.transitionGuide, preset.audioGuide, preset.avoidGuide);
+    contract += "推奨ツール=" + preset.recommendedTools.join(", ");
     contract += QStringLiteral("\nStep 3 原子的実行。batch_edit を dryRun=true で検証する。")
         + batchDryRunGuidance()
         + QStringLiteral("同じ操作を dryRun=false でまとめて実行。\nStep 4 ");

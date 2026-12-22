@@ -1,3 +1,10 @@
+#include "../ai/EditStyleManagerDialog.h"
+#include "../mcp/McpEditPrompts.h"
+#include <QLineEdit>
+#include <QListWidget>
+#include <QLockFile>
+#include <QScopeGuard>
+#include <QFont>
 #include "../ClipGeometry.h"
 #include "../ai/AssetSearchService.h"
 #include <QTcpServer>
@@ -115,6 +122,24 @@ QByteArray compact(const QJsonObject& object)
     return QJsonDocument(object).toJson(QJsonDocument::Compact);
 }
 
+QByteArray readFile(QFile &file)
+{
+    if (!file.open(QIODevice::ReadOnly)) return {};
+    const auto bytes = file.readAll();
+    file.close();
+    return bytes;
+}
+
+QProcessEnvironment bridgeEnvironment(const QString &token, int timeoutMs)
+{
+    auto environment = QProcessEnvironment::systemEnvironment();
+    environment.insert("VEDITOR_MCP_TOKEN", token);
+    environment.insert("VEDITOR_MCP_TIMEOUT_MS", QString::number(timeoutMs));
+    environment.remove("VEDITOR_MCP_SELFTEST");
+    environment.remove("VEDITOR_ALL_SELFTEST");
+    return environment;
+}
+
 struct HttpResult {
     int status = 0;
     QByteArray body;
@@ -212,6 +237,19 @@ int rawHttpStatus(quint16 port, const QByteArray& request)
 int runMcpSelftest()
 {
     qInfo().noquote() << "[mcp] selftest start";
+    QTemporaryDir styleDir;
+    if (!styleDir.isValid()) {
+        qCritical() << "Cannot isolate custom edit styles:" << styleDir.errorString();
+        return 1;
+    }
+    const QString stylePath = styleDir.filePath("custom_edit_styles.json");
+    const ai_edit::ScopedCustomEditStylesPathOverride isolateStyles(stylePath);
+    QSettings stylePrefs("VSimpleEditor", "Preferences");
+    const auto originalStyle = stylePrefs.value("aiChatStyleId");
+    const auto restoreStyle = qScopeGuard([&] {
+        if (originalStyle.isValid()) stylePrefs.setValue("aiChatStyleId", originalStyle);
+        else stylePrefs.remove("aiChatStyleId");
+    });
     selftest::GateTally tally;
     // Record operands as the original short-circuit expression evaluates them.
     // This preserves the gate predicate and avoids evaluating unsafe operands
@@ -717,13 +755,7 @@ int runMcpSelftest()
                                  << "expectedAtMost=" << activeConnectionsBeforeIdle;
 
         QProcess bridge;
-        QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
-        environment.insert(QStringLiteral("VEDITOR_MCP_TOKEN"), server.token());
-        environment.insert(QStringLiteral("VEDITOR_MCP_TIMEOUT_MS"),
-                            QStringLiteral("1000"));
-        environment.remove(QStringLiteral("VEDITOR_MCP_SELFTEST"));
-        environment.remove(QStringLiteral("VEDITOR_ALL_SELFTEST"));
-        bridge.setProcessEnvironment(environment);
+        bridge.setProcessEnvironment(bridgeEnvironment(server.token(), 1000));
 
         const QByteArray bridgeInput = compact(rpcRequest(
             101, QStringLiteral("tools/call"), QJsonObject{
@@ -1259,7 +1291,7 @@ int runMcpSelftest()
     projectInfoWindow.hide();
     mcp::McpEditorTools projectInfoTools(&projectInfoWindow, &projectInfoRegistry);
     projectInfoTools.registerReadTools();
-    mcp::McpProtocol projectInfoProtocol(&projectInfoRegistry, mcp::ServerInfo{});
+    mcp::McpProtocol projectInfoProtocol(&projectInfoRegistry, mcp::ServerInfo{}, mcp::makeEditPromptProvider());
     const QJsonObject projectInfoResponse = parseObject(
         projectInfoProtocol.handleMessage(compact(rpcRequest(
             30, QStringLiteral("tools/call"), QJsonObject{
@@ -8516,7 +8548,7 @@ int runMcpSelftest()
 
     // Use the public JSON-RPC path for every edit and readback.
     if (!projectTimeline) {
-        for (int gate = 209; gate <= 255; ++gate)
+        for (int gate = 209; gate <= 269; ++gate)
             tallyObserved(gate, false, "Missing timeline");
     } else {
         int requestId = 20900;
@@ -8906,7 +8938,7 @@ int runMcpSelftest()
                     complete &= !p.id.isEmpty() && !p.name.isEmpty() && !p.tagline.isEmpty()
                         && !p.cuttingGuide.isEmpty() && !p.colorGuide.isEmpty() && !p.transitionGuide.isEmpty()
                         && !p.audioGuide.isEmpty() && !p.avoidGuide.isEmpty() && !p.recommendedTools.isEmpty()
-                        && ai_edit::findEditStylePreset(p.id) == &p;
+                        && ai_edit::findEditStylePreset(p.id) == p;
                 }
                 const auto styles = success("list_edit_styles");
                 tallyObserved(239, complete && ids.size() == 8 && ai_edit::editStylePresets().size() == 8
@@ -8985,7 +9017,7 @@ int runMcpSelftest()
                 probe.m_creativeButton->click();
                 ui &= !probe.m_hasPendingPlan && probe.m_executePlan->isHidden()
                     && prefs.value("aiChatEditMode").toString() == "creative";
-                if (ui) probe.m_styleButtons.at(6)->click();
+                if (ui) probe.m_styleButtons.value("retro_film")->click();
                 probe.m_intensity->setCurrentIndex(2);
                 probe.m_scope->setCurrentIndex(1);
                 probe.m_visualCheck->click();
@@ -9768,12 +9800,6 @@ int runMcpSelftest()
             const QFileInfo first(approved["savedPath"].toString()), second(automatic["savedPath"].toString());
             const QDir assets(project.filePath("_downloaded_assets"));
             QFile json(automatic["creditsJsonPath"].toString()), txt(automatic["creditsTextPath"].toString());
-            const auto readFile = [](QFile &file) {
-                if (!file.open(QIODevice::ReadOnly)) return QByteArray{};
-                const auto bytes = file.readAll();
-                file.close();
-                return bytes;
-            };
             const auto jsonBefore = readFile(json);
             const auto txtBefore = readFile(txt);
             tallyObserved(250, requests == 2 && first.isFile() && second.isFile() && first != second
@@ -9860,7 +9886,535 @@ int runMcpSelftest()
         };
         testAssetSearch();
 
+        const std::function<void()> testCustomStorage = [&] {
+            using namespace ai_edit;
+            QString error;
+            const auto bytes = [&] {
+                QFile file(stylePath);
+                return readFile(file);
+            };
+            const auto envelope = [](const QJsonArray &rows) {
+                return compact({{"version", 1}, {"styles", rows}});
+            };
+            QStringList ids;
+            for (const auto &p : editStylePresets()) ids.append(p.id);
+            tallyObserved(256, customEditStylesFilePath() == stylePath && !QFile::exists(stylePath)
+                && loadCustomEditStyles(&error).isEmpty() && error.isEmpty()
+                && ids == QStringList{"youtube_explainer", "vlog_natural", "sns_short", "cinematic",
+                                      "gaming_highlight", "business_clean", "retro_film", "free_creative"},
+                "Missing custom file did not yield the isolated built-in catalog");
 
+            EditStylePreset first{"  Spring_1 ", " 春景色 ", "桜のある風景", "長回し", "桜色",
+                "暗転", "環境音", "過度な彩度", {"get_timeline", "get_audio_mix"}};
+            EditStylePreset second{"fall", "秋", {}, {}, {}, {}, {}, {}, {}, true};
+            bool roundTrip = upsertCustomEditStyle(first, &error) && upsertCustomEditStyle(second);
+            first.id = "spring_1";
+            first.name = "春景色";
+            first.isCustom = true;
+            roundTrip &= loadCustomEditStyles() == QList<EditStylePreset>{first, second};
+            first.audioGuide = "鳥の声";
+            tallyObserved(257, roundTrip && upsertCustomEditStyle(first)
+                && loadCustomEditStyles() == QList<EditStylePreset>{first, second}
+                && removeCustomEditStyle(first.id) && loadCustomEditStyles() == QList<EditStylePreset>{second}
+                && !removeCustomEditStyle(first.id, &error) && !error.isEmpty()
+                && !removeCustomEditStyle("cinematic", &error) && !error.isEmpty(),
+                "Custom style normalization, field persistence, order or deletion failed");
+
+            const QJsonObject row{{"id", "fresh"}, {"name", "新作"}};
+            auto duplicate = row;
+            duplicate["id"] = " FRESH ";
+            const auto before = bytes();
+            bool strict = true;
+            for (const QString &id : QStringList{"", "1x", "a-b", "a b", "日本", "K", "_x",
+                                                QString(49, 'x'), " CINEMATIC "}) {
+                auto bad = first;
+                bad.id = id;
+                strict &= !upsertCustomEditStyle(bad, &error) && !error.isEmpty();
+            }
+            for (const auto &bad : QList<QByteArray>{"[]", "{}", R"({"version":1,"styles":{}})",
+                    R"({"version":"1","styles":[]})", R"({"version":1.1,"styles":[]})",
+                    R"({"version":1,"styles":[],"extra":true})", envelope({row, duplicate}),
+                    envelope({false}), envelope({QJsonObject{{"name", "x"}}}),
+                    envelope({QJsonObject{{"id", "x"}}}), envelope({QJsonObject{{"id", "x"}, {"name", " "}}}),
+                    envelope({QJsonObject{{"id", "free_creative"}, {"name", "x"}}})})
+                strict &= !importCustomEditStylesJson(bad, nullptr, &error) && !error.isEmpty();
+            for (const QString key : {"id", "name", "tagline", "cuttingGuide", "transitionGuide", "colorGuide",
+                                      "audioGuide", "avoidGuide", "recommendedTools", "isCustom"}) {
+                auto bad = row;
+                bad[key] = 1;
+                strict &= !importCustomEditStylesJson(envelope({bad}), nullptr, &error) && !error.isEmpty();
+            }
+            auto badTools = row;
+            badTools["recommendedTools"] = QJsonArray{"ok", false};
+            strict &= !importCustomEditStylesJson(envelope({badTools})) && bytes() == before;
+            QList<EditStylePreset> many;
+            for (int i = 0; i < 63; ++i) many.append(EditStylePreset{QStringLiteral("p%1").arg(i), "作品"});
+            strict &= saveCustomEditStyles(many) && upsertCustomEditStyle(first);
+            first.name = "春の散歩";
+            tallyObserved(258, strict && upsertCustomEditStyle(first) && loadCustomEditStyles().size() == 64
+                && findEditStylePreset(first.id) == first && !upsertCustomEditStyle(second, &error)
+                && !error.isEmpty() && loadCustomEditStyles().size() == 64,
+                "Invalid JSON, ID, duplicate or capacity validation failed");
+
+            bool recover = true;
+            for (const auto &bad : QList<QByteArray>{"{", R"({"version":2,"styles":[]})"}) {
+                QFile file(stylePath);
+                recover &= file.open(QIODevice::WriteOnly) && file.write(bad) == bad.size();
+                file.close();
+                recover &= loadCustomEditStyles(&error).isEmpty() && !error.isEmpty()
+                    && editStylePresets() == builtInEditStylePresets() && !saveCustomEditStyles({})
+                    && !upsertCustomEditStyle(first) && !removeCustomEditStyle(first.id)
+                    && !importCustomEditStylesJson(envelope({row})) && exportCustomEditStylesJson(&error).isEmpty()
+                    && !error.isEmpty() && bytes() == bad;
+                EditStyleManagerDialog damaged;
+                auto *hint = damaged.findChild<QLabel *>("EditStyleCatalogHint");
+                recover &= hint && hint->text().contains(stylePath);
+            }
+            // A directory cannot be read as a file, even with elevated permissions.
+            recover &= QFile::remove(stylePath) && QDir().mkdir(stylePath)
+                && loadCustomEditStyles(&error).isEmpty() && !error.isEmpty()
+                && editStylePresets().size() == 8 && !saveCustomEditStyles({}) && QFileInfo(stylePath).isDir()
+                && QDir().rmdir(stylePath) && saveCustomEditStyles({first});
+            const auto locked = bytes();
+            QLockFile lock(stylePath + ".lock");
+            recover &= lock.tryLock(0) && !upsertCustomEditStyle(second, &error) && !error.isEmpty()
+                && !locked.isEmpty() && bytes() == locked;
+            lock.unlock();
+            tallyObserved(259, recover && upsertCustomEditStyle(second) && loadCustomEditStyles().size() == 2,
+                "Corrupt or locked custom file was lost or retry failed");
+
+            const auto exported = exportCustomEditStylesJson(&error);
+            int count = -1;
+            bool exchange = !exported.isEmpty() && error.isEmpty() && saveCustomEditStyles({})
+                && importCustomEditStylesJson(exported, &count, &error) && count == 2
+                && loadCustomEditStyles() == QList<EditStylePreset>{first, second}
+                && importCustomEditStylesJson(envelope({}), &count) && count == 0 && bytes() == exported;
+            for (const auto &bad : QJsonArray{badTools, QJsonObject{{"id", " FALL "}, {"name", "秋"}},
+                                              QJsonObject{{"id", "cinematic"}, {"name", "映画"}}})
+                exchange &= !importCustomEditStylesJson(envelope({row, bad}), &count, &error)
+                    && count == 0 && !error.isEmpty() && bytes() == exported;
+            exchange &= saveCustomEditStyles(many);
+            const auto almostFull = bytes();
+            tallyObserved(260, exchange && !importCustomEditStylesJson(exported, &count, &error)
+                && count == 0 && !error.isEmpty() && bytes() == almostFull && saveCustomEditStyles({}),
+                "Style export, empty import or all-or-nothing merge failed");
+        };
+        testCustomStorage();
+
+        const std::function<void()> testStyleManager = [&] {
+            using namespace ai_edit;
+            const auto previousMode = stylePrefs.value("aiChatEditMode");
+            const auto restore = qScopeGuard([&] {
+                if (previousMode.isValid()) stylePrefs.setValue("aiChatEditMode", previousMode);
+                else stylePrefs.remove("aiChatEditMode");
+                saveCustomEditStyles({});
+            });
+            EditStylePreset style{"quiet", "静かな旅の記録と長い日本語のスタイル名", "余韻を残す", "間を残す"};
+            bool fits = saveCustomEditStyles({style});
+            stylePrefs.setValue("aiChatStyleId", style.id);
+            stylePrefs.setValue("aiChatEditMode", "creative");
+            AiChatDock probe(&projectInfoWindow, nullptr);
+            QFont font = probe.font();
+            font.setPixelSize(18);
+            probe.setFont(font);
+            probe.resize(360, 800);
+            probe.show();
+            probe.activateWindow();
+            auto *combo = probe.findChild<QComboBox *>("AiChatStyleCombo");
+            auto *manage = probe.findChild<QPushButton *>("AiChatStyleManageButton");
+            auto *desc = probe.findChild<QLabel *>("AiChatStyleDescLabel");
+            fits &= combo && manage && desc && combo == probe.m_styleCombo
+                && manage->accessibleName() == "編集スタイルを管理";
+            if (fits) {
+                combo->setFocus();
+                for (const int width : {360, 1200, 360}) {
+                    probe.resize(width, 800);
+                    QApplication::processEvents();
+                    const bool narrow = width == 360;
+                    fits &= probe.width() == width && combo->isVisible() && manage->isVisible()
+                        && combo->width() > font.pixelSize() * 3 && manage->width() >= manage->sizeHint().width()
+                        && combo->geometry().right() < manage->geometry().left()
+                        && manage->mapTo(&probe, manage->rect().topRight()).x() < width
+                        && probe.m_log->height() >= 3 * probe.fontMetrics().height()
+                        && probe.focusWidget() == combo && combo->currentData().toString() == style.id
+                        && desc->text() == style.tagline;
+                    for (int i = 0; i < 8; ++i) {
+                        auto *button = probe.findChild<QPushButton *>(QStringLiteral("AiChatStyleButton%1").arg(i));
+                        fits &= button && button->isVisible() == !narrow && !button->isChecked();
+                    }
+                }
+            }
+            tallyObserved(261, fits, "Creative selector, focus, legacy grid or log failed at large font");
+
+            const auto staleSelection = [&]() -> bool {
+                if (!combo || !desc || combo->currentData().toString() != style.id) return false;
+                const auto aborted = [&](const QString &reason, const QString &expectedId) {
+                    probe.m_log->clear();
+                    probe.m_input->setPlainText("送信前の入力");
+                    probe.sendPrompt();
+                    const auto log = probe.m_log->toPlainText();
+                    return !probe.m_process && log.contains("送信を中止") && log.contains(reason)
+                        && log.contains(style.id) && probe.m_input->toPlainText() == "送信前の入力"
+                        && combo->currentData().toString() == expectedId
+                        && stylePrefs.value("aiChatStyleId").toString() == expectedId;
+                };
+                QFile file(stylePath);
+                if (!file.open(QIODevice::WriteOnly) || file.write("{") != 1) return false;
+                file.close();
+                if (!aborted("読み込めない", style.id) || !file.remove()) return false;
+                auto updated = style;
+                updated.name = "外部で更新";
+                updated.tagline = "<img src='example'>";
+                updated.cuttingGuide = "更新された方針";
+                if (!saveCustomEditStyles({updated})) return false;
+                const auto request = probe.promptForSend({});
+                if (!request.contains(updated.cuttingGuide) || combo->currentText() != updated.name
+                    || desc->text() != updated.tagline || !desc->toolTip().contains("&lt;img")
+                    || combo->toolTip() != desc->toolTip()
+                    || combo->currentData(Qt::ToolTipRole).toString() != desc->toolTip()) return false;
+                if (!removeCustomEditStyle(style.id) || !aborted("削除", "free_creative")
+                    || !saveCustomEditStyles({style})) return false;
+                probe.refreshEditStyles();
+                combo->setCurrentIndex(combo->findData(style.id));
+                return combo->currentData().toString() == style.id;
+            };
+            const bool guarded = staleSelection();
+            if (manage) manage->click();
+            auto *dialog = probe.findChild<EditStyleManagerDialog *>();
+            const auto exercise = [&]() -> bool {
+                if (!dialog || !combo || !desc) return false;
+                auto *list = dialog->findChild<QListWidget *>();
+                auto *id = dialog->findChild<QLineEdit *>("EditStyleId");
+                auto *name = dialog->findChild<QLineEdit *>("EditStyleName");
+                auto *cut = dialog->findChild<QPlainTextEdit *>("EditStyleCut");
+                auto *tag = dialog->findChild<QLineEdit *>("EditStyleTagline");
+                auto *status = dialog->findChild<QLabel *>("EditStyleStatus");
+                auto *save = dialog->findChild<QPushButton *>("EditStyleSave");
+                auto *create = dialog->findChild<QPushButton *>("EditStyleCreate");
+                auto *copy = dialog->findChild<QPushButton *>("EditStyleDuplicate");
+                auto *remove = dialog->findChild<QPushButton *>("EditStyleDelete");
+                if (!list || !id || !name || !cut || !tag || !status || !save || !create || !copy || !remove)
+                    return false;
+                const auto answer = [&](QMessageBox::StandardButton choice, const QString &expected) {
+                    for (auto *box : dialog->findChildren<QMessageBox *>()) {
+                        if (!box->isVisible()) continue;
+                        const bool safe = box->defaultButton() == box->button(QMessageBox::Cancel)
+                            && box->text().contains(expected);
+                        if (!box->button(choice)) return false;
+                        box->button(choice)->click();
+                        return safe;
+                    }
+                    return false;
+                };
+                const auto backup = styleDir.filePath("backup.json");
+                dialog->exchange(false, backup);
+                if (!QFileInfo::exists(backup)) return false;
+                remove->click();
+                if (!id->isReadOnly() || name->isReadOnly() || !answer(QMessageBox::Cancel, style.name)
+                    || !findEditStylePreset(style.id) || combo->currentData().toString() != style.id) return false;
+                cut->setPlainText("変更後のカット方針");
+                tag->setText("更新した説明");
+                const QString discard = "保存していない変更";
+                list->setCurrentRow(0);
+                if (!answer(QMessageBox::Cancel, discard) || list->currentRow() != 8
+                    || !list->item(8)->isSelected() || cut->toPlainText() != "変更後のカット方針") return false;
+                for (auto *button : {create, copy}) {
+                    button->click();
+                    if (!answer(QMessageBox::Cancel, discard) || id->text() != style.id
+                        || tag->text() != "更新した説明") return false;
+                }
+                QLockFile lock(stylePath + ".lock");
+                if (!lock.tryLock(0)) return false;
+                save->click();
+                lock.unlock();
+                if (status->text().isEmpty() || cut->toPlainText() != "変更後のカット方針"
+                    || !probe.promptForSend({}).contains(style.cuttingGuide)
+                    || combo->currentData().toString() != style.id) return false;
+                save->click();
+                if (!probe.promptForSend({}).contains("変更後のカット方針") || desc->text() != tag->text()) return false;
+                copy->click();
+                const auto copiedId = id->text();
+                if (copiedId == style.id || cut->toPlainText() != "変更後のカット方針") return false;
+                save->click();
+                list->setCurrentRow(0);
+                if (!name->isReadOnly() || save->isEnabled() || remove->isEnabled()) return false;
+                copy->click();
+                if (id->text() == copiedId || cut->toPlainText() != builtInEditStylePresets().first().cuttingGuide)
+                    return false;
+                save->click();
+                QTest::keyClick(create, Qt::Key_Space);
+                if (id->isReadOnly() || !name->text().isEmpty()) return false;
+                name->setText("夕暮れ");
+                save->click();
+                if (combo->count() != 12 || !findEditStylePreset(id->text())) return false;
+                list->setCurrentRow(8);
+                remove->click();
+                if (!answer(QMessageBox::Yes, style.name) || findEditStylePreset(style.id)
+                    || combo->currentData().toString() != "free_creative"
+                    || stylePrefs.value("aiChatStyleId").toString() != "free_creative"
+                    || !probe.m_styleButtons.value("free_creative")->isChecked()) return false;
+
+                create->click();
+                const auto draftId = id->text();
+                name->setText("未保存");
+                dialog->exchange(true, backup);
+                if (!findEditStylePreset(style.id) || list->count() != 12 || list->currentRow() != -1
+                    || name->text() != "未保存" || id->text() != draftId || id->isReadOnly()) return false;
+                list->setCurrentRow(0);
+                if (!answer(QMessageBox::Cancel, discard) || list->currentRow() != -1
+                    || name->text() != "未保存") return false;
+                list->setCurrentRow(0);
+                if (!answer(QMessageBox::Yes, discard) || list->currentRow() != 0
+                    || id->text() != builtInEditStylePresets().first().id || dialog->isDirty()) return false;
+                dialog->exchange(false, stylePath);
+                if (!status->text().contains("別のファイル") || !QFile::remove(stylePath)) return false;
+                const auto emptyPath = styleDir.filePath("empty.json");
+                dialog->exchange(false, emptyPath);
+                QFile empty(emptyPath);
+                if (!empty.open(QIODevice::ReadOnly) || empty.readAll() != exportCustomEditStylesJson()
+                    || QFileInfo::exists(stylePath)) return false;
+
+                create->click();
+                name->setText("閉じる前の下書き");
+                dialog->close();
+                if (!answer(QMessageBox::Cancel, discard) || !dialog->isVisible()
+                    || name->text() != "閉じる前の下書き" || list->currentRow() != -1) return false;
+                auto *dismiss = dialog->findChild<QPushButton *>("EditStyleClose");
+                if (!dismiss) return false;
+                dismiss->click();
+                return answer(QMessageBox::Yes, discard) && !dialog->isVisible() && !QFileInfo::exists(stylePath);
+            };
+            const bool edited = exercise();
+            QApplication::processEvents();
+            tallyObserved(262, guarded && edited && probe.focusWidget() == manage,
+                "Style submission guard, draft confirmation, JSON exchange, refresh or focus failed");
+        };
+        testStyleManager();
+
+        const std::function<void()> testStyleTool = [&] {
+            using namespace ai_edit;
+            const auto builtins = success("list_edit_styles");
+            EditStylePreset style{"live", "青空", "昼", "空を長く映す"};
+            bool live = builtins["count"] == 8 && upsertCustomEditStyle(style);
+            const auto added = success("list_edit_styles");
+            const auto item = added["styles"][8].toObject();
+            const QJsonObject expectedItem{{"id", style.id}, {"name", style.name}, {"tagline", style.tagline},
+                {"cuttingGuide", style.cuttingGuide}, {"colorGuide", ""}, {"transitionGuide", ""},
+                {"audioGuide", ""}, {"avoidGuide", ""}, {"recommendedTools", QJsonArray{}}};
+            style.name = "星空";
+            live &= upsertCustomEditStyle(style);
+            const auto updated = success("list_edit_styles");
+            tallyObserved(263, live && added.size() == 3 && added["count"] == 9
+                && added["styles"].toArray().size() == 9 && item == expectedItem
+                && item.keys() == builtins["styles"][0].toObject().keys() && !item.contains("isCustom")
+                && updated["styles"][8]["name"] == style.name && updated["count"] == 9
+                && updated["styles"].toArray() == editStylePresetsToJson()
+                && removeCustomEditStyle(style.id) && success("list_edit_styles") == builtins,
+                "list_edit_styles schema or live snapshot failed");
+        };
+        testStyleTool();
+
+        const std::function<void()> testEditPrompts = [&] {
+            using namespace ai_edit;
+            const auto rpc = [&](const QString &method, const QJsonValue &params = QJsonValue::Undefined) {
+                auto request = rpcRequest(++requestId, method);
+                if (!params.isUndefined()) request["params"] = params;
+                return parseObject(projectInfoProtocol.handleMessage(compact(request)));
+            };
+            const auto invalid = [&](const QJsonValue &params, const QString &method = "prompts/get") {
+                const auto response = rpc(method, params);
+                return response["id"] == requestId && response["error"]["code"] == -32602
+                    && !response["error"]["message"].toString().isEmpty() && !response.contains("result");
+            };
+            const auto listed = [&](int count) {
+                const auto result = toolResult(rpc("prompts/list"));
+                const auto entries = result["prompts"].toArray();
+                const auto styles = editStylePresets();
+                if (result.contains("nextCursor") || entries.size() != count || styles.size() + 1 != count)
+                    return false;
+                QSet<QString> names;
+                for (int i = 0; i < count; ++i) {
+                    const auto entry = entries.at(i).toObject();
+                    const auto name = entry["name"].toString();
+                    const auto expected = i == 0 ? QStringLiteral("precise_edit") : "edit_style_" + styles.at(i - 1).id;
+                    if (name != expected || names.contains(name) || entry["description"].toString().isEmpty())
+                        return false;
+                    names.insert(name);
+                    const auto keys = i == 0 ? QStringList{"request", "planFirst", "context"}
+                        : QStringList{"request", "intensity", "scope", "visualCheck", "context"};
+                    const auto args = entry["arguments"].toArray();
+                    if (args.size() != keys.size()) return false;
+                    for (int j = 0; j < args.size(); ++j) {
+                        const auto arg = args.at(j).toObject();
+                        if (arg.size() != 3 || arg["name"] != keys.at(j) || !arg["required"].isBool()
+                            || arg["required"].toBool() != (i == 0 && j == 0)
+                            || arg["description"].toString().isEmpty()) return false;
+                    }
+                }
+                return true;
+            };
+            const auto init = toolResult(rpc("initialize", QJsonObject{{"protocolVersion", "2025-03-26"}}));
+            const QJsonObject capability{{"listChanged", false}};
+            QList<EditStylePreset> full;
+            for (int i = 0; i < 64; ++i) full.append(EditStylePreset{QStringLiteral("style_%1").arg(i), "試作"});
+            bool catalogOk = init["protocolVersion"] == "2025-03-26"
+                && init["capabilities"]["prompts"].toObject() == capability
+                && init["capabilities"]["tools"].toObject() == capability
+                && !toolResult(rpc("tools/list"))["tools"].toArray().isEmpty()
+                && listed(9) && saveCustomEditStyles(full) && listed(73);
+            catalogOk &= saveCustomEditStyles({}) && listed(9);
+            for (const auto &cursor : QJsonArray{"", "next", 1, QJsonValue::Null})
+                catalogOk &= invalid(QJsonObject{{"cursor", cursor}}, "prompts/list");
+            tallyObserved(264, catalogOk && invalid(QJsonArray{}, "prompts/list"),
+                "Prompt capability, single page, metadata, count or cursor validation failed");
+
+            const auto paramsFor = [](const QString &name, const QJsonObject &args = {}) {
+                QJsonObject params{{"name", name}};
+                if (!args.isEmpty()) params["arguments"] = args;
+                return params;
+            };
+            const auto matches = [&](const QJsonObject &params, const QString &expected) {
+                const auto response = rpc("prompts/get", params);
+                const auto result = toolResult(response);
+                const QJsonObject text{{"type", "text"}, {"text", expected}};
+                const QJsonArray messages{QJsonObject{{"role", "user"}, {"content", text}}};
+                return response["id"] == requestId && !result["description"].toString().isEmpty()
+                    && result["messages"].toArray() == messages;
+            };
+            const QString precise = "precise_edit";
+            const QString request = "無音を詰める";
+            const QString context = "選択範囲は冒頭";
+            bool preciseOk = matches(paramsFor(precise, {{"request", request}}), composePrecisePrompt(request, {}, {}));
+            for (const bool plan : {false, true}) {
+                preciseOk &= matches(paramsFor(precise, {{"request", request}, {"context", context},
+                    {"planFirst", plan ? "true" : "false"}}), composePrecisePrompt(request, context, {plan, true}));
+            }
+            tallyObserved(265, preciseOk, "Precise prompt message or plan/context mismatch");
+
+            EditStylePreset custom{"night", "夜", "星", "星を追う"};
+            bool creativeOk = upsertCustomEditStyle(custom) && listed(10);
+            for (const auto &style : editStylePresets()) {
+                const auto name = "edit_style_" + style.id;
+                CreativeOptions options{style.id};
+                creativeOk &= matches(paramsFor(name), composeCreativePrompt({}, {}, options, style));
+                const QStringList strengths{"subtle", "balanced", "bold"};
+                for (int i = 0; i < strengths.size(); ++i) {
+                    options.intensity = static_cast<EditIntensity>(i);
+                    for (const bool selected : {false, true}) {
+                        options.scope = selected ? EditScope::SelectedClips : EditScope::WholeTimeline;
+                        for (const bool visual : {false, true}) {
+                            options.selfVisualCheck = visual;
+                            creativeOk &= matches(paramsFor(name, {{"request", request}, {"context", context},
+                                {"intensity", strengths.at(i)}, {"scope", selected ? "selected_clips" : "whole_timeline"},
+                                {"visualCheck", visual ? "true" : "false"}}),
+                                composeCreativePrompt(request, context, options, style));
+                        }
+                    }
+                }
+            }
+            custom.cuttingGuide = "流れ星で切り替える";
+            const auto night = paramsFor("edit_style_night");
+            tallyObserved(266, creativeOk && upsertCustomEditStyle(custom)
+                && matches(night, composeCreativePrompt({}, {}, {custom.id}, custom)),
+                "Creative prompt defaults, intensity, scope, visual verification or updated guide mismatch");
+
+            const QString freeStyle = "edit_style_free_creative";
+            bool shape = removeCustomEditStyle(custom.id) && listed(9) && invalid(night)
+                && invalid(QJsonValue::Undefined) && invalid(QJsonObject{}) && invalid(QJsonObject{{"name", 5}})
+                && invalid(paramsFor("unknown")) && invalid(paramsFor(precise))
+                && invalid(paramsFor(precise, {{"request", "  "}}));
+            for (const auto &value : QJsonArray{1, true, QJsonValue::Null, QJsonArray{}, "text"})
+                shape &= invalid(value) && invalid(QJsonObject{{"name", freeStyle}, {"arguments", value}})
+                    && invalid(value, "prompts/list");
+            tallyObserved(267, shape, "Invalid prompt params, name, deleted style or missing request accepted");
+
+            bool rejectedArgs = true;
+            for (const auto &value : QJsonArray{1, false, QJsonValue::Null, QJsonArray{}, QJsonObject{}}) {
+                rejectedArgs &= invalid(paramsFor(precise, {{"request", request}, {"context", value}}))
+                    && invalid(paramsFor(freeStyle, {{"request", value}}));
+            }
+            for (const QString bad : {"TRUE", "False", "1", "", "yes"}) {
+                rejectedArgs &= invalid(paramsFor(precise, {{"request", request}, {"planFirst", bad}}))
+                    && invalid(paramsFor(freeStyle, {{"visualCheck", bad}}));
+            }
+            for (const QString bad : {"Bold", "BALANCED", "invalid", ""})
+                rejectedArgs &= invalid(paramsFor(freeStyle, {{"intensity", bad}}));
+            for (const QString bad : {"Selected_clips", "whole", ""})
+                rejectedArgs &= invalid(paramsFor(freeStyle, {{"scope", bad}}));
+            tallyObserved(268, rejectedArgs && invalid(paramsFor(precise, {{"request", request}, {"intensity", "bold"}}))
+                && invalid(paramsFor(freeStyle, {{"planFirst", "true"}})),
+                "Non-string, unknown or incorrectly spelled prompt argument did not return -32602 with ID");
+        };
+        testEditPrompts();
+
+        const std::function<void()> testPromptTransports = [&] {
+            const auto snapshot = [&] { return toolPayload(call("get_timeline")); };
+            const auto before = snapshot();
+            const auto serial = undo->saveSerial();
+            const auto current = undo->currentId();
+            const auto redo = undo->redoDescription();
+            QNetworkAccessManager manager;
+            QByteArray input;
+            QHash<int, QJsonObject> expected;
+            bool valid = serverStarted && !before.isEmpty();
+            for (auto message : QList<QJsonObject>{
+                     rpcRequest(2691, "prompts/list"),
+                     rpcRequest(2692, "prompts/list", {{"cursor", "next"}}),
+                     rpcRequest(2693, "prompts/get", {{"name", "edit_style_cinematic"}}),
+                     rpcRequest(2694, "prompts/get", {{"name", "precise_edit"}})}) {
+                const int id = message.value("id").toInt();
+                const auto request = compact(message);
+                const auto response = parseObject(projectInfoProtocol.handleMessage(request));
+                expected.insert(id, response);
+                message.remove("id");
+                const auto notification = compact(message);
+                input += notification + '\n' + request + '\n';
+                valid &= response["id"] == id && (id % 2 ? response["result"].isObject()
+                    : response["error"]["code"] == -32602) && projectInfoProtocol.handleMessage(notification).isEmpty();
+                if (serverStarted) {
+                    const QUrl endpoint(server.endpointUrl());
+                    const auto token = server.token().toUtf8();
+                    const auto silent = post(&manager, endpoint, notification, token);
+                    const auto reply = post(&manager, endpoint, request, token);
+                    valid &= silent.status == 202 && silent.body.isEmpty()
+                        && reply.status == 200 && parseObject(reply.body) == response;
+                }
+            }
+
+            // Drain through EOF so even a late notification response fails this gate.
+            if (serverStarted) {
+                QProcess bridge;
+                bridge.setProcessEnvironment(bridgeEnvironment(server.token(), 10000));
+                QEventLoop loop;
+                QObject::connect(&bridge, &QProcess::started, &loop, [&] {
+                    bridge.write(input);
+                    bridge.closeWriteChannel();
+                });
+                QObject::connect(&bridge, &QProcess::finished, &loop, &QEventLoop::quit);
+                QObject::connect(&bridge, &QProcess::errorOccurred, &loop, &QEventLoop::quit);
+                QTimer::singleShot(15000, &loop, &QEventLoop::quit);
+                bridge.start(QCoreApplication::applicationFilePath(), {"--mcp-stdio", "--port", QString::number(server.port())});
+                loop.exec();
+                valid &= bridge.state() == QProcess::NotRunning && bridge.exitStatus() == QProcess::NormalExit
+                    && bridge.exitCode() == 0;
+                if (bridge.state() != QProcess::NotRunning) {
+                    bridge.kill();
+                    bridge.waitForFinished(1000);
+                }
+                const auto output = bridge.readAllStandardOutput();
+                valid &= output.count('\n') == expected.size() && output.endsWith('\n');
+                for (const auto &line : output.split('\n')) {
+                    if (line.isEmpty()) continue;
+                    const auto response = parseObject(line);
+                    const int id = response["id"].toInt();
+                    valid &= expected.contains(id) && expected.take(id) == response;
+                }
+            }
+            tallyObserved(269, valid && expected.isEmpty() && snapshot() == before && undo->saveSerial() == serial
+                && undo->currentId() == current && undo->redoDescription() == redo,
+                "Prompt notifications, HTTP/stdio replies or timeline/undo isolation failed");
+        };
+        testPromptTransports();
     }
 
     server.stop();

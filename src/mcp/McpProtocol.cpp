@@ -38,9 +38,10 @@ QJsonObject toolCallResult(const QString& text, bool isError)
 
 } // namespace
 
-McpProtocol::McpProtocol(McpToolRegistry* registry, const ServerInfo& info)
+McpProtocol::McpProtocol(McpToolRegistry* registry, const ServerInfo& info, const PromptProvider &prompts)
     : m_registry(registry)
     , m_info(info)
+    , m_prompts(prompts)
 {
 }
 
@@ -75,6 +76,7 @@ QByteArray McpProtocol::handleMessage(const QByteArray& body) const
         toolsCapability.insert(QStringLiteral("listChanged"), false);
         QJsonObject capabilities;
         capabilities.insert(QStringLiteral("tools"), toolsCapability);
+        if (m_prompts) capabilities.insert("prompts", QJsonObject{{"listChanged", false}});
 
         QJsonObject serverInfo;
         serverInfo.insert(QStringLiteral("name"), m_info.name);
@@ -98,6 +100,27 @@ QByteArray McpProtocol::handleMessage(const QByteArray& body) const
     if (method == QStringLiteral("ping"))
         return responseForRequest(notification,
                                   makeResultResponse(id, QJsonObject()));
+
+    if (m_prompts && (method == "prompts/list" || method == "prompts/get")) {
+        if (notification) return {};
+        const auto invalid = [&](const QString &message) { return makeErrorResponse(id, -32602, message); };
+        const auto value = request.value("params");
+        if (!value.isUndefined() && !value.isObject()) return invalid("params must be an object");
+        const auto params = value.toObject();
+        if (method == "prompts/list") {
+            if (params.contains("cursor")) return invalid("cursor is not supported");
+            return makeResultResponse(id, {{"prompts", m_prompts.listPrompts()}});
+        }
+        if (!params.value("name").isString()) return invalid("name must be a string");
+        const auto arguments = params.value("arguments");
+        if (!arguments.isUndefined() && !arguments.isObject()) return invalid("arguments must be an object");
+        const auto args = arguments.toObject();
+        for (auto it = args.begin(); it != args.end(); ++it)
+            if (!it.value().isString()) return invalid(it.key() + " must be a string");
+        QString error;
+        const auto result = m_prompts.getPrompt(params.value("name").toString(), args, error);
+        return error.isEmpty() ? makeResultResponse(id, result) : invalid(error);
+    }
 
     if (!m_registry) {
         // コンストラクタの契約違反。クラッシュさせずに internal error を返す。

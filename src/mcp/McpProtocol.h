@@ -1,5 +1,7 @@
 #pragma once
 
+#include <functional>
+#include <QJsonArray>
 #include <QByteArray>
 #include <QJsonObject>
 #include <QJsonValue>
@@ -15,10 +17,16 @@ struct ServerInfo {
     QString version = QStringLiteral("0.1.0");
 };
 
+struct PromptProvider {
+    std::function<QJsonArray()> listPrompts;
+    std::function<QJsonObject(const QString &, const QJsonObject &, QString &)> getPrompt;
+    explicit operator bool() const { return listPrompts && getPrompt; }
+};
+
 class McpProtocol {
 public:
     // registry は呼び出し側が所有する。null 不可。
-    McpProtocol(McpToolRegistry* registry, const ServerInfo& info);
+    McpProtocol(McpToolRegistry* registry, const ServerInfo& info, const PromptProvider &prompts = {});
 
     // JSON-RPC メッセージ 1 件分のボディを処理し、返すべきレスポンスボディを返す。
     // 通知 (id を持たないメッセージ) の場合は空 QByteArray を返す
@@ -41,6 +49,7 @@ public:
 private:
     McpToolRegistry* m_registry = nullptr;
     ServerInfo m_info;
+    PromptProvider m_prompts;
     mutable bool m_initialized = false;
 };
 

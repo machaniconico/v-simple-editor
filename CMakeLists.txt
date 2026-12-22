@@ -71,6 +71,8 @@ add_executable(${PROJECT_NAME} ${APP_EXECUTABLE_TYPE}
     # トランスポート非依存 / GUI 非依存 — HTTP と stdio ブリッジの両方が使う。
     src/mcp/McpProtocol.h
     src/mcp/McpProtocol.cpp
+    src/mcp/McpEditPrompts.h
+    src/mcp/McpEditPrompts.cpp
     src/mcp/McpToolRegistry.h
     src/mcp/McpToolRegistry.cpp
     src/mcp/McpHttpServer.h
@@ -88,6 +90,8 @@ add_executable(${PROJECT_NAME} ${APP_EXECUTABLE_TYPE}
     src/ai/AssetSearchService.cpp
     src/ai/AssetSearchSettingsDialog.h
     src/ai/AssetSearchSettingsDialog.cpp
+    src/ai/EditStyleManagerDialog.h
+    src/ai/EditStyleManagerDialog.cpp
     src/AiChatDock.cpp
 
     # PRD-SPLIT-MAIN-1: selftest registry (table + dispatch helpers).
