@@ -13,6 +13,7 @@
 class MainWindow;
 class Timeline;
 class QEvent;
+class QFileSystemWatcher;
 class QLabel;
 class QButtonGroup;
 class QPlainTextEdit;
@@ -22,6 +23,7 @@ class QPushButton;
 class QStackedWidget;
 class QVBoxLayout;
 class QTimer;
+class QToolButton;
 
 namespace mcp { class McpHttpServer; }
 
@@ -87,6 +89,16 @@ private slots:
 
 private:
     friend int runMcpSelftest();
+    class ScopedCliHomeOverride {
+    public:
+        ScopedCliHomeOverride(const QString &codexHome, const QString &claudeHome);
+        ~ScopedCliHomeOverride();
+        Q_DISABLE_COPY(ScopedCliHomeOverride)
+
+    private:
+        QString m_previousCodexHome;
+        QString m_previousClaudeHome;
+    };
     Timeline *editorTimeline() const;
     QString promptForSend(const QString &prompt, bool approved = false, bool refine = false);
     void setupEditModes(QVBoxLayout *layout);
@@ -106,6 +118,8 @@ private:
     void setStyleItem(int index, const ai_edit::EditStylePreset &style);
     void syncEditStyle();
     void updateStyleLayout(const QSize &size);
+    void reloadAssets();
+    void updateAssetDirLabel();
     QComboBox *m_intensity = nullptr;
     QComboBox *m_scope = nullptr;
     QCheckBox *m_visualCheck = nullptr;
@@ -117,7 +131,10 @@ private:
     bool m_planning = false;
     bool m_planReady = false;
     QString modelSettingsKey() const;
-    void reloadModels();
+    bool reloadModels();
+    void updateModelWatchPaths();
+    void scheduleModelRefresh();
+    void refreshModels();
     void setTurnControlsEnabled(bool enabled);
     void beginAiTurn(bool followUp = false);
     void finishAiTurn();
@@ -152,12 +169,21 @@ private:
     QPushButton *m_connectButton = nullptr;
     QComboBox *m_providerCombo = nullptr;
     QComboBox *m_modelCombo = nullptr;
+    QToolButton *m_refreshModelsButton = nullptr;
+    QFileSystemWatcher *m_modelWatcher = nullptr;
+    QTimer *m_modelRefreshTimer = nullptr;
+    QStringList m_configuredModels;
+    bool m_modelRefreshPending = false;
+    bool m_modelStatusRefreshPending = false;
+    bool m_turnInProgress = false;
     QList<QPushButton *> m_recipeButtons;
     QComboBox *m_recipeCombo = nullptr;
     QPushButton *m_applyRecipeButton = nullptr;
     QCheckBox *m_localAssets = nullptr;
     QCheckBox *m_externalAssets = nullptr;
     QPushButton *m_assetSettings = nullptr;
+    QLabel *m_assetDirLabel = nullptr;
+    QString m_assetDirSummary;
     QCheckBox *m_attachContextCheck = nullptr;
     Provider m_provider = Provider::Claude;
     QString m_model;              // 起動した CLI が報告したモデル (Claude の init イベント)
