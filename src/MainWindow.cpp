@@ -21829,7 +21829,8 @@ void MainWindow::setupStatusBarWidgets()
     m_llmAssistantButton->setObjectName(QStringLiteral("LlmAssistantButton"));
     m_llmAssistantButton->setText(QStringLiteral("LLM に指示を出す"));
     m_llmAssistantButton->setToolTip(QStringLiteral(
-        "AI チャットを開き、Claude Code に日本語で編集を依頼します (MCP サーバも自動で起動)。\n"
+        "AI チャットを開く／閉じる。開くと MCP サーバも自動で起動します。\n"
+        "Claude Code に日本語で編集を依頼できます。\n"
         "例: 「この動画を取り込んで 2.5 秒で分割し、字幕を付けて mp4 に書き出して」"));
     m_llmAssistantButton->setCursor(Qt::PointingHandCursor);
     m_llmAssistantButton->setStyleSheet(
@@ -22039,6 +22040,14 @@ void MainWindow::showPlaybackSpeedMenu()
 
 void MainWindow::openLlmAssistant()
 {
+    if (m_aiChatDock && !m_aiChatDock->isHidden()) {
+        if (m_aiChatAction)
+            m_aiChatAction->setChecked(false);
+        m_aiChatDock->hide();
+        statusBar()->showMessage(QStringLiteral("AI チャットを閉じました"), 3000);
+        return;
+    }
+
     // 1. MCP サーバ (チェック状態 == 稼働状態)。失敗時は toggleMcpServer が警告を出す。
     if (m_mcpToggleAction && !m_mcpToggleAction->isChecked())
         m_mcpToggleAction->setChecked(true);

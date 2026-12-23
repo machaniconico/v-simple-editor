@@ -7,6 +7,7 @@
 #include "UndoManager.h"
 #include "mcp/McpHttpServer.h"
 
+#include <QAbstractItemView>
 #include <QApplication>
 #include <QButtonGroup>
 #include <QStackedWidget>
@@ -19,6 +20,7 @@
 #include <QEvent>
 #include <QFile>
 #include <QFileInfo>
+#include <QFileSystemWatcher>
 #include <QGridLayout>
 #include <QResizeEvent>
 #include <QHBoxLayout>
@@ -34,13 +36,130 @@
 #include <QStandardPaths>
 #include <QTextCharFormat>
 #include <QTextCursor>
+#include <QTextDocument>
 #include <QTimer>
+#include <QToolButton>
 #include <QVBoxLayout>
 #include <QUuid>
+
+#include <algorithm>
+#include <limits>
 
 namespace {
 
 constexpr int kDefaultAiChatTimeoutMs = 120000;
+constexpr int kModelRefreshDelayMs = 150;
+constexpr qsizetype kClaudeRecentModelLimit = 5;
+const auto kClaudeRecentModelsKey = QStringLiteral("aiChatClaudeRecentModels");
+const auto kCodexCacheFile = QStringLiteral("models_cache.json");
+const auto kCodexConfigFile = QStringLiteral("config.toml");
+const QStringList kClaudeSettingsFiles{QStringLiteral("settings.json"),
+                                      QStringLiteral("settings.local.json")};
+QString codexHomeOverride;
+QString claudeHomeOverride;
+
+using Provider = AiChatDock::Provider;
+
+QString plainToolTip(const QString &text)
+{
+    QString html = text.toHtmlEscaped();
+    html.replace(QLatin1Char('\n'), QStringLiteral("<br>"));
+    return QStringLiteral("<span style=\"white-space:pre\">%1</span>").arg(html);
+}
+
+QDir cliHome(Provider provider)
+{
+    const bool codex = provider == Provider::Codex;
+    const QString &overridePath = codex ? codexHomeOverride : claudeHomeOverride;
+    if (!overridePath.isEmpty())
+        return QDir(overridePath);
+    const QString path = qEnvironmentVariable(codex ? "CODEX_HOME" : "CLAUDE_CONFIG_DIR");
+    return QDir(path.isEmpty()
+        ? QDir::homePath() + (codex ? QStringLiteral("/.codex") : QStringLiteral("/.claude"))
+        : path);
+}
+
+QJsonObject readModelJson(const QString &path)
+{
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly))
+        return {};
+    return QJsonDocument::fromJson(file.readAll()).object();
+}
+
+struct ModelOption {
+    QString id;
+    QString label;
+};
+
+QStringList configuredModels(Provider provider)
+{
+    if (provider == Provider::Codex)
+        return {AiChatDock::codexConfiguredModel()};
+
+    QStringList models;
+    const QDir home = cliHome(provider);
+    for (const auto &file : kClaudeSettingsFiles)
+        models.append(readModelJson(home.filePath(file)).value(QStringLiteral("model")).toString().trimmed());
+    return models;
+}
+
+QList<ModelOption> availableModels(Provider provider, const QStringList &configured)
+{
+    QList<ModelOption> options;
+    const auto add = [&options](const QString &id, const QString &label = {}) {
+        if (id.isEmpty() || std::any_of(options.cbegin(), options.cend(),
+                                       [&id](const ModelOption &option) { return option.id == id; }))
+            return;
+        options.append(ModelOption{id, label.isEmpty() ? id : label});
+    };
+    if (provider == Provider::Claude) {
+        add(QStringLiteral("sonnet"), QStringLiteral("Sonnet (最新)"));
+        add(QStringLiteral("opus"), QStringLiteral("Opus (最新)"));
+        add(QStringLiteral("haiku"), QStringLiteral("Haiku (最新)"));
+        for (const auto &model : configured)
+            add(model);
+        add(qEnvironmentVariable("ANTHROPIC_MODEL").trimmed());
+        const auto recent = QSettings("VSimpleEditor", "Preferences")
+            .value(kClaudeRecentModelsKey).toStringList();
+        for (const auto &model : recent)
+            add(model.trimmed());
+        return options;
+    }
+
+    struct CachedModel {
+        ModelOption option;
+        double priority;
+    };
+    QList<CachedModel> visible;
+    const auto models = readModelJson(cliHome(provider).filePath(kCodexCacheFile))
+        .value(QStringLiteral("models")).toArray();
+    for (const auto &entry : models) {
+        const auto model = entry.toObject();
+        const auto id = model.value(QStringLiteral("slug")).toString().trimmed();
+        if (id.isEmpty() || model.value(QStringLiteral("visibility")).toString() != QStringLiteral("list"))
+            continue;
+        visible.append(CachedModel{
+            {id, model.value(QStringLiteral("display_name")).toString().trimmed()},
+            model.value(QStringLiteral("priority")).toDouble(std::numeric_limits<double>::infinity())
+        });
+    }
+    std::stable_sort(visible.begin(), visible.end(), [](const CachedModel &lhs, const CachedModel &rhs) {
+        return lhs.priority < rhs.priority;
+    });
+    for (const auto &model : visible)
+        add(model.option.id, model.option.label);
+    if (options.isEmpty()) {
+        add(QStringLiteral("gpt-6.3-astra"));
+        add(QStringLiteral("gpt-6.2-sol"));
+        add(QStringLiteral("gpt-6.1-terra"));
+    }
+    const auto catalogSize = options.size();
+    add(configured.value(0).trimmed());
+    if (options.size() > catalogSize)
+        options.move(options.size() - 1, 0);
+    return options;
+}
 
 bool containsUnsafeShellCharacter(const QString& value)
 {
@@ -61,6 +180,21 @@ public:
 };
 
 } // namespace
+
+AiChatDock::ScopedCliHomeOverride::ScopedCliHomeOverride(const QString &codexHome,
+                                                        const QString &claudeHome)
+    : m_previousCodexHome(codexHomeOverride)
+    , m_previousClaudeHome(claudeHomeOverride)
+{
+    codexHomeOverride = codexHome;
+    claudeHomeOverride = claudeHome;
+}
+
+AiChatDock::ScopedCliHomeOverride::~ScopedCliHomeOverride()
+{
+    codexHomeOverride = m_previousCodexHome;
+    claudeHomeOverride = m_previousClaudeHome;
+}
 
 AiChatDock::AiChatDock(MainWindow *mainWindow, mcp::McpHttpServer *server,
                        QWidget *parent)
@@ -126,29 +260,29 @@ AiChatDock::AiChatDock(MainWindow *mainWindow, mcp::McpHttpServer *server,
     m_localAssets->setObjectName("AiChatLocalAssetsCheck");
     m_externalAssets = new QCheckBox("外部素材", content);
     m_externalAssets->setObjectName("AiChatExternalAssetsCheck");
+    m_assetDirLabel = new QLabel(content);
+    m_assetDirLabel->setObjectName(QStringLiteral("AiChatAssetDirLabel"));
+    m_assetDirLabel->setAccessibleName(QStringLiteral("素材フォルダ"));
+    m_assetDirLabel->setTextFormat(Qt::PlainText);
+    m_assetDirLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    m_assetDirLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    m_assetDirLabel->installEventFilter(this);
     m_assetSettings = new QPushButton("素材設定…", content);
     m_assetSettings->setObjectName("AiChatAssetSettingsButton");
     assets->addWidget(m_localAssets);
     assets->addWidget(m_externalAssets);
-    assets->addStretch();
+    assets->addWidget(m_assetDirLabel, 1);
     assets->addWidget(m_assetSettings);
     layout->addLayout(assets);
-    const auto reloadAssets = [this] {
-        const auto settings = asset_search::AssetSearchSettings::load();
-        const QSignalBlocker local(m_localAssets), external(m_externalAssets);
-        m_localAssets->setChecked(settings.enableLocalSearch);
-        m_externalAssets->setChecked(settings.enableExternalSearch);
-        m_externalAssets->setToolTip(settings.allowAutoDownload
-            ? "外部検索時は確認なしでダウンロードできます" : "ダウンロードには承認が必要です");
-    };
     reloadAssets();
+    connect(m_localAssets, &QCheckBox::toggled, m_assetDirLabel, &QLabel::setEnabled);
     connect(m_localAssets, &QCheckBox::toggled, this, [](bool on) {
         QSettings("VSimpleEditor", "Preferences").setValue("assetSearch/enableLocalSearch", on);
     });
     connect(m_externalAssets, &QCheckBox::toggled, this, [](bool on) {
         QSettings("VSimpleEditor", "Preferences").setValue("assetSearch/enableExternalSearch", on);
     });
-    connect(m_assetSettings, &QPushButton::clicked, this, [this, reloadAssets] {
+    connect(m_assetSettings, &QPushButton::clicked, this, [this] {
         AssetSearchSettingsDialog dialog(this);
         if (dialog.exec() == QDialog::Accepted) reloadAssets();
     });
@@ -203,6 +337,8 @@ AiChatDock::AiChatDock(MainWindow *mainWindow, mcp::McpHttpServer *server,
     m_connectionLabel = new QLabel(content);
     m_connectionLabel->setObjectName(QStringLiteral("AiChatConnectionStatus"));
     m_connectionLabel->setTextFormat(Qt::PlainText);
+    // A long unbroken model ID must not set the minimum width of the dock.
+    m_connectionLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     m_providerCombo = new QComboBox(content);
     m_providerCombo->setObjectName(QStringLiteral("AiChatProviderCombo"));
     m_providerCombo->setAccessibleName(QStringLiteral("プロバイダー"));
@@ -218,9 +354,31 @@ AiChatDock::AiChatDock(MainWindow *mainWindow, mcp::McpHttpServer *server,
         m_providerCombo->setCurrentIndex(m_provider == Provider::Codex ? 1 : 0);
     }
     m_modelCombo = new QComboBox(content);
+    m_modelCombo->view()->installEventFilter(this);
     m_modelCombo->setObjectName("AiChatModelCombo");
     m_modelCombo->setAccessibleName(QStringLiteral("モデル"));
     m_modelCombo->setToolTip(QStringLiteral("次の送信で使うモデルを選びます。CLI ごとに保存されます。"));
+    m_modelCombo->setMinimumContentsLength(1);
+    m_modelCombo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    m_refreshModelsButton = new QToolButton(content);
+    m_refreshModelsButton->setObjectName(QStringLiteral("AiChatRefreshModelsButton"));
+    m_refreshModelsButton->setToolButtonStyle(Qt::ToolButtonTextOnly);
+    m_refreshModelsButton->setText(QStringLiteral("更新"));
+    m_refreshModelsButton->setAccessibleName(QStringLiteral("モデル一覧を更新"));
+    m_refreshModelsButton->setFocusPolicy(Qt::StrongFocus);
+    connect(m_refreshModelsButton, &QToolButton::clicked, this, [this] {
+        m_modelStatusRefreshPending = true;
+        refreshModels();
+    });
+
+    m_modelWatcher = new QFileSystemWatcher(this);
+    m_modelRefreshTimer = new QTimer(this);
+    m_modelRefreshTimer->setSingleShot(true);
+    m_modelRefreshTimer->setInterval(kModelRefreshDelayMs);
+    connect(m_modelWatcher, &QFileSystemWatcher::fileChanged, this, &AiChatDock::scheduleModelRefresh);
+    connect(m_modelWatcher, &QFileSystemWatcher::directoryChanged, this, &AiChatDock::scheduleModelRefresh);
+    connect(m_modelRefreshTimer, &QTimer::timeout, this, &AiChatDock::refreshModels);
+    updateModelWatchPaths();
     reloadModels();
     connect(m_modelCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this] {
         QSettings("VSimpleEditor", "Preferences").setValue(modelSettingsKey(), m_modelCombo->currentData());
@@ -232,6 +390,7 @@ AiChatDock::AiChatDock(MainWindow *mainWindow, mcp::McpHttpServer *server,
     m_modelCombo->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
     models->addWidget(m_providerCombo);
     models->addWidget(m_modelCombo, 1);
+    models->addWidget(m_refreshModelsButton);
     layout->addLayout(models);
     connect(m_providerCombo, qOverload<int>(&QComboBox::currentIndexChanged), this,
             [this](int index) {
@@ -253,6 +412,9 @@ AiChatDock::AiChatDock(MainWindow *mainWindow, mcp::McpHttpServer *server,
     });
     m_connectButton = new QPushButton(QStringLiteral("接続"), content);
     m_connectButton->setObjectName(QStringLiteral("AiChatConnectButton"));
+    setTabOrder(m_providerCombo, m_modelCombo);
+    setTabOrder(m_modelCombo, m_refreshModelsButton);
+    setTabOrder(m_refreshModelsButton, m_connectButton);
     connect(m_connectButton, &QPushButton::clicked, this, &AiChatDock::toggleConnection);
     connection->addWidget(m_connectionLabel, 1);
     m_connectionLabel->setWordWrap(true);
@@ -662,6 +824,54 @@ void AiChatDock::updateStyleLayout(const QSize &size)
     m_modeStack->updateGeometry();
 }
 
+void AiChatDock::reloadAssets()
+{
+    const auto settings = asset_search::AssetSearchSettings::load();
+    const QSignalBlocker local(m_localAssets), external(m_externalAssets);
+    m_localAssets->setChecked(settings.enableLocalSearch);
+    m_externalAssets->setChecked(settings.enableExternalSearch);
+    m_externalAssets->setToolTip(settings.allowAutoDownload
+        ? "外部検索時は確認なしでダウンロードできます" : "ダウンロードには承認が必要です");
+
+    QStringList paths;
+    for (const auto &dir : settings.allowedLocalDirs) {
+        if (!dir.trimmed().isEmpty())
+            paths.append(QDir::fromNativeSeparators(dir));
+    }
+    QString tooltip;
+    if (paths.isEmpty()) {
+        m_assetDirSummary = QStringLiteral("フォルダ未指定");
+        tooltip = QStringLiteral("素材設定…からPC内の素材フォルダを指定できます");
+    } else {
+        const auto name = QFileInfo(QDir::cleanPath(paths.first())).fileName();
+        m_assetDirSummary = name.isEmpty() ? QDir::toNativeSeparators(paths.first()) : name;
+        if (paths.size() > 1)
+            m_assetDirSummary += QStringLiteral(" 他%1件").arg(paths.size() - 1);
+        tooltip = QDir::toNativeSeparators(paths.join(QLatin1Char('\n')));
+    }
+    m_assetDirLabel->setToolTip(plainToolTip(tooltip));
+    m_assetDirLabel->setAccessibleDescription(tooltip);
+    m_assetDirLabel->setEnabled(settings.enableLocalSearch);
+    updateAssetDirLabel();
+}
+
+void AiChatDock::updateAssetDirLabel()
+{
+    const auto metrics = m_assetDirLabel->fontMetrics();
+    const int width = m_assetDirLabel->contentsRect().width();
+    if (metrics.horizontalAdvance(m_assetDirSummary) <= width) {
+        m_assetDirLabel->setText(m_assetDirSummary);
+        return;
+    }
+
+    int budget = width;
+    auto text = metrics.elidedText(m_assetDirSummary, Qt::ElideMiddle, budget);
+    // Elision and measuring its result can round glyph advances differently.
+    while (budget > 0 && metrics.horizontalAdvance(text) > width)
+        text = metrics.elidedText(m_assetDirSummary, Qt::ElideMiddle, --budget);
+    m_assetDirLabel->setText(text);
+}
+
 void AiChatDock::resizeEvent(QResizeEvent *event)
 {
     QDockWidget::resizeEvent(event);
@@ -714,17 +924,128 @@ QString AiChatDock::modelSettingsKey() const
     return m_provider == Provider::Codex ? QStringLiteral("aiChatCodexModel") : QStringLiteral("aiChatClaudeModel");
 }
 
-void AiChatDock::reloadModels()
+bool AiChatDock::reloadModels()
 {
-    const QSignalBlocker blocker(m_modelCombo);
-    m_modelCombo->clear();
-    m_modelCombo->addItem(QStringLiteral("既定 (CLI設定)"), QString());
-    const QStringList presets = m_provider == Provider::Codex
-        ? QStringList{"gpt-5.4", "gpt-5.3-codex", "o3"} : QStringList{"sonnet", "opus", "haiku"};
-    for (const auto &model : presets)
-        m_modelCombo->addItem(model, model);
+    if (const auto *view = m_modelCombo->view(); view && view->isVisible()) {
+        m_modelRefreshPending = true;
+        return false;
+    }
+
+    struct Item {
+        QString text;
+        QVariant data;
+        QVariant tooltip;
+    };
+    QList<Item> items{{QStringLiteral("既定 (CLI設定)"), QString(), {}}};
+    m_configuredModels = configuredModels(m_provider);
+    const auto models = availableModels(m_provider, m_configuredModels);
     const auto saved = QSettings("VSimpleEditor", "Preferences").value(modelSettingsKey()).toString();
-    m_modelCombo->setCurrentIndex(qMax(0, m_modelCombo->findData(saved)));
+    int index = 0;
+    for (const auto &model : models) {
+        if (model.id == saved)
+            index = items.size();
+        items.append(Item{model.label, model.id, model.id});
+    }
+    if (index == 0 && !saved.trimmed().isEmpty()) {
+        index = items.size();
+        items.append(Item{QStringLiteral("%1 (保存済み)").arg(saved), saved, saved});
+    }
+
+    bool sameItems = items.size() == m_modelCombo->count();
+    for (int i = 0; sameItems && i < items.size(); ++i) {
+        const auto &item = items.at(i);
+        sameItems = m_modelCombo->itemText(i) == item.text
+            && m_modelCombo->itemData(i) == item.data
+            && m_modelCombo->itemData(i, Qt::ToolTipRole) == item.tooltip;
+    }
+    if (sameItems && m_modelCombo->currentIndex() == index)
+        return false;
+
+    const QSignalBlocker blocker(m_modelCombo);
+    if (!sameItems) {
+        m_modelCombo->clear();
+        for (const auto &item : items) {
+            m_modelCombo->addItem(item.text, item.data);
+            if (item.tooltip.isValid())
+                m_modelCombo->setItemData(m_modelCombo->count() - 1, item.tooltip, Qt::ToolTipRole);
+        }
+        m_refreshModelsButton->setToolTip(
+            QStringLiteral("CLI のキャッシュ・設定から最新のモデル一覧を再読み込みします。\n選択可能なモデル: %1")
+                .arg(items.size() - 1));
+    }
+    m_modelCombo->setCurrentIndex(index);
+    return true;
+}
+
+void AiChatDock::updateModelWatchPaths()
+{
+    QStringList paths;
+    QStringList modelFiles;
+    for (const auto provider : {Provider::Codex, Provider::Claude}) {
+        const auto home = cliHome(provider);
+        const QStringList files = provider == Provider::Codex
+            ? QStringList{kCodexCacheFile, kCodexConfigFile} : kClaudeSettingsFiles;
+        for (const auto &file : files)
+            modelFiles.append(home.absoluteFilePath(file));
+        // Watch the parent too, so file creation and atomic replacement are detected.
+        // If the CLI home has yet to be created, start with its nearest existing ancestor.
+        QString directory = home.absolutePath();
+        while (!QFileInfo(directory).isDir()) {
+            const auto parent = QFileInfo(directory).absolutePath();
+            if (parent == directory)
+                break;
+            directory = parent;
+        }
+        if (QFileInfo(directory).isDir())
+            paths.append(directory);
+    }
+    paths.removeDuplicates();
+    // Install directory watches before checking for files so creation or replacement
+    // during this scan can schedule another refresh.
+    const auto directories = m_modelWatcher->directories();
+    for (const auto &path : paths) {
+        if (!directories.contains(path))
+            m_modelWatcher->addPath(path);
+    }
+    const auto files = m_modelWatcher->files();
+    modelFiles.removeDuplicates();
+    for (const auto &path : modelFiles) {
+        if (!QFileInfo(path).isFile())
+            continue;
+        paths.append(path);
+        if (!files.contains(path))
+            m_modelWatcher->addPath(path);
+    }
+    for (const auto &path : directories + files) {
+        if (!paths.contains(path))
+            m_modelWatcher->removePath(path);
+    }
+}
+
+void AiChatDock::scheduleModelRefresh()
+{
+    m_modelRefreshPending = true;
+    if (!m_turnInProgress)
+        m_modelRefreshTimer->start();
+}
+
+void AiChatDock::refreshModels()
+{
+    if (m_turnInProgress) {
+        m_modelRefreshPending = true;
+        return;
+    }
+    m_modelRefreshTimer->stop();
+    m_modelRefreshPending = false;
+    updateModelWatchPaths();
+    // A configured default can change to a model already in the catalog.
+    const auto previousConfiguredModels = m_configuredModels;
+    const bool comboChanged = reloadModels();
+    if (m_modelRefreshPending)
+        return;
+    if (comboChanged || m_configuredModels != previousConfiguredModels || m_modelStatusRefreshPending)
+        refreshConnectionStatus();
+    m_modelStatusRefreshPending = false;
 }
 
 void AiChatDock::setTurnControlsEnabled(bool enabled)
@@ -742,6 +1063,7 @@ void AiChatDock::setTurnControlsEnabled(bool enabled)
     m_attachContextCheck->setEnabled(enabled);
     m_providerCombo->setEnabled(enabled);
     m_modelCombo->setEnabled(enabled);
+    m_refreshModelsButton->setEnabled(enabled);
     m_connectButton->setEnabled(enabled);
 }
 
@@ -755,6 +1077,7 @@ void AiChatDock::resetAiUndo()
 
 void AiChatDock::beginAiTurn(bool followUp)
 {
+    m_turnInProgress = true;
     m_retryPendingPlan = followUp && m_hasPendingPlan;
     m_retryCreativeTurn = followUp && m_hasCreativeTurn;
     setFollowUps(false, false);
@@ -766,6 +1089,9 @@ void AiChatDock::beginAiTurn(bool followUp)
 
 void AiChatDock::finishAiTurn()
 {
+    m_turnInProgress = false;
+    if (m_modelRefreshPending)
+        refreshModels();
     setTurnControlsEnabled(true);
     if (auto *tl = editorTimeline(); tl && m_beforeTurnId) {
         auto *history = tl->undoManager();
@@ -952,10 +1278,7 @@ QStringList AiChatDock::buildCodexArguments(quint16 port, const QString& token,
 
 QString AiChatDock::codexConfiguredModel()
 {
-    QString home = qEnvironmentVariable("CODEX_HOME");
-    if (home.isEmpty())
-        home = QDir::homePath() + QStringLiteral("/.codex");
-    QFile file(QDir(home).filePath(QStringLiteral("config.toml")));
+    QFile file(cliHome(Provider::Codex).filePath(kCodexConfigFile));
     if (!file.open(QIODevice::ReadOnly | QIODevice::Text))
         return {};
     static const QRegularExpression pattern(
@@ -1195,6 +1518,14 @@ QByteArray AiChatDock::buildMcpConfig(quint16 port, const QString& token)
 
 bool AiChatDock::eventFilter(QObject *watched, QEvent *event)
 {
+    if (event->type() == QEvent::Hide && m_modelRefreshPending
+        && m_modelCombo && watched == m_modelCombo->view()) {
+        // Let the popup finish closing and save any new selection before reloading.
+        scheduleModelRefresh();
+    }
+    if (watched == m_assetDirLabel && (event->type() == QEvent::Resize
+        || event->type() == QEvent::FontChange || event->type() == QEvent::Show))
+        updateAssetDirLabel();
     if (watched == m_input && event->type() == QEvent::KeyPress) {
         auto *keyEvent = static_cast<QKeyEvent *>(event);
         if (keyEvent->key() == Qt::Key_Return
@@ -1565,10 +1896,23 @@ void AiChatDock::processOutputLine(const QByteArray& line)
     if (type == QStringLiteral("system")
         && object.value(QStringLiteral("subtype")).toString() == QStringLiteral("init")) {
         // 起動時イベントにモデル名が入る。接続状態行の「モデル」に反映する。
-        const QString model = object.value(QStringLiteral("model")).toString();
-        if (!model.isEmpty() && model != m_model) {
-            m_model = model;
-            refreshConnectionStatus();
+        const QString model = object.value(QStringLiteral("model")).toString().trimmed();
+        if (!model.isEmpty()) {
+            QSettings settings("VSimpleEditor", "Preferences");
+            const auto previous = settings.value(kClaudeRecentModelsKey).toStringList();
+            auto recent = previous;
+            recent.removeAll(model);
+            recent.prepend(model);
+            if (recent.size() > kClaudeRecentModelLimit)
+                recent.resize(kClaudeRecentModelLimit);
+            if (recent != previous) {
+                settings.setValue(kClaudeRecentModelsKey, recent);
+                scheduleModelRefresh();
+            }
+            if (model != m_model) {
+                m_model = model;
+                refreshConnectionStatus();
+            }
         }
     }
     if (type == QStringLiteral("assistant")) {

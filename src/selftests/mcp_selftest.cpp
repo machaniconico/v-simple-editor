@@ -5,8 +5,10 @@
 #include <QLockFile>
 #include <QScopeGuard>
 #include <QFont>
+#include <QFontMetrics>
 #include "../ClipGeometry.h"
 #include "../ai/AssetSearchService.h"
+#include <QAbstractItemModel>
 #include <QTcpServer>
 #include <QBuffer>
 #include <QEventLoop>
@@ -23,6 +25,7 @@
 #include <QComboBox>
 #include <QPlainTextEdit>
 #include <QSignalBlocker>
+#include <QSignalSpy>
 #include <QSettings>
 #include <QToolButton>
 #include <QColor>
@@ -37,11 +40,14 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QFileSystemWatcher>
+#include <QSaveFile>
 #include <QList>
 #include <QTemporaryFile>
 #include <QStandardPaths>
 #include <QTest>
 #include <QTemporaryDir>
+#include <QTextDocument>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkRequest>
@@ -60,6 +66,7 @@
 #include <QDebug>
 #include <QtGlobal>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -237,6 +244,20 @@ int rawHttpStatus(quint16 port, const QByteArray& request)
 int runMcpSelftest()
 {
     qInfo().noquote() << "[mcp] selftest start";
+    QTemporaryDir cliHomes;
+    if (!cliHomes.isValid() || !QDir(cliHomes.path()).mkdir("codex") || !QDir(cliHomes.path()).mkdir("claude")) {
+        qCritical() << "Cannot isolate CLI model catalogs:" << cliHomes.errorString();
+        return 1;
+    }
+    const QDir codexHome(cliHomes.filePath("codex"));
+    const QDir claudeHome(cliHomes.filePath("claude"));
+    const AiChatDock::ScopedCliHomeOverride isolateCliHomes(codexHome.path(), claudeHome.path());
+    const QByteArray previousAnthropicModel = qgetenv("ANTHROPIC_MODEL");
+    qunsetenv("ANTHROPIC_MODEL");
+    const auto restoreAnthropicModel = qScopeGuard([&] {
+        if (previousAnthropicModel.isNull()) qunsetenv("ANTHROPIC_MODEL");
+        else qputenv("ANTHROPIC_MODEL", previousAnthropicModel);
+    });
     QTemporaryDir styleDir;
     if (!styleDir.isValid()) {
         qCritical() << "Cannot isolate custom edit styles:" << styleDir.errorString();
@@ -244,11 +265,22 @@ int runMcpSelftest()
     }
     const QString stylePath = styleDir.filePath("custom_edit_styles.json");
     const ai_edit::ScopedCustomEditStylesPathOverride isolateStyles(stylePath);
-    QSettings stylePrefs("VSimpleEditor", "Preferences");
-    const auto originalStyle = stylePrefs.value("aiChatStyleId");
-    const auto restoreStyle = qScopeGuard([&] {
-        if (originalStyle.isValid()) stylePrefs.setValue("aiChatStyleId", originalStyle);
-        else stylePrefs.remove("aiChatStyleId");
+    QSettings chatPrefs("VSimpleEditor", "Preferences");
+    chatPrefs.setFallbacksEnabled(false);
+    QHash<QString, QVariant> originalChatPrefs;
+    for (const QString key : {"aiChatStyleId", "aiChatProvider", "aiChatCodexModel",
+                              "aiChatClaudeModel", "aiChatClaudeRecentModels"}) {
+        originalChatPrefs.insert(key, chatPrefs.value(key));
+    }
+    chatPrefs.setValue("aiChatProvider", "claude");
+    chatPrefs.setValue("aiChatCodexModel", QString());
+    chatPrefs.setValue("aiChatClaudeModel", QString());
+    chatPrefs.setValue("aiChatClaudeRecentModels", QStringList{});
+    const auto restoreChatPrefs = qScopeGuard([&] {
+        for (auto it = originalChatPrefs.cbegin(); it != originalChatPrefs.cend(); ++it) {
+            if (it.value().isValid()) chatPrefs.setValue(it.key(), it.value());
+            else chatPrefs.remove(it.key());
+        }
     });
     selftest::GateTally tally;
     // Record operands as the original short-circuit expression evaluates them.
@@ -5470,8 +5502,8 @@ int runMcpSelftest()
                             .arg(lateOnSecond).arg(spanOnBoth).arg(outsideRejected));
         }
 
-        // G109-G110: ステータスバー右端の「LLM に指示を出す」ボタンは MCP サーバ起動 +
-        // AI チャット表示までを 1 クリックで行い、表示メニューで隠せる (設定に保存)。
+        // G109-G110: ステータスバーから MCP サーバを起動して AI チャットを開閉できる。
+        // ボタン自体の表示は表示メニューで切り替え、設定に保存する。
         {
             QSettings prefSettings(QStringLiteral("VSimpleEditor"), QStringLiteral("Preferences"));
             const QVariant autoStartBefore = prefSettings.value(QStringLiteral("mcpAutoStart"));
@@ -5498,6 +5530,7 @@ int runMcpSelftest()
                 && observeTerm(109, "!assistantButton->isHidden()", static_cast<bool>(!assistantButton->isHidden()));
             bool toggleFound = false, toggleChecked = false, serverFound = false, serverRunning = false;
             bool chatActionFound = false, chatActionChecked = false, dockFound = false, dockShown = false;
+            bool assistantClosed = false, assistantReopened = false;
             if (buttonPresent) {
                 assistantButton->click();
                 auto *server = projectInfoWindow.findChild<mcp::McpHttpServer *>(QStringLiteral("mcpHttpServer"));
@@ -5510,6 +5543,12 @@ int runMcpSelftest()
                 chatActionChecked = aiChatAction && aiChatAction->isChecked();
                 dockFound = dock != nullptr;
                 dockShown = dock && !dock->isHidden();
+                if (dock && aiChatAction && server) {
+                    assistantButton->click();
+                    assistantClosed = dock->isHidden() && !aiChatAction->isChecked() && server->isRunning();
+                    assistantButton->click();
+                    assistantReopened = !dock->isHidden() && aiChatAction->isChecked();
+                }
             }
             const bool assistantOpened = observeTerm(109, "toggleFound", static_cast<bool>(toggleFound)) && observeTerm(109, "toggleChecked", static_cast<bool>(toggleChecked)) && observeTerm(109, "serverFound", static_cast<bool>(serverFound)) && observeTerm(109, "serverRunning", static_cast<bool>(serverRunning))
                 && observeTerm(109, "chatActionFound", static_cast<bool>(chatActionFound)) && observeTerm(109, "chatActionChecked", static_cast<bool>(chatActionChecked)) && observeTerm(109, "dockFound", static_cast<bool>(dockFound)) && observeTerm(109, "dockShown", static_cast<bool>(dockShown));
@@ -5517,9 +5556,12 @@ int runMcpSelftest()
                 aiChatAction->setChecked(false);
             if (mcpToggle && mcpToggle->isChecked())
                 mcpToggle->setChecked(false);
-            const bool g109 = observeTerm(109, "buttonPresent", static_cast<bool>(buttonPresent)) && observeTerm(109, "assistantOpened", static_cast<bool>(assistantOpened));
-            g109 ? pass("G109 status bar LLM button starts the MCP server and opens the AI chat")
-                 : fail("G109 status bar LLM button starts the MCP server and opens the AI chat",
+            const bool g109 = observeTerm(109, "buttonPresent", buttonPresent)
+                && observeTerm(109, "assistantOpened", assistantOpened)
+                && observeTerm(109, "assistantClosed with MCP still running", assistantClosed)
+                && observeTerm(109, "assistantReopened", assistantReopened);
+            g109 ? pass("G109 status bar LLM button starts MCP and toggles the AI chat")
+                 : fail("G109 status bar LLM button starts MCP and toggles the AI chat",
                         QStringLiteral("present=%1 opened=%2 toggleFound=%3 toggleChecked=%4 serverFound=%5 "
                                        "serverRunning=%6 chatActionFound=%7 chatActionChecked=%8 dockFound=%9 dockShown=%10")
                             .arg(buttonPresent).arg(assistantOpened).arg(toggleFound).arg(toggleChecked)
@@ -9211,9 +9253,10 @@ int runMcpSelftest()
             auto *apply = dock ? dock->findChild<QPushButton *>("AiChatApplyRecipeButton") : nullptr;
             auto *attach = dock ? dock->findChild<QCheckBox *>("AiChatAttachContextCheck") : nullptr;
             auto *models = dock ? dock->findChild<QComboBox *>("AiChatModelCombo") : nullptr;
+            auto *refresh = dock ? dock->findChild<QToolButton *>("AiChatRefreshModelsButton") : nullptr;
             const QStringList labels{"無音カット", "シネマティック調色", "ダイジェスト作成", "SNS縦動画化",
                                      "BGM自動ダッキング", "トランジション一括適用"};
-            bool chat = recipes && apply && attach && models && models->count() == 4
+            bool chat = recipes && apply && attach && models && refresh && models->count() == 4
                 && models->itemData(0).toString().isEmpty() && recipes->count() == labels.size()
                 && AiChatDock::editRecipes().size() == labels.size();
             if (chat) {
@@ -9222,8 +9265,10 @@ int runMcpSelftest()
                     dock->m_provider = provider;
                     dock->reloadModels();
                     const auto expected = provider == AiChatDock::Provider::Claude
-                        ? QStringList{"sonnet", "opus", "haiku"} : QStringList{"gpt-5.4", "gpt-5.3-codex", "o3"};
-                    chat &= models->itemText(0) == "既定 (CLI設定)" && models->itemData(0).toString().isEmpty();
+                        ? QStringList{"sonnet", "opus", "haiku"}
+                        : QStringList{"gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra"};
+                    chat &= models->itemText(0) == "既定 (CLI設定)" && models->itemData(0).toString().isEmpty()
+                        && models->currentIndex() == 0 && models->count() == 4;
                     for (int i = 0; i < expected.size(); ++i)
                         chat &= models->itemData(i + 1).toString() == expected.at(i);
                 }
@@ -9260,16 +9305,18 @@ int runMcpSelftest()
                         AiChatDock::buildDetailedContextHeader(projectTimeline, dock->editMode()));
                 attach->setChecked(saved);
                 dock->beginAiTurn();
-                chat &= !attach->isEnabled() && !recipes->isEnabled() && !apply->isEnabled() && !models->isEnabled();
+                chat &= !attach->isEnabled() && !recipes->isEnabled() && !apply->isEnabled()
+                    && !models->isEnabled() && !refresh->isEnabled();
                 dock->finishAiTurn();
-                chat &= attach->isEnabled() && recipes->isEnabled() && apply->isEnabled() && models->isEnabled();
+                chat &= attach->isEnabled() && recipes->isEnabled() && apply->isEnabled()
+                    && models->isEnabled() && refresh->isEnabled();
             }
             const auto claude = AiChatDock::buildArguments("config", "session", "sonnet");
-            const auto codex = AiChatDock::buildCodexArguments(1234, "token", "editor", "thread", "o3");
+            const auto codex = AiChatDock::buildCodexArguments(1234, "token", "editor", "thread", "gpt-6.3-astra");
             tallyObserved(227, observeTerm(227, "chat controls", chat)
                 && claude.contains("--model") && claude.value(claude.indexOf("--model") + 1) == "sonnet"
                 && claude.last() == "mcp__veditor" && !AiChatDock::buildArguments("config", {}).contains("--model")
-                && codex.contains("-m") && codex.value(codex.indexOf("-m") + 1) == "o3" && codex.last() == "-"
+                && codex.contains("-m") && codex.value(codex.indexOf("-m") + 1) == "gpt-6.3-astra" && codex.last() == "-"
                 && !AiChatDock::buildCodexArguments(1234, "token", "editor", {}).contains("-m"),
                 "Recipe, context toggle or model override failed");
         };
@@ -10003,16 +10050,16 @@ int runMcpSelftest()
 
         const std::function<void()> testStyleManager = [&] {
             using namespace ai_edit;
-            const auto previousMode = stylePrefs.value("aiChatEditMode");
+            const auto previousMode = chatPrefs.value("aiChatEditMode");
             const auto restore = qScopeGuard([&] {
-                if (previousMode.isValid()) stylePrefs.setValue("aiChatEditMode", previousMode);
-                else stylePrefs.remove("aiChatEditMode");
+                if (previousMode.isValid()) chatPrefs.setValue("aiChatEditMode", previousMode);
+                else chatPrefs.remove("aiChatEditMode");
                 saveCustomEditStyles({});
             });
             EditStylePreset style{"quiet", "静かな旅の記録と長い日本語のスタイル名", "余韻を残す", "間を残す"};
             bool fits = saveCustomEditStyles({style});
-            stylePrefs.setValue("aiChatStyleId", style.id);
-            stylePrefs.setValue("aiChatEditMode", "creative");
+            chatPrefs.setValue("aiChatStyleId", style.id);
+            chatPrefs.setValue("aiChatEditMode", "creative");
             AiChatDock probe(&projectInfoWindow, nullptr);
             QFont font = probe.font();
             font.setPixelSize(18);
@@ -10048,7 +10095,7 @@ int runMcpSelftest()
 
             const auto staleSelection = [&]() -> bool {
                 if (!combo || !desc || combo->currentData().toString() != style.id) return false;
-                const auto aborted = [&](const QString &reason, const QString &expectedId) {
+                const auto aborted = [&](const QString &reason, const QString &expectedId) -> bool {
                     probe.m_log->clear();
                     probe.m_input->setPlainText("送信前の入力");
                     probe.sendPrompt();
@@ -10056,7 +10103,7 @@ int runMcpSelftest()
                     return !probe.m_process && log.contains("送信を中止") && log.contains(reason)
                         && log.contains(style.id) && probe.m_input->toPlainText() == "送信前の入力"
                         && combo->currentData().toString() == expectedId
-                        && stylePrefs.value("aiChatStyleId").toString() == expectedId;
+                        && chatPrefs.value("aiChatStyleId").toString() == expectedId;
                 };
                 QFile file(stylePath);
                 if (!file.open(QIODevice::WriteOnly) || file.write("{") != 1) return false;
@@ -10151,7 +10198,7 @@ int runMcpSelftest()
                 remove->click();
                 if (!answer(QMessageBox::Yes, style.name) || findEditStylePreset(style.id)
                     || combo->currentData().toString() != "free_creative"
-                    || stylePrefs.value("aiChatStyleId").toString() != "free_creative"
+                    || chatPrefs.value("aiChatStyleId").toString() != "free_creative"
                     || !probe.m_styleButtons.value("free_creative")->isChecked()) return false;
 
                 create->click();
@@ -10416,6 +10463,425 @@ int runMcpSelftest()
         };
         testPromptTransports();
     }
+
+    // Keep the additional widget and file fixtures off runMcpSelftest's Windows stack frame.
+    const std::function<void()> testModelCatalogs = [&] {
+        const auto writeFile = [](const QString &path, const QByteArray &data) {
+            QFile file(path);
+            return file.open(QIODevice::WriteOnly | QIODevice::Truncate)
+                && file.write(data) == data.size() && file.flush();
+        };
+        const auto modelIds = [](const QComboBox *combo) {
+            QStringList ids;
+            for (int i = 0; i < combo->count(); ++i)
+                ids.append(combo->itemData(i).toString());
+            return ids;
+        };
+        const auto cachePath = codexHome.filePath("models_cache.json");
+        const auto configPath = codexHome.filePath("config.toml");
+        const QStringList fallback{"", "gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra"};
+        {
+            const auto cleanCodexFiles = qScopeGuard([&] {
+                QFile::remove(cachePath);
+                QFile::remove(configPath);
+            });
+            const bool fixtures = writeFile(configPath, "model = 'user-model'\n[profiles.extra]\nmodel = 'profile-only'\n")
+                && writeFile(cachePath, R"({"models":[
+                    {"slug":"late","visibility":"list","priority":4},
+                    {"slug":"unnumbered-first","visibility":"list"},
+                    {"slug":"early","display_name":"Early model","visibility":"list","priority":1},
+                    {"slug":"tied","visibility":"list","priority":1},
+                    {"slug":"early","visibility":"list","priority":2},
+                    {"slug":"hidden","visibility":"hide","priority":0},
+                    {"slug":"missing-visibility","priority":0},
+                    {"slug":"  ","visibility":"list"},
+                    {"slug":123,"visibility":"list"},
+                    {"slug":"unnumbered-last","visibility":"list","priority":"0"}
+                ]})");
+            AiChatDock dock(nullptr, nullptr);
+            dock.m_providerCombo->setCurrentIndex(1);
+            auto *combo = dock.m_modelCombo;
+            const QStringList expected{"", "user-model", "early", "tied", "late", "unnumbered-first", "unnumbered-last"};
+            bool valid = fixtures && AiChatDock::codexConfiguredModel() == "user-model"
+                && modelIds(combo) == expected && combo->currentIndex() == 0
+                && combo->itemText(2) == "Early model" && combo->itemData(2, Qt::ToolTipRole).toString() == "early";
+            const bool existingConfig = writeFile(configPath, "model = \"late\"\n");
+            dock.reloadModels();
+            auto withoutCustom = expected;
+            withoutCustom.removeAt(1);
+            valid &= existingConfig && modelIds(combo) == withoutCustom;
+            const bool malformed = writeFile(cachePath, "{bad json")
+                && writeFile(configPath, "model = 'gpt-6.2-sol'\n");
+            dock.reloadModels();
+            valid &= malformed && modelIds(combo) == fallback;
+            const bool hiddenOnly = writeFile(cachePath, R"({"models":[{"slug":"hidden","visibility":"hide"}]})");
+            dock.reloadModels();
+            tallyObserved(270, valid && hiddenOnly && modelIds(combo) == fallback,
+                "Codex model visibility, priority, labels, configured model or fallback mismatch");
+        }
+
+        {
+            const bool fixtures = writeFile(claudeHome.filePath("settings.json"), R"({"model":"opus[1m]"})")
+                && writeFile(claudeHome.filePath("settings.local.json"), R"({"model":"claude-sonnet-5-6"})")
+                && qputenv("ANTHROPIC_MODEL", "custom-env");
+            const auto unsetModel = qScopeGuard([] { qunsetenv("ANTHROPIC_MODEL"); });
+            AiChatDock dock(nullptr, nullptr);
+            dock.m_providerCombo->setCurrentIndex(0);
+            const QStringList initial{"", "sonnet", "opus", "haiku", "opus[1m]", "claude-sonnet-5-6", "custom-env"};
+            bool valid = fixtures && modelIds(dock.m_modelCombo) == initial;
+            dock.beginAiTurn();
+            for (int i : {0, 1, 2, 3, 4, 5, 2})
+                dock.processOutputLine(compact({{"type", "system"}, {"subtype", "init"},
+                                                {"model", QStringLiteral("runtime-%1").arg(i)}}));
+            valid &= modelIds(dock.m_modelCombo) == initial;
+            dock.finishAiTurn();
+            const QStringList recent{"runtime-2", "runtime-5", "runtime-4", "runtime-3", "runtime-1"};
+            const QSettings prefs("VSimpleEditor", "Preferences");
+            AiChatDock reopened(nullptr, nullptr);
+            tallyObserved(271, valid && prefs.value("aiChatClaudeRecentModels").toStringList() == recent
+                && modelIds(dock.m_modelCombo) == initial + recent
+                && modelIds(reopened.m_modelCombo) == initial + recent
+                && dock.m_connectionLabel->text().contains("runtime-2"),
+                "Claude aliases, local settings, environment model or persisted init-event history mismatch");
+        }
+
+        {
+            // G270 removes its fixtures. Start with an existing config to exercise
+            // an in-place config edit independently of directory notifications.
+            const bool configFixture = writeFile(configPath, "# No model override\n");
+            AiChatDock dock(nullptr, nullptr);
+            dock.m_providerCombo->setCurrentIndex(1);
+            auto *combo = dock.m_modelCombo;
+            auto *refresh = dock.m_refreshModelsButton;
+            const auto cacheFor = [](const QString &id) {
+                return compact({{"models", QJsonArray{QJsonObject{{"slug", id}, {"visibility", "list"}}}}});
+            };
+            const auto has = [combo](const QString &id) { return combo->findData(id) > 0; };
+            const auto sawPath = [](const QSignalSpy &spy, const QString &path) {
+                const auto normalized = QDir::cleanPath(QDir::fromNativeSeparators(path));
+#ifdef Q_OS_WIN
+                constexpr auto sensitivity = Qt::CaseInsensitive;
+#else
+                constexpr auto sensitivity = Qt::CaseSensitive;
+#endif
+                return std::any_of(spy.cbegin(), spy.cend(), [&](const auto &args) {
+                    return QDir::cleanPath(QDir::fromNativeSeparators(args.first().toString()))
+                        .compare(normalized, sensitivity) == 0;
+                });
+            };
+            bool valid = true;
+            const auto check = [&](const char *name, bool ok) { valid &= observeTerm(272, name, ok); };
+            auto *watcher = dock.m_modelWatcher;
+            check("initial config written and watched", configFixture && watcher->files().contains(configPath));
+            check("initial catalog uses fallback", modelIds(combo) == fallback);
+            const bool created = writeFile(cachePath, cacheFor("picked"));
+            check("cache created", created);
+            check("cache creation refreshed catalog", created && QTest::qWaitFor([&] { return has("picked"); }, 3000));
+            if (has("picked"))
+                combo->setCurrentIndex(combo->findData("picked"));
+            check("model selected", combo->currentData().toString() == "picked");
+            QSaveFile replacement(cachePath);
+            const auto atomicCache = cacheFor("atomic");
+            const bool replaced = replacement.open(QIODevice::WriteOnly)
+                && replacement.write(atomicCache) == atomicCache.size() && replacement.commit();
+            check("atomic cache replacement committed", replaced);
+            if (!replaced)
+                gateOperands[272].append(replacement.errorString());
+            check("atomic replacement refreshed catalog", replaced && QTest::qWaitFor([&] { return has("atomic"); }, 3000));
+            check("cache file watch rearmed", watcher->files().contains(cachePath));
+            check("removed model retained as saved selection",
+                combo->currentData().toString() == "picked" && combo->currentText().endsWith("(保存済み)"));
+
+            // Write in place after replacement to verify the file watch was rearmed.
+            dock.beginAiTurn();
+            QSignalSpy fileChanged(watcher, &QFileSystemWatcher::fileChanged);
+            check("refresh disabled during turn", !refresh->isEnabled());
+            const bool edited = writeFile(cachePath, cacheFor("deferred"));
+            check("cache edited in place", edited);
+            check("in-place edit queued refresh during turn", edited && fileChanged.isValid()
+                && QTest::qWaitFor([&] {
+                    return sawPath(fileChanged, cachePath) && dock.m_modelRefreshPending;
+                }, 3000));
+            check("catalog unchanged during turn", has("atomic") && !has("deferred"));
+            dock.finishAiTurn();
+            check("turn completion refreshed catalog and enabled refresh",
+                refresh->isEnabled() && has("deferred") && !has("atomic"));
+            check("turn completion retained selection", combo->currentData().toString() == "picked");
+            {
+                const QSignalBlocker noWatcher(watcher);
+                check("manual refresh fixture only on disk", writeFile(cachePath, cacheFor("manual")) && !has("manual"));
+                refresh->click();
+            }
+            check("manual refresh updated catalog", has("manual") && !has("deferred"));
+            check("manual refresh retained selection", combo->currentData().toString() == "picked");
+            QSignalSpy rowsRemoved(combo->model(), &QAbstractItemModel::rowsRemoved);
+            QSignalSpy modelReset(combo->model(), &QAbstractItemModel::modelReset);
+            QSignalSpy directoryChanged(watcher, &QFileSystemWatcher::directoryChanged);
+            check("catalog rebuild spies valid", rowsRemoved.isValid() && modelReset.isValid());
+            const bool unrelated = writeFile(claudeHome.filePath("x.tmp"), "unrelated");
+            check("unrelated file created", unrelated);
+            check("Claude directory notification received", unrelated && directoryChanged.isValid()
+                && QTest::qWaitFor([&] {
+                    return sawPath(directoryChanged, claudeHome.absolutePath());
+                }, 3000));
+            check("unrelated event settled without rebuilding catalog",
+                QTest::qWaitFor([&] { return !dock.m_modelRefreshPending; }, 3000)
+                    && rowsRemoved.isEmpty() && modelReset.isEmpty());
+            check("unrelated event retained selection", combo->currentData().toString() == "picked");
+            // A configured default can change without adding or removing a catalog entry.
+            combo->setCurrentIndex(0);
+            dock.reloadModels();
+            rowsRemoved.clear();
+            modelReset.clear();
+            check("CLI default selected before config edit", combo->currentIndex() == 0
+                && dock.m_connectionLabel->text().endsWith(QStringLiteral("モデル: Codex 既定")));
+            const bool configEdited = writeFile(configPath, "model = 'manual'\n");
+            check("config edited in place", configEdited);
+            check("config edit updated displayed model", configEdited && QTest::qWaitFor([&] {
+                return dock.m_connectionLabel->text().endsWith(QStringLiteral("モデル: manual"));
+            }, 3000));
+            check("config edit kept catalog and default selection",
+                rowsRemoved.isEmpty() && modelReset.isEmpty() && combo->currentIndex() == 0);
+            if (!valid) {
+                gateOperands[272].append(QStringLiteral("selection=%1, catalog=[%2], status=%3, watched files=[%4], watched directories=[%5]")
+                    .arg(combo->currentData().toString(), modelIds(combo).join(", "), dock.m_connectionLabel->text(),
+                         watcher->files().join(", "), watcher->directories().join(", ")));
+            }
+            tallyObserved(272, valid,
+                "Model refresh failed after a catalog or config change, rebuilt for an unrelated file or lost selection");
+        }
+
+        {
+            const QString longModelId(160, 'x');
+            QSettings("VSimpleEditor", "Preferences").setValue("aiChatCodexModel", longModelId);
+            AiChatDock dock(nullptr, nullptr);
+            dock.m_providerCombo->setCurrentIndex(1);
+            dock.setAttribute(Qt::WA_DontShowOnScreen);
+            dock.resize(360, 640);
+            dock.show();
+            QCoreApplication::processEvents();
+            auto *provider = dock.m_providerCombo;
+            auto *model = dock.m_modelCombo;
+            auto *refresh = dock.m_refreshModelsButton;
+            bool valid = true;
+            const auto check = [&](const char *name, bool ok) { valid &= observeTerm(273, name, ok); };
+            check("dock width is 360", dock.width() == 360);
+            check("long model selected", model->currentData().toString() == longModelId);
+            for (auto *control : {static_cast<QWidget *>(provider), static_cast<QWidget *>(model),
+                                  static_cast<QWidget *>(refresh)}) {
+                const auto checkControl = [&](const char *name, bool ok) {
+                    const auto detail = (control->objectName() + QLatin1Char(' ') + QString::fromUtf8(name)).toUtf8();
+                    check(detail.constData(), ok);
+                };
+                checkControl("visible and inside dock content", control->isVisible()
+                    && !control->size().isEmpty() && dock.widget()->rect().contains(control->geometry()));
+                checkControl("accessible name and tooltip", !control->accessibleName().isEmpty() && !control->toolTip().isEmpty());
+                checkControl("enabled and tabbable", control->isEnabled() && (control->focusPolicy() & Qt::TabFocus));
+            }
+            const auto nextTab = [](QWidget *from) {
+                auto *next = from->nextInFocusChain();
+                while (next != from && (!next->isVisible() || !next->isEnabled()
+                                       || !(next->focusPolicy() & Qt::TabFocus)))
+                    next = next->nextInFocusChain();
+                return next;
+            };
+            check("controls ordered left to right", provider->geometry().right() < model->geometry().left()
+                && model->geometry().right() < refresh->geometry().left());
+            check("controls share a row", provider->geometry().top() <= model->geometry().center().y()
+                && provider->geometry().bottom() >= model->geometry().center().y()
+                && refresh->geometry().top() <= model->geometry().center().y()
+                && refresh->geometry().bottom() >= model->geometry().center().y());
+            check("provider tabs to model", nextTab(provider) == model);
+            check("model tabs to refresh", nextTab(model) == refresh);
+            check("refresh tabs to connect", nextTab(refresh) == dock.m_connectButton);
+
+            // Activate the off-screen dock explicitly before delivering a key to its focus widget.
+            QApplication::setActiveWindow(&dock);
+            refresh->setFocus(Qt::TabFocusReason);
+            QCoreApplication::processEvents();
+            check("refresh received keyboard focus", dock.focusWidget() == refresh && refresh->hasFocus());
+            QSignalSpy clicked(refresh, &QToolButton::clicked);
+            QTest::keyClick(refresh, Qt::Key_Space);
+            check("Space activated refresh once", clicked.isValid() && clicked.size() == 1);
+            if (!valid) {
+                QString detail;
+                QDebug(&detail).nospace() << "dock width=" << dock.width() << ", contents=" << dock.widget()->rect()
+                    << ", provider=" << provider->geometry() << ", model=" << model->geometry()
+                    << ", refresh=" << refresh->geometry() << ", next after refresh=" << nextTab(refresh)->objectName();
+                gateOperands[273].append(detail);
+            }
+            tallyObserved(273, valid,
+                "Model selector row clipped, unnamed, out of tab order or unusable by keyboard at 360 px");
+        }
+    };
+    testModelCatalogs();
+
+    const std::function<void()> testLocalAssetSearchAndLabel = [&] {
+        QSettings prefs("VSimpleEditor", "Preferences");
+        prefs.beginGroup("assetSearch");
+        const auto previousDirs = prefs.value("allowedLocalDirs");
+        const auto previousEnabled = prefs.value("enableLocalSearch");
+        const auto restorePrefs = qScopeGuard([&] {
+            if (previousDirs.isValid()) prefs.setValue("allowedLocalDirs", previousDirs);
+            else prefs.remove("allowedLocalDirs");
+            if (previousEnabled.isValid()) prefs.setValue("enableLocalSearch", previousEnabled);
+            else prefs.remove("enableLocalSearch");
+        });
+        prefs.setValue("enableLocalSearch", true);
+
+        {
+            QTemporaryDir root;
+            const auto subdir = QStringLiteral("l1/l2/l3/l4/l5/l6/BGM/明るい");
+            QFile audio(root.filePath(subdir + QStringLiteral("/sample.mp3")));
+            bool valid = root.isValid() && QDir(root.path()).mkpath(subdir)
+                && audio.open(QIODevice::WriteOnly) && audio.write("fixture") == 7 && audio.flush();
+            audio.close();
+            const auto filePath = QFileInfo(audio).canonicalFilePath();
+            prefs.setValue("allowedLocalDirs", QStringList{root.path()});
+
+            // The null-window registry omits project and media pool paths. Isolate VFX too.
+            const auto previousVfx = qgetenv("VEDITOR_VFX_FOOTAGE_DIR");
+            const auto restoreVfx = qScopeGuard([&] {
+                if (previousVfx.isNull()) qunsetenv("VEDITOR_VFX_FOOTAGE_DIR");
+                else qputenv("VEDITOR_VFX_FOOTAGE_DIR", previousVfx);
+            });
+            valid &= qputenv("VEDITOR_VFX_FOOTAGE_DIR", root.filePath("no-vfx").toUtf8());
+            int requestId = 27400;
+            const auto search = [&](const QString &query) {
+                const auto response = parseObject(protocol.handleMessage(compact(rpcRequest(
+                    ++requestId, QStringLiteral("tools/call"), QJsonObject{
+                        {"name", "search_local_assets"},
+                        {"arguments", QJsonObject{{"query", query}, {"mediaType", "audio"}}}
+                    }))));
+                return toolPayload(response);
+            };
+            for (const auto &query : {QStringLiteral("sample"), QStringLiteral("明るい"),
+                     QStringLiteral("BGM 明るい"), QStringLiteral("  bgm\tSAMPLE  "), QStringLiteral("")}) {
+                const auto result = search(query);
+                const auto hits = result["results"].toArray();
+                const auto hit = hits.isEmpty() ? QJsonObject{} : hits.first().toObject();
+                valid &= result["ok"].toBool() && result["count"] == 1 && hit["filePath"] == filePath;
+            }
+            const auto noMatch = search(QStringLiteral("BGM 暗い"));
+            prefs.setValue("allowedLocalDirs", QStringList{root.filePath("l1/l2/l3/l4/l5/l6/BGM")});
+            for (const auto &query : {QStringLiteral("BGM 明るい"),
+                                     QDir::toNativeSeparators(QStringLiteral("BGM/明るい"))}) {
+                const auto result = search(query);
+                const auto hits = result["results"].toArray();
+                valid &= result["ok"].toBool() && result["count"] == 1
+                    && !hits.isEmpty() && hits.first().toObject()["filePath"] == filePath;
+            }
+            prefs.setValue("allowedLocalDirs", QStringList{filePath});
+            const auto fileRootMatch = search(QStringLiteral("sample"));
+            const auto fileRootParent = search(QStringLiteral("明るい"));
+            tallyObserved(274, valid && noMatch["ok"].toBool() && noMatch["count"] == 0
+                && fileRootMatch["ok"].toBool() && fileRootMatch["count"] == 1
+                && fileRootParent["ok"].toBool() && fileRootParent["count"] == 0,
+                "Local asset search failed for deep paths, the root folder name, native separators or a file root");
+        }
+
+        prefs.setValue("allowedLocalDirs", QStringList{QString(), QStringLiteral(" \t ")});
+        AiChatDock dock(nullptr, nullptr);
+        dock.setAttribute(Qt::WA_DontShowOnScreen);
+        dock.resize(360, 640);
+        dock.show();
+        QCoreApplication::processEvents();
+        auto *label = dock.findChild<QLabel *>("AiChatAssetDirLabel");
+        auto *button = dock.findChild<QPushButton *>("AiChatAssetSettingsButton");
+        auto *local = dock.findChild<QCheckBox *>("AiChatLocalAssetsCheck");
+        auto *external = dock.findChild<QCheckBox *>("AiChatExternalAssetsCheck");
+        bool valid = true;
+        const auto check = [&](const char *name, bool ok) { valid &= observeTerm(275, name, ok); };
+        check("folder label, settings button and checkboxes found", label && button && local && external);
+        if (valid) {
+            const auto checkLayout = [&](const char *stage, int width = 360) {
+                const int advance = label->fontMetrics().horizontalAdvance(label->text());
+                const bool fits = dock.width() == width && !label->text().isEmpty()
+                    && advance <= label->contentsRect().width()
+                    && label->geometry().right() < button->geometry().left()
+                    && external->geometry().right() < label->geometry().left()
+                    && button->geometry().top() <= label->geometry().center().y()
+                    && button->geometry().bottom() >= label->geometry().center().y()
+                    && dock.widget()->rect().contains(label->geometry())
+                    && dock.widget()->rect().contains(button->geometry())
+                    && label->isVisible() && button->isVisible();
+                check(stage, fits);
+                if (!fits) {
+                    QString detail;
+                    QDebug(&detail).nospace() << stage << " dock width=" << dock.width()
+                        << " expected=" << width << ", contents=" << dock.widget()->rect()
+                        << ", external=" << external->geometry() << ", label=" << label->geometry()
+                        << ", settings=" << button->geometry() << ", text=" << label->text()
+                        << ", text width=" << advance << ", available width=" << label->contentsRect().width();
+                    gateOperands[275].append(detail);
+                }
+            };
+            const auto checkTooltip = [&](const char *stage, const QString &expected) {
+                QTextDocument tooltip;
+                tooltip.setHtml(label->toolTip());
+                const auto actual = tooltip.toPlainText();
+                check(stage, actual == expected);
+                if (actual != expected) {
+                    QString detail;
+                    QDebug(&detail).nospace() << stage << " tooltip=" << actual << ", expected=" << expected;
+                    gateOperands[275].append(detail);
+                }
+            };
+            const auto summaryIs = [label](const QString &summary) {
+                const auto metrics = label->fontMetrics();
+                const int width = label->contentsRect().width();
+                if (metrics.horizontalAdvance(summary) <= width)
+                    return label->text() == summary;
+                const auto parts = label->text().split(QChar(0x2026));
+                return parts.size() == 2 && summary.startsWith(parts.first()) && summary.endsWith(parts.last());
+            };
+            checkLayout("empty-folder layout");
+            check("label is plain text and named", label->textFormat() == Qt::PlainText
+                && label->accessibleName() == QStringLiteral("素材フォルダ"));
+            check("label starts enabled with local search", label->isEnabled() && local->isChecked());
+            check("empty-folder summary", summaryIs(QStringLiteral("フォルダ未指定")));
+            checkTooltip("empty-folder tooltip", QStringLiteral("素材設定…からPC内の素材フォルダを指定できます"));
+
+            const auto first = QDir::toNativeSeparators(QStringLiteral("assets/A"));
+            const auto second = QStringLiteral("assets/B&<b>");
+            prefs.setValue("allowedLocalDirs", QStringList{first});
+            dock.reloadAssets();
+            QCoreApplication::processEvents();
+            checkLayout("single-folder layout");
+            check("single-folder summary uses basename", label->text() == QStringLiteral("A"));
+            checkTooltip("single-folder tooltip", first);
+
+            prefs.setValue("allowedLocalDirs", QStringList{first, QStringLiteral("  "), second});
+            dock.reloadAssets();
+            QCoreApplication::processEvents();
+            checkLayout("multiple-folder layout");
+            check("multiple-folder summary omits blank paths", summaryIs(QStringLiteral("A 他1件")));
+            checkTooltip("multiple-folder tooltip", first + QLatin1Char('\n') + QDir::toNativeSeparators(second));
+            check("tooltip escapes HTML characters", label->toolTip().contains(QStringLiteral("&amp;&lt;b&gt;")));
+
+            const auto longName = QString(120, QLatin1Char('W'));
+            prefs.setValue("allowedLocalDirs", QStringList{QStringLiteral("assets/") + longName});
+            dock.reloadAssets();
+            QCoreApplication::processEvents();
+            checkLayout("long-folder layout at 360");
+            check("long folder elided in the middle", label->text() != longName && summaryIs(longName));
+            const auto narrowText = label->text();
+            dock.resize(600, 640);
+            QCoreApplication::processEvents();
+            checkLayout("long-folder layout at 600", 600);
+            check("wider dock shows more of folder name", summaryIs(longName) && label->text().size() > narrowText.size());
+            dock.resize(360, 640);
+            QCoreApplication::processEvents();
+            checkLayout("long-folder layout after narrowing");
+            check("narrowing restores elision", label->text() == narrowText && summaryIs(longName));
+            local->click();
+            check("label disabled with local search off", !label->isEnabled());
+            local->click();
+            check("label enabled with local search on", label->isEnabled());
+        }
+        tallyObserved(275, valid, "Asset folder label layout, settings refresh, tooltip or enabled state failed");
+    };
+    testLocalAssetSearchAndLabel();
 
     server.stop();
     qInfo().noquote().nospace() << "[mcp] selftest end";

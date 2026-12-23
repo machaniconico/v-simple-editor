@@ -2,6 +2,7 @@
 
 #include <QBuffer>
 #include <QDateTime>
+#include <QDir>
 #include <QDirIterator>
 #include <QEventLoop>
 #include <QHostInfo>
@@ -20,6 +21,7 @@
 #include <QUrlQuery>
 #include <QUuid>
 
+#include <algorithm>
 #include <memory>
 
 namespace asset_search {
@@ -138,10 +140,24 @@ QVector<LocalAssetHit> searchLocalDirectories(const QStringList &roots, const QS
     QVector<LocalAssetHit> hits;
     QSet<QString> seen;
     int budget = 50000;
-    const auto add = [&](const QFileInfo &fi, const QString &root) {
+    static const QRegularExpression whitespace(QStringLiteral("\\s+"),
+                                               QRegularExpression::UseUnicodePropertiesOption);
+    auto tokens = query.trimmed().split(whitespace, Qt::SkipEmptyParts);
+    for (auto &token : tokens)
+        token = QDir::fromNativeSeparators(token);
+    const auto add = [&](const QFileInfo &fi, const QString &root, const QDir *directory) {
         const auto kind = mediaKind(fi.suffix().toLower());
         if (kind.isEmpty() || (!mediaType.isEmpty() && mediaType != "any" && mediaType != "all" && kind != mediaType)
-            || !fi.fileName().contains(query, Qt::CaseInsensitive) || !fi.isFile()) return true;
+            || !fi.isFile()) return true;
+        if (!tokens.isEmpty()) {
+            const auto matchTarget = directory
+                ? directory->dirName() + QLatin1Char('/') + directory->relativeFilePath(fi.absoluteFilePath())
+                : fi.fileName();
+            if (!std::all_of(tokens.cbegin(), tokens.cend(), [&](const QString &token) {
+                    return matchTarget.contains(token, Qt::CaseInsensitive);
+                }))
+                return true;
+        }
         const auto file = allowedCanonicalPath(fi.absoluteFilePath(), {root});
         if (file.isEmpty() || seen.contains(file)) return true;
         if (hits.size() >= maxResults) return false;
@@ -158,13 +174,15 @@ QVector<LocalAssetHit> searchLocalDirectories(const QStringList &roots, const QS
     for (const auto &path : roots) {
         const auto root = canonical(path);
         if (root.isEmpty()) continue;
-        if (QFileInfo(root).isFile()) {
-            if (add(QFileInfo(root), root)) continue;
+        const QFileInfo rootInfo(root);
+        if (rootInfo.isFile()) {
+            if (add(rootInfo, root, nullptr)) continue;
         } else {
+            const QDir directory(root);
             QDirIterator it(root, QDir::Files | QDir::NoSymLinks, QDirIterator::Subdirectories);
             while (it.hasNext()) {
                 it.next();
-                if (--budget < 0 || !add(it.fileInfo(), root)) {
+                if (--budget < 0 || !add(it.fileInfo(), root, &directory)) {
                     if (truncated) *truncated = true;
                     return hits;
                 }
