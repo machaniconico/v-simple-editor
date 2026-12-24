@@ -5,6 +5,7 @@
 #include "ThumbnailCache.h"
 #include <QScrollArea>
 #include <QLabel>
+#include <QSlider>
 #include <QHBoxLayout>
 #include <QVBoxLayout>
 #include <QMouseEvent>
@@ -1712,6 +1713,7 @@ signals:
     void mediaImported();
     void renderInPlaceRequested(int trackIndex, int clipIndex);
     void clipSelected(int index);
+    void clipboardChanged();
     // V3 sprint — track-aware overload. emitted alongside the int-only
     // signal so MainWindow can drop its playhead heuristic and resolve
     // the (sourceTrack, sourceClipIndex) directly.
@@ -1827,6 +1829,7 @@ public:
 private:
     void syncPlayheadOverlay();
     void updateInfoLabel();
+    void updateSelectionSummary(const TimelineTrack *track, int clipIndex);
     void ensureSequenceFitsViewport();
     QWidget *createTrackHeader(TimelineTrack *track, const QString &name, bool isAudioRow);
     void syncTrackHeaderFlags(TimelineTrack *track);
@@ -2030,6 +2033,8 @@ private:
     bool m_textOverlayTimeEditActive = false;
     bool m_textOverlayTimeEditChanged = false;
     QLabel *m_infoLabel;
+    QLabel *m_selectionSummaryLabel = nullptr;
+    QSlider *m_zoomSlider = nullptr;
     double m_playheadPos = 0.0;
     // プロジェクト出力ジオメトリの複製 (SSOT は MainWindow::m_projectConfig)。
     // currentState() で undo スナップショットへ捕捉する。

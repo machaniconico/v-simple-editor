@@ -13,6 +13,7 @@
 #include <QGridLayout>
 #include <QGroupBox>
 #include <QScrollArea>
+#include <QTabWidget>
 #include <QColorDialog>
 #include <QJsonArray>
 #include <QJsonObject>
@@ -228,14 +229,33 @@ ColorGradingPanel::ColorGradingPanel(QWidget *parent)
     setFeatures(QDockWidget::DockWidgetMovable | QDockWidget::DockWidgetClosable
                 | QDockWidget::DockWidgetFloatable);
 
-    auto *scrollArea = new QScrollArea;
-    scrollArea->setWidgetResizable(true);
-    scrollArea->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    auto *root = new QWidget(this);
+    auto *mainLayout = new QVBoxLayout(root);
+    mainLayout->setContentsMargins(4, 4, 4, 4);
+    mainLayout->setSpacing(6);
 
-    auto *content = new QWidget;
-    auto *mainLayout = new QVBoxLayout(content);
-    mainLayout->setContentsMargins(6, 6, 6, 6);
-    mainLayout->setSpacing(8);
+    auto *tabs = new QTabWidget(root);
+    tabs->setObjectName(QStringLiteral("colorGradingTabs"));
+    mainLayout->addWidget(tabs, 1);
+    const auto addPage = [tabs](const QString &title) {
+        auto *scroll = new QScrollArea(tabs);
+        scroll->setWidgetResizable(true);
+        scroll->setFrameShape(QFrame::NoFrame);
+        scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        scroll->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+        auto *content = new QWidget;
+        auto *layout = new QVBoxLayout(content);
+        layout->setContentsMargins(6, 6, 6, 6);
+        layout->setSpacing(8);
+        scroll->setWidget(content);
+        tabs->addTab(scroll, title);
+        return layout;
+    };
+    auto *basicPage = addPage(tr("基本"));
+    auto *wheelsPage = addPage(tr("ホイール"));
+    auto *curvesPage = addPage(tr("カーブ"));
+    auto *secondaryPage = addPage(tr("セカンダリ"));
+    auto *finishPage = addPage(tr("仕上げ"));
 
     // --- US-CG-2: White Balance Section (sits ABOVE the LGG wheels because
     // GLPreview applies uWb at the very top of the grade chain — Temperature
@@ -275,7 +295,7 @@ ColorGradingPanel::ColorGradingPanel(QWidget *parent)
         tintRow->addWidget(m_wbTintLabel);
         wbLayout->addLayout(tintRow);
 
-        mainLayout->addWidget(wbGroup);
+        basicPage->addWidget(wbGroup);
 
         connect(m_wbTemperature, &QSlider::valueChanged,
                 this, &ColorGradingPanel::onWhiteBalanceChanged);
@@ -313,7 +333,7 @@ ColorGradingPanel::ColorGradingPanel(QWidget *parent)
         addVigRow(tr("Roundness"), -100, 100,  0, m_vigRoundness, m_vigRoundnessLabel);
         addVigRow(tr("Feather"),      0, 100, 30, m_vigFeather,   m_vigFeatherLabel);
 
-        mainLayout->addWidget(vigGroup);
+        finishPage->addWidget(vigGroup);
 
         connect(m_vigAmount,    &QSlider::valueChanged,
                 this, &ColorGradingPanel::onVignetteChanged);
@@ -373,7 +393,7 @@ ColorGradingPanel::ColorGradingPanel(QWidget *parent)
         addChromaRow(tr("Spill"),    0, 100, 40, m_chromaSpill,     m_chromaSpillLabel);
         addChromaRow(tr("Softness"), 0,  50, 10, m_chromaSoftness,  m_chromaSoftnessLabel);
 
-        mainLayout->addWidget(chromaGroup);
+        secondaryPage->addWidget(chromaGroup);
 
         connect(m_chromaEnabled,      &QCheckBox::toggled,
                 this, &ColorGradingPanel::onChromaKeyChanged);
@@ -458,7 +478,7 @@ ColorGradingPanel::ColorGradingPanel(QWidget *parent)
         btnRow->addWidget(m_maskAddKeyframeBtn);
         maskLayout->addLayout(btnRow);
 
-        mainLayout->addWidget(maskGroup);
+        secondaryPage->insertWidget(0, maskGroup);
 
         connect(m_maskEnabled, &QCheckBox::toggled,
                 this, &ColorGradingPanel::onMaskChanged);
@@ -560,7 +580,7 @@ ColorGradingPanel::ColorGradingPanel(QWidget *parent)
         connect(keyframe, &QPushButton::clicked, this, [this] {
             emit gradeKeyframeRequested(QStringLiteral("hsl"));
         });
-        mainLayout->addWidget(hslqGroup);
+        secondaryPage->insertWidget(0, hslqGroup);
 
         // Wire every control to the single onHslQualifierChanged slot.
         QSlider *axisSliders[] = {
@@ -771,7 +791,7 @@ ColorGradingPanel::ColorGradingPanel(QWidget *parent)
         addEfRow(tr("Blur"),            0,  50, 0, m_efBlur,    m_efBlurLabel);
         addEfRow(tr("Lens Distortion"), -100, 100, 0, m_efLens,  m_efLensLabel);
 
-        mainLayout->addWidget(efGroup);
+        finishPage->addWidget(efGroup);
 
         connect(m_efSharpen, &QSlider::valueChanged,
                 this, &ColorGradingPanel::onEffectsPackChanged);
@@ -821,7 +841,7 @@ ColorGradingPanel::ColorGradingPanel(QWidget *parent)
         m_rot3DResetBtn = new QPushButton(tr("リセット"));
         rotLayout->addWidget(m_rot3DResetBtn);
 
-        mainLayout->addWidget(rotGroup);
+        finishPage->addWidget(rotGroup);
 
         connect(m_rot3DX,           &QSlider::valueChanged,
                 this, &ColorGradingPanel::onRotation3DChanged);
@@ -899,7 +919,7 @@ ColorGradingPanel::ColorGradingPanel(QWidget *parent)
         m_wheelDebounce->stop();
         emit gradeKeyframeRequested(QStringLiteral("lgg"));
     });
-    mainLayout->addWidget(wheelsGroup);
+    wheelsPage->addWidget(wheelsGroup);
 
     connect(m_liftWheel, &ColorWheelWidget::colorChanged,
             this, &ColorGradingPanel::onLiftChanged);
@@ -930,7 +950,7 @@ ColorGradingPanel::ColorGradingPanel(QWidget *parent)
         m_wheelDebounce->stop();
         emit gradeKeyframeRequested(QStringLiteral("log"));
     });
-    mainLayout->addWidget(logWheelsGroup);
+    wheelsPage->addWidget(logWheelsGroup);
 
     connect(m_logShadowWheel, &ColorWheelWidget::colorChanged,
             this, &ColorGradingPanel::onLogShadowChanged);
@@ -951,7 +971,7 @@ ColorGradingPanel::ColorGradingPanel(QWidget *parent)
         m_wheelDebounce->stop();
         emit gradeKeyframeRequested(QStringLiteral("warp"));
     });
-    mainLayout->addWidget(warpGroup);
+    curvesPage->addWidget(warpGroup);
     connect(m_hueSatWarp, &HueSatWarpWidget::valueChanged, this, [this]() {
         if (m_updating) return;
         m_cc.hueSatWarp = m_hueSatWarp->value();
@@ -981,7 +1001,7 @@ ColorGradingPanel::ColorGradingPanel(QWidget *parent)
     basicLayout->addWidget(m_wbPickButton);
     m_gamma      = addSlider(basicLayout, tr("ガンマ"),        10, 300, 100, 100);
 
-    mainLayout->addWidget(basicGroup);
+    basicPage->addWidget(basicGroup);
     connect(m_wbPickButton, &QPushButton::toggled,
             this, &ColorGradingPanel::onWhiteBalancePickToggled);
 
@@ -1004,7 +1024,7 @@ ColorGradingPanel::ColorGradingPanel(QWidget *parent)
     intensityRow->addWidget(m_lutIntensityLabel);
     lutLayout->addLayout(intensityRow);
 
-    mainLayout->addWidget(lutGroup);
+    basicPage->addWidget(lutGroup);
 
     connect(m_lutCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
             this, &ColorGradingPanel::onLutComboChanged);
@@ -1016,17 +1036,17 @@ ColorGradingPanel::ColorGradingPanel(QWidget *parent)
         // --- Lift Sliders ---
         auto *liftGroup = new QGroupBox(tr("Lift (シャドウ)"));
         m_liftSliders = addWheelSliders(liftGroup, LiftWheel);
-        mainLayout->addWidget(liftGroup);
+        wheelsPage->addWidget(liftGroup);
 
         // --- Gamma Sliders ---
         auto *gammaGroup = new QGroupBox(tr("Gamma (ミッドトーン)"));
         m_gammaSliders = addWheelSliders(gammaGroup, GammaWheel);
-        mainLayout->addWidget(gammaGroup);
+        wheelsPage->addWidget(gammaGroup);
 
         // --- Gain Sliders ---
         auto *gainGroup = new QGroupBox(tr("Gain (ハイライト)"));
         m_gainSliders = addWheelSliders(gainGroup, GainWheel);
-        mainLayout->addWidget(gainGroup);
+        wheelsPage->addWidget(gainGroup);
     }
 
     // --- US-CG-1: RGB Curves Editor ---
@@ -1036,7 +1056,7 @@ ColorGradingPanel::ColorGradingPanel(QWidget *parent)
         m_curveEditor = new CurveEditor(this);
         m_curveEditor->setMinimumHeight(280);
         curvesLayout->addWidget(m_curveEditor);
-        mainLayout->addWidget(curvesGroup);
+        curvesPage->insertWidget(0, curvesGroup);
 
         connect(m_curveEditor, &CurveEditor::curvesChanged,
                 this, &ColorGradingPanel::curvesChanged);
@@ -1095,7 +1115,7 @@ ColorGradingPanel::ColorGradingPanel(QWidget *parent)
         m_hueVsSatEditor = new HueVsSatEditor(this);
         m_hueVsSatEditor->setMinimumHeight(180);
         hueSatLayout->addWidget(m_hueVsSatEditor);
-        mainLayout->addWidget(hueSatGroup);
+        curvesPage->insertWidget(1, hueSatGroup);
 
         connect(m_hueVsSatEditor, &HueVsSatEditor::hueVsSatChanged,
                 this, &ColorGradingPanel::hueVsSatChanged);
@@ -1109,15 +1129,15 @@ ColorGradingPanel::ColorGradingPanel(QWidget *parent)
             this, &ColorGradingPanel::emitWheelsDebounced);
 
     // --- Reset Button ---
+    for (auto *page : {basicPage, wheelsPage, curvesPage, secondaryPage, finishPage})
+        page->addStretch();
+
     m_resetButton = new QPushButton(tr("すべてリセット"));
     mainLayout->addWidget(m_resetButton);
     connect(m_resetButton, &QPushButton::clicked,
             this, &ColorGradingPanel::onResetClicked);
 
-    mainLayout->addStretch();
-
-    scrollArea->setWidget(content);
-    setWidget(scrollArea);
+    setWidget(root);
 
     // Dark theme styling
     setStyleSheet(R"(

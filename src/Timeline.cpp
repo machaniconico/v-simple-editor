@@ -2559,6 +2559,13 @@ TimelineTrack::DropPlan TimelineTrack::planDrop(double dropTime, double clipDura
 }
 
 namespace {
+QString clipDurationText(const ClipInfo &clip)
+{
+    const int seconds = static_cast<int>(clip.effectiveDuration());
+    return QStringLiteral("%1:%2").arg(seconds / 60, 2, 10, QChar('0'))
+                                 .arg(seconds % 60, 2, 10, QChar('0'));
+}
+
 // US-1405: set by Timeline::restoreFromProject while it loads the video tracks
 // top-down, so a uid repeated on a later video track is repaired too.
 QSet<QString> *g_loadVideoSeenUids = nullptr;
@@ -2993,11 +3000,7 @@ void TimelineTrack::paintEvent(QPaintEvent *event)
         }
 
         // Label with speed indicator
-        painter.setPen(Qt::white);
-        QRect textRect = clipRect.adjusted(8, 4, -8, -4);
-        double dur = m_clips[i].effectiveDuration();
-        int mins = static_cast<int>(dur) / 60;
-        int secs = static_cast<int>(dur) % 60;
+        const QRect textRect = clipRect.adjusted(8, 4, -8, -4);
         const bool offlineClip = m_timeline && !m_clips[i].filePath.isEmpty()
             && m_timeline->isPathOffline(m_clips[i].filePath);
         QString label = m_clips[i].reversed
@@ -3007,9 +3010,13 @@ void TimelineTrack::paintEvent(QPaintEvent *event)
             label += QStringLiteral(" (オフライン)");
         if (m_clips[i].speed != 1.0)
             label += QString(" [%1x]").arg(m_clips[i].speed, 0, 'f', 1);
-        label += QString(" %1:%2").arg(mins, 2, 10, QChar('0')).arg(secs, 2, 10, QChar('0'));
-        painter.drawText(textRect, Qt::AlignLeft | Qt::AlignVCenter,
-            painter.fontMetrics().elidedText(label, Qt::ElideRight, textRect.width()));
+        label += QLatin1Char(' ') + clipDurationText(m_clips[i]);
+        const QString text = painter.fontMetrics().elidedText(label, Qt::ElideRight, textRect.width());
+        const auto alignment = Qt::AlignLeft | Qt::AlignVCenter;
+        painter.setPen(QColor(0, 0, 0, 170));
+        painter.drawText(textRect.translated(1, 1), alignment, text);
+        painter.setPen(Qt::white);
+        painter.drawText(textRect, alignment, text);
         if (offlineClip && clipWidth > 40) {
             // US-1408: small top-left pill, drawn like the connection badge.
             painter.save();
@@ -4489,15 +4496,48 @@ void Timeline::emitSequenceChangedNow()
     undotrace::log("emitSeqNow:exit");
 }
 
+namespace {
+constexpr double kMinZoomPps = 0.02;
+constexpr double kMaxZoomPps = 200.0;
+constexpr int kZoomSteps = 1000;
+
+int zoomSliderPosition(double pps)
+{
+    return qRound(kZoomSteps * std::log(pps / kMinZoomPps) / std::log(kMaxZoomPps / kMinZoomPps));
+}
+} // namespace
+
 void Timeline::setupUI()
 {
     auto *layout = new QVBoxLayout(this);
     layout->setContentsMargins(4, 4, 4, 4);
 
     auto *infoRow = new QHBoxLayout();
-    m_infoLabel = new QLabel("Timeline", this);
+    m_infoLabel = new QLabel(QStringLiteral("タイムライン"), this);
     m_infoLabel->setStyleSheet("font-weight: bold; color: #ccc;");
+    // Fit the controls in narrow docks and keep the full summary in the tooltip.
+    m_infoLabel->setMinimumWidth(1);
+    infoRow->setSpacing(6);
     infoRow->addWidget(m_infoLabel);
+
+    m_selectionSummaryLabel = new QLabel(this);
+    m_selectionSummaryLabel->setObjectName(QStringLiteral("timelineSelectionSummary"));
+    m_selectionSummaryLabel->setTextFormat(Qt::PlainText);
+    m_selectionSummaryLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    infoRow->addWidget(m_selectionSummaryLabel, 2);
+    connect(this, &Timeline::clipSelectedOnTrack, this, [this](int videoIndex, int clipIndex) {
+        auto *track = videoIndex >= 0 ? trackAt(false, videoIndex) : trackAt(true, m_activeAudioTrackIndex);
+        if (videoIndex < 0 && (!track || clipIndex < 0 || clipIndex >= track->clipCount())) {
+            track = primaryErgoTrack();
+            clipIndex = track ? track->selectedClip() : -1;
+        }
+        updateSelectionSummary(track, clipIndex);
+    });
+    connect(this, &Timeline::sequenceChanged, this, [this]() {
+        // Edits and undo can change the name or duration without changing the index.
+        const auto *track = primaryErgoTrack();
+        updateSelectionSummary(track, track ? track->selectedClip() : -1);
+    });
 
     auto *breadcrumbBar = new QWidget(this);
     breadcrumbBar->setObjectName(QString::fromLatin1(kBreadcrumbBarObjectName));
@@ -4514,22 +4554,49 @@ void Timeline::setupUI()
     const QString sizeBtnStyle =
         "QPushButton { background-color: #444; color: #ddd; border: 1px solid #666;"
         "  border-radius: 3px; font-size: 13px; padding: 0 6px; }"
-        "QPushButton:hover { background-color: #555; }";
+        "QPushButton:hover { background-color: #555; }"
+        "QPushButton:pressed { background-color: #333; }"
+        "QPushButton:focus { border-color: #90baff; }";
     auto *rowHLabel = new QLabel(QStringLiteral("行高"), this);
     rowHLabel->setStyleSheet("color: #999; font-size: 11px;");
-    auto *rowMinus = new QPushButton(QString::fromUtf8("\xE2\x88\x92"), this); // −
-    auto *rowPlus  = new QPushButton(QString::fromUtf8("\x2B"), this);          // +
-    rowMinus->setFixedSize(26, 22);
-    rowPlus->setFixedSize(26, 22);
-    rowMinus->setStyleSheet(sizeBtnStyle);
-    rowPlus->setStyleSheet(sizeBtnStyle);
-    rowMinus->setToolTip(QStringLiteral("行を低く"));
-    rowPlus->setToolTip(QStringLiteral("行を高く"));
-    connect(rowMinus, &QPushButton::clicked, this, &Timeline::decreaseTrackHeight);
-    connect(rowPlus,  &QPushButton::clicked, this, &Timeline::increaseTrackHeight);
     infoRow->addWidget(rowHLabel);
-    infoRow->addWidget(rowMinus);
-    infoRow->addWidget(rowPlus);
+    auto addButton = [this, infoRow, &sizeBtnStyle](const QString &text, const QString &tip,
+                                                   void (Timeline::*action)()) {
+        auto *button = new QPushButton(text, this);
+        button->setFixedHeight(22);
+        if (text.size() == 1)
+            button->setFixedWidth(26);
+        button->setStyleSheet(sizeBtnStyle);
+        button->setToolTip(tip);
+        button->setAccessibleName(tip);
+        connect(button, &QPushButton::clicked, this, action);
+        infoRow->addWidget(button);
+        return button;
+    };
+    addButton(QStringLiteral("−"), QStringLiteral("行を低く"), &Timeline::decreaseTrackHeight);
+    addButton(QStringLiteral("+"), QStringLiteral("行を高く"), &Timeline::increaseTrackHeight);
+
+    infoRow->addSpacing(6);
+    auto *zoomLabel = new QLabel(QStringLiteral("ズーム"), this);
+    zoomLabel->setStyleSheet(rowHLabel->styleSheet());
+    infoRow->addWidget(zoomLabel);
+    addButton(QStringLiteral("−"), QStringLiteral("縮小"), &Timeline::zoomOut)
+        ->setObjectName(QStringLiteral("timelineZoomOutBtn"));
+    m_zoomSlider = new QSlider(Qt::Horizontal, this);
+    m_zoomSlider->setObjectName(QStringLiteral("timelineZoomSlider"));
+    m_zoomSlider->setAccessibleName(zoomLabel->text());
+    m_zoomSlider->setRange(0, kZoomSteps);
+    m_zoomSlider->setValue(zoomSliderPosition(m_zoomLevel));
+    m_zoomSlider->setMinimumWidth(72);
+    m_zoomSlider->setMaximumWidth(150);
+    connect(m_zoomSlider, &QSlider::valueChanged, this, [this](int value) {
+        setZoomLevel(kMinZoomPps * std::pow(kMaxZoomPps / kMinZoomPps, double(value) / kZoomSteps));
+    });
+    infoRow->addWidget(m_zoomSlider);
+    addButton(QStringLiteral("+"), QStringLiteral("拡大"), &Timeline::zoomIn)
+        ->setObjectName(QStringLiteral("timelineZoomInBtn"));
+    addButton(QStringLiteral("全体"), QStringLiteral("シーケンス全体を表示"), &Timeline::zoomToFitSequence)
+        ->setObjectName(QStringLiteral("timelineZoomFitBtn"));
 
     layout->addLayout(infoRow);
     rebuildTimelineBreadcrumbBar(this);
@@ -7291,6 +7358,7 @@ void Timeline::selectClipsInRange(double startSec, double endSec, int firstRow,
     }
     int primary = -1;
     m_activeVideoTrackIndex = -1;
+    m_activeAudioTrackIndex = -1;
     for (int row = 0; row < tracks.size(); ++row) {
         auto *track = tracks[row];
         const QSignalBlocker blocker(track);
@@ -7303,6 +7371,7 @@ void Timeline::selectClipsInRange(double startSec, double endSec, int firstRow,
             if (primary < 0 || videoIndex >= 0) {
                 primary = i;
                 m_activeVideoTrackIndex = videoIndex;
+                m_activeAudioTrackIndex = videoIndex < 0 ? m_audioTracks.indexOf(track) : -1;
             }
         }
     }
@@ -9919,15 +9988,17 @@ void Timeline::copySelectedClip()
     // US-1203: keep the linked audio at its offset (a J / L cut) for a
     // storyline-mode paste.
     m_clipboardLinkedAudio.clear();
-    if (m_clipboard->linkGroup <= 0) return;
-    const double videoStartSec = clipStartSecs(m_videoTrack->clips())[sel];
-    for (const TimelineTrack *track : m_audioTracks) {
-        if (!track) continue;
-        const auto starts = clipStartSecs(track->clips());
-        for (int i = 0; i < track->clipCount(); ++i)
-            if (track->clips().at(i).linkGroup == m_clipboard->linkGroup)
-                m_clipboardLinkedAudio.append({track->clips().at(i), starts[i] - videoStartSec});
+    if (m_clipboard->linkGroup > 0) {
+        const double videoStartSec = clipStartSecs(m_videoTrack->clips())[sel];
+        for (const TimelineTrack *track : m_audioTracks) {
+            if (!track) continue;
+            const auto starts = clipStartSecs(track->clips());
+            for (int i = 0; i < track->clipCount(); ++i)
+                if (track->clips().at(i).linkGroup == m_clipboard->linkGroup)
+                    m_clipboardLinkedAudio.append({track->clips().at(i), starts[i] - videoStartSec});
+        }
     }
+    emit clipboardChanged();
 }
 
 ClipInfo Timeline::copyClipForPaste(const ClipInfo &source, QHash<int, int> &groups)
@@ -12019,7 +12090,11 @@ void Timeline::clearZoomAnchor()
 
 void Timeline::setZoomLevel(double pixelsPerSecond)
 {
-    m_zoomLevel = qBound(0.02, pixelsPerSecond, 200.0);
+    m_zoomLevel = qBound(kMinZoomPps, pixelsPerSecond, kMaxZoomPps);
+    {
+        const QSignalBlocker blocker(m_zoomSlider);
+        m_zoomSlider->setValue(zoomSliderPosition(m_zoomLevel));
+    }
     for (auto *t : m_videoTracks) t->setPixelsPerSecond(m_zoomLevel);
     for (auto *t : m_audioTracks) t->setPixelsPerSecond(m_zoomLevel);
     if (m_timeRuler)
@@ -14383,6 +14458,7 @@ void Timeline::clearAllSelections()
     for (auto *t : m_audioTracks) clearOne(t);
     if (changed) {
         m_activeVideoTrackIndex = -1;
+        m_activeAudioTrackIndex = -1;
         emit clipSelected(-1);
         // V3 sprint — track-aware overload, deselect path.
         emit clipSelectedOnTrack(-1, -1);
@@ -18442,17 +18518,31 @@ void Timeline::syncPlayheadOverlay()
     }
 }
 
+void Timeline::updateSelectionSummary(const TimelineTrack *track, int clipIndex)
+{
+    QString summary;
+    if (track && clipIndex >= 0 && clipIndex < track->clipCount()) {
+        const auto &clip = track->clips().at(clipIndex);
+        const QString name = clip.displayName.isEmpty() ? QFileInfo(clip.filePath).fileName() : clip.displayName;
+        summary = QStringLiteral("選択: %1 (%2)").arg(name, clipDurationText(clip));
+    }
+    m_selectionSummaryLabel->setText(summary);
+    m_selectionSummaryLabel->setToolTip(summary);
+}
+
 void Timeline::updateInfoLabel()
 {
-    QString info = QString("Timeline - %1 clip(s) | Zoom %2 pps | %3")
+    QString info = QStringLiteral("%1 クリップ | ズーム %2 pps | %3")
         .arg(m_videoTrack->clipCount())
         .arg(m_zoomLevel, 0, 'f', 2)
-        .arg(snapEnabled() ? "Snap ON" : "Snap OFF");
+        .arg(snapEnabled() ? QStringLiteral("スナップ ON") : QStringLiteral("スナップ OFF"));
     if (m_videoTracks.size() > 1 || m_audioTracks.size() > 1)
         info += QString(" | V%1 A%2").arg(m_videoTracks.size()).arg(m_audioTracks.size());
     if (hasMarkedRange())
         info += QString(" | I/O: %1s-%2s").arg(m_markIn, 0, 'f', 1).arg(m_markOut, 0, 'f', 1);
     m_infoLabel->setText(info);
+    m_infoLabel->setToolTip(info);
+    m_zoomSlider->setToolTip(QStringLiteral("ズーム %1 pps").arg(m_zoomLevel, 0, 'f', 2));
 }
 
 // US-INT-4: V1-only writer. Mutates the underlying TimelineTrack clip

@@ -632,6 +632,7 @@ add_executable(${PROJECT_NAME} ${APP_EXECUTABLE_TYPE}
     src/WorkspaceManager.h
     src/WorkspaceManager.cpp
     src/selftests/workspace_selftest.cpp
+    src/selftests/ui_ux_selftest.cpp
     # TB (テキストベース編集): 文字起こし駆動編集の純粋エンジン (Premiere/Descript 相当)。
     src/TextBasedEdit.h
     src/TextBasedEdit.cpp

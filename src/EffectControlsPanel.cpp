@@ -8,13 +8,17 @@
 #include "Keyframe.h"
 #include "MainWindow.h"
 #include "Timeline.h"
+#include <QAbstractButton>
 #include <QAction>
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QCheckBox>
 #include <QColorDialog>
 #include <QDoubleSpinBox>
+#include <QFileInfo>
 #include <QFormLayout>
+#include <QToolButton>
+#include <QHash>
 #include <QInputDialog>
 #include <QLineEdit>
 #include <QMenu>
@@ -30,6 +34,57 @@
 namespace effectctrl {
 
 namespace {
+
+// These shared widgets have no public label setters. Limit overrides to
+// known source strings so translated labels and user content are untouched.
+void localizeSharedControls(QWidget *section)
+{
+    static const QHash<QString, QString> translations = {
+        {QStringLiteral("Add Effect"), QStringLiteral("エフェクトを追加")},
+        {QStringLiteral("Motion"), QStringLiteral("モーション")},
+        {QStringLiteral("3D Layer"), QStringLiteral("3D レイヤー")},
+        {QStringLiteral("Position-x"), QStringLiteral("位置 X")},
+        {QStringLiteral("Position-y"), QStringLiteral("位置 Y")},
+        {QStringLiteral("Position-z"), QStringLiteral("位置 Z")},
+        {QStringLiteral("Scale-uniform"), QStringLiteral("均等スケール")},
+        {QStringLiteral("Rotation-2D"), QStringLiteral("2D 回転")},
+        {QStringLiteral("Rotation-X"), QStringLiteral("回転 X")},
+        {QStringLiteral("Rotation-Y"), QStringLiteral("回転 Y")},
+        {QStringLiteral("Rotation-Z"), QStringLiteral("回転 Z")},
+        {QStringLiteral("Opacity"), QStringLiteral("不透明度")},
+        {QStringLiteral("Bypass effect"), QStringLiteral("エフェクトの有効・無効を切り替え")},
+        {QStringLiteral("Reset all parameters"), QStringLiteral("すべてのパラメーターをリセット")},
+        {QStringLiteral("Duplicate effect"), QStringLiteral("エフェクトを複製")},
+        {QStringLiteral("Remove effect"), QStringLiteral("エフェクトを削除")},
+        {QStringLiteral("Move effect up"), QStringLiteral("エフェクトを上へ移動")},
+        {QStringLiteral("Move effect down"), QStringLiteral("エフェクトを下へ移動")}
+    };
+    for (auto *label : section->findChildren<QLabel *>()) {
+        if (translations.contains(label->text()))
+            label->setText(translations.value(label->text()));
+    }
+    for (auto *button : section->findChildren<QAbstractButton *>()) {
+        if (translations.contains(button->text()))
+            button->setText(translations.value(button->text()));
+        if (translations.contains(button->toolTip()))
+            button->setToolTip(translations.value(button->toolTip()));
+    }
+}
+
+QToolButton *makeSectionToggle(const QString &title, QWidget *parent)
+{
+    auto *toggle = new QToolButton(parent);
+    toggle->setText(title);
+    toggle->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    toggle->setArrowType(Qt::RightArrow);
+    toggle->setCheckable(true);
+    toggle->setFocusPolicy(Qt::StrongFocus);
+    toggle->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    QObject::connect(toggle, &QToolButton::toggled, toggle, [toggle](bool expanded) {
+        toggle->setArrowType(expanded ? Qt::DownArrow : Qt::RightArrow);
+    });
+    return toggle;
+}
 
 const QStringList &motionTrackNames()
 {
@@ -343,14 +398,14 @@ static_assert(boundedClipLocalSeconds(7.0, 5.0, 10.0) == 2.0,
 } // namespace
 
 EffectControlsPanel::EffectControlsPanel(QWidget *parent)
-    : QDockWidget("Effect Controls", parent)
+    : QDockWidget(tr("エフェクトコントロール"), parent)
 {
     setObjectName("EffectControlsDock");
 
     auto *centralWidget = new QWidget(this);
     auto *mainLayout = new QVBoxLayout(centralWidget);
     mainLayout->setContentsMargins(4, 4, 4, 4);
-    mainLayout->setSpacing(0);
+    mainLayout->setSpacing(4);
 
     auto *toolbarRow = new QWidget(centralWidget);
     auto *toolbarLayout = new QHBoxLayout(toolbarRow);
@@ -360,29 +415,56 @@ EffectControlsPanel::EffectControlsPanel(QWidget *parent)
     m_panelToolbar = new EffectControlsPanelToolbar(toolbarRow);
     connect(m_panelToolbar, &EffectControlsPanelToolbar::addEffectRequested,
             this, &EffectControlsPanel::onAddEffectRequested);
+    localizeSharedControls(m_panelToolbar);
     toolbarLayout->addWidget(m_panelToolbar, 1);
 
-    auto *presetButton = new QPushButton(QStringLiteral("Presets"), toolbarRow);
+    auto *presetButton = new QPushButton(QStringLiteral("プリセット"), toolbarRow);
     auto *presetMenu = new QMenu(presetButton);
     presetButton->setMenu(presetMenu);
     toolbarLayout->addWidget(presetButton);
     mainLayout->addWidget(toolbarRow);
 
+    m_clipHeader = new QLabel(centralWidget);
+    m_clipHeader->setObjectName(QStringLiteral("effectControlsClipHeader"));
+    m_clipHeader->setTextFormat(Qt::PlainText);
+    m_clipHeader->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    m_clipHeader->setMargin(4);
+    auto headerFont = m_clipHeader->font();
+    headerFont.setBold(true);
+    m_clipHeader->setFont(headerFont);
+    mainLayout->addWidget(m_clipHeader);
+
+    m_expansionControls = new QWidget(centralWidget);
+    auto *buttons = new QHBoxLayout(m_expansionControls);
+    buttons->setContentsMargins(0, 0, 0, 0);
+    buttons->setSpacing(4);
+    auto *expand = new QPushButton(tr("すべて展開"), m_expansionControls);
+    auto *collapse = new QPushButton(tr("すべて折りたたみ"), m_expansionControls);
+    buttons->addWidget(expand);
+    buttons->addWidget(collapse);
+    mainLayout->addWidget(m_expansionControls);
+    connect(expand, &QPushButton::clicked, m_panelToolbar, &EffectControlsPanelToolbar::expandAllRequested);
+    connect(collapse, &QPushButton::clicked, m_panelToolbar, &EffectControlsPanelToolbar::collapseAllRequested);
+    connect(m_panelToolbar, &EffectControlsPanelToolbar::expandAllRequested,
+            this, [this] { setEffectsExpanded(true); });
+    connect(m_panelToolbar, &EffectControlsPanelToolbar::collapseAllRequested,
+            this, [this] { setEffectsExpanded(false); });
+
     const auto saveCurrentPreset = [this]() {
         ClipInfo *clip = selectedClipForKey(m_timeline, m_currentClipKey);
         if (!clip) {
             QMessageBox::information(this,
-                                     QStringLiteral("Effect Presets"),
-                                     QStringLiteral("Select a clip before saving a preset."));
+                                     QStringLiteral("エフェクトプリセット"),
+                                     QStringLiteral("保存するクリップを選択してください。"));
             return;
         }
 
         bool ok = false;
         const QString name = QInputDialog::getText(this,
-                                                   QStringLiteral("Save Effect Preset"),
-                                                   QStringLiteral("Preset name:"),
+                                                   QStringLiteral("エフェクトプリセットの保存"),
+                                                   QStringLiteral("プリセット名"),
                                                    QLineEdit::Normal,
-                                                   QStringLiteral("My Preset"),
+                                                   QStringLiteral("マイプリセット"),
                                                    &ok).trimmed();
         if (!ok || name.isEmpty())
             return;
@@ -391,14 +473,14 @@ EffectControlsPanel::EffectControlsPanel(QWidget *parent)
         if (!existing.name.isEmpty()) {
             if (existing.isBuiltIn) {
                 QMessageBox::warning(this,
-                                     QStringLiteral("Effect Presets"),
-                                     QStringLiteral("Built-in presets cannot be overwritten."));
+                                     QStringLiteral("エフェクトプリセット"),
+                                     QStringLiteral("組み込みプリセットは上書きできません。"));
                 return;
             }
             const auto overwrite = QMessageBox::question(
                 this,
-                QStringLiteral("Overwrite Preset"),
-                QStringLiteral("Overwrite \"%1\"?").arg(name),
+                QStringLiteral("プリセットの上書き"),
+                QStringLiteral("「%1」を上書きしますか？").arg(name),
                 QMessageBox::Yes | QMessageBox::No,
                 QMessageBox::No);
             if (overwrite != QMessageBox::Yes)
@@ -407,16 +489,16 @@ EffectControlsPanel::EffectControlsPanel(QWidget *parent)
 
         const bool includeKeyframes = QMessageBox::question(
             this,
-            QStringLiteral("Save Effect Preset"),
-            QStringLiteral("Include effect keyframes in this preset?"),
+            QStringLiteral("エフェクトプリセットの保存"),
+            QStringLiteral("エフェクトのキーフレームも保存しますか？"),
             QMessageBox::Yes | QMessageBox::No,
             QMessageBox::Yes) == QMessageBox::Yes;
 
         QString savedPath;
         if (!PresetLibrary::instance().saveClipStackPreset(name, *clip, includeKeyframes, &savedPath)) {
             QMessageBox::warning(this,
-                                 QStringLiteral("Effect Presets"),
-                                 QStringLiteral("Could not save the preset."));
+                                 QStringLiteral("エフェクトプリセット"),
+                                 QStringLiteral("プリセットを保存できませんでした。"));
             return;
         }
     };
@@ -425,16 +507,16 @@ EffectControlsPanel::EffectControlsPanel(QWidget *parent)
         ClipInfo *clip = selectedClipForKey(m_timeline, m_currentClipKey);
         if (!clip || !m_timeline) {
             QMessageBox::information(this,
-                                     QStringLiteral("Effect Presets"),
-                                     QStringLiteral("Select a clip before applying a preset."));
+                                     QStringLiteral("エフェクトプリセット"),
+                                     QStringLiteral("プリセットを適用するクリップを選択してください。"));
             return;
         }
 
         EffectPreset preset;
         if (!PresetLibrary::instance().loadClipStackPreset(name, &preset)) {
             QMessageBox::warning(this,
-                                 QStringLiteral("Effect Presets"),
-                                 QStringLiteral("Could not load the preset."));
+                                 QStringLiteral("エフェクトプリセット"),
+                                 QStringLiteral("プリセットを読み込めませんでした。"));
             return;
         }
 
@@ -454,15 +536,15 @@ EffectControlsPanel::EffectControlsPanel(QWidget *parent)
         EffectPreset preset;
         if (!PresetLibrary::instance().loadClipStackPreset(oldName, &preset) || preset.isBuiltIn) {
             QMessageBox::warning(this,
-                                 QStringLiteral("Effect Presets"),
-                                 QStringLiteral("This preset cannot be renamed."));
+                                 QStringLiteral("エフェクトプリセット"),
+                                 QStringLiteral("このプリセットの名前は変更できません。"));
             return;
         }
 
         bool ok = false;
         const QString newName = QInputDialog::getText(this,
-                                                      QStringLiteral("Rename Effect Preset"),
-                                                      QStringLiteral("New preset name:"),
+                                                      QStringLiteral("エフェクトプリセットの名前変更"),
+                                                      QStringLiteral("新しいプリセット名"),
                                                       QLineEdit::Normal,
                                                       oldName,
                                                       &ok).trimmed();
@@ -471,8 +553,8 @@ EffectControlsPanel::EffectControlsPanel(QWidget *parent)
 
         if (!PresetLibrary::instance().findByName(newName).name.isEmpty()) {
             QMessageBox::warning(this,
-                                 QStringLiteral("Effect Presets"),
-                                 QStringLiteral("A preset with that name already exists."));
+                                 QStringLiteral("エフェクトプリセット"),
+                                 QStringLiteral("同じ名前のプリセットがすでにあります。"));
             return;
         }
 
@@ -480,16 +562,16 @@ EffectControlsPanel::EffectControlsPanel(QWidget *parent)
         preset.isBuiltIn = false;
         if (!PresetLibrary::instance().updatePreset(oldName, preset)) {
             QMessageBox::warning(this,
-                                 QStringLiteral("Effect Presets"),
-                                 QStringLiteral("Could not rename the preset."));
+                                 QStringLiteral("エフェクトプリセット"),
+                                 QStringLiteral("プリセットの名前を変更できませんでした。"));
         }
     };
 
     const auto deletePreset = [this](const QString &name) {
         const auto result = QMessageBox::question(
             this,
-            QStringLiteral("Delete Effect Preset"),
-            QStringLiteral("Delete \"%1\"?").arg(name),
+            QStringLiteral("エフェクトプリセットの削除"),
+            QStringLiteral("「%1」を削除しますか？").arg(name),
             QMessageBox::Yes | QMessageBox::No,
             QMessageBox::No);
         if (result != QMessageBox::Yes)
@@ -497,8 +579,8 @@ EffectControlsPanel::EffectControlsPanel(QWidget *parent)
 
         if (!PresetLibrary::instance().removePreset(name)) {
             QMessageBox::warning(this,
-                                 QStringLiteral("Effect Presets"),
-                                 QStringLiteral("Could not delete the preset."));
+                                 QStringLiteral("エフェクトプリセット"),
+                                 QStringLiteral("プリセットを削除できませんでした。"));
         }
     };
 
@@ -515,16 +597,16 @@ EffectControlsPanel::EffectControlsPanel(QWidget *parent)
         });
         presetMenu->addSeparator();
 
-        QAction *saveAction = presetMenu->addAction(QStringLiteral("Save Current..."));
+        QAction *saveAction = presetMenu->addAction(QStringLiteral("現在のスタックを保存..."));
         connect(saveAction, &QAction::triggered, this, saveCurrentPreset);
         presetMenu->addSeparator();
 
-        QMenu *applyMenu = presetMenu->addMenu(QStringLiteral("Apply"));
-        QMenu *manageMenu = presetMenu->addMenu(QStringLiteral("Manage"));
+        QMenu *applyMenu = presetMenu->addMenu(QStringLiteral("適用"));
+        QMenu *manageMenu = presetMenu->addMenu(QStringLiteral("管理"));
 
         const QVector<EffectPreset> presets = PresetLibrary::instance().allPresets();
         if (presets.isEmpty()) {
-            QAction *emptyApply = applyMenu->addAction(QStringLiteral("No presets available"));
+            QAction *emptyApply = applyMenu->addAction(QStringLiteral("利用できるプリセットはありません"));
             emptyApply->setEnabled(false);
         }
 
@@ -544,16 +626,16 @@ EffectControlsPanel::EffectControlsPanel(QWidget *parent)
 
             hasUserPreset = true;
             QMenu *presetManageMenu = manageMenu->addMenu(preset.name);
-            QAction *renameAction = presetManageMenu->addAction(QStringLiteral("Rename..."));
+            QAction *renameAction = presetManageMenu->addAction(QStringLiteral("名前変更..."));
             connect(renameAction, &QAction::triggered, this,
                     [renamePreset, name = preset.name]() { renamePreset(name); });
-            QAction *deleteAction = presetManageMenu->addAction(QStringLiteral("Delete"));
+            QAction *deleteAction = presetManageMenu->addAction(QStringLiteral("削除"));
             connect(deleteAction, &QAction::triggered, this,
                     [deletePreset, name = preset.name]() { deletePreset(name); });
         }
 
         if (!hasUserPreset) {
-            QAction *emptyManage = manageMenu->addAction(QStringLiteral("No user presets"));
+            QAction *emptyManage = manageMenu->addAction(QStringLiteral("ユーザープリセットはありません"));
             emptyManage->setEnabled(false);
         }
     });
@@ -568,9 +650,15 @@ EffectControlsPanel::EffectControlsPanel(QWidget *parent)
     m_scrollLayout->setContentsMargins(2, 2, 2, 2);
     m_scrollLayout->setSpacing(4);
     m_motionWidget = new MotionSectionWidget(m_scrollContent);
+    localizeSharedControls(m_motionWidget);
     m_motionWidget->setEnabled(false);
     m_scrollLayout->addWidget(m_motionWidget);
     buildLayerStyleGroup();
+    m_emptyStateLabel = new QLabel(m_scrollContent);
+    m_emptyStateLabel->setAlignment(Qt::AlignCenter);
+    m_emptyStateLabel->setWordWrap(true);
+    m_emptyStateLabel->setMargin(12);
+    m_scrollLayout->addWidget(m_emptyStateLabel);
     m_scrollLayout->addStretch();
     m_scrollArea->setWidget(m_scrollContent);
 
@@ -596,7 +684,11 @@ EffectControlsPanel::EffectControlsPanel(QWidget *parent)
 
 void EffectControlsPanel::buildLayerStyleGroup()
 {
-    m_layerStyleGroup = new QGroupBox(QStringLiteral("レイヤースタイル"), m_scrollContent);
+    m_layerStyleToggle = makeSectionToggle(tr("レイヤースタイル"), m_scrollContent);
+    m_scrollLayout->addWidget(m_layerStyleToggle);
+    m_layerStyleGroup = new QGroupBox(m_scrollContent);
+    m_layerStyleGroup->hide();
+    connect(m_layerStyleToggle, &QToolButton::toggled, m_layerStyleGroup, &QWidget::setVisible);
     auto *form = new QFormLayout(m_layerStyleGroup);
     form->setContentsMargins(4, 4, 4, 4);
     form->setSpacing(4);
@@ -696,14 +788,21 @@ void EffectControlsPanel::buildLayerStyleGroup()
 
 void EffectControlsPanel::setTimeline(Timeline *timeline)
 {
+    if (m_timeline == timeline)
+        return;
+    if (m_timeline)
+        disconnect(m_timeline, &Timeline::clipSelectedOnTrack, this, nullptr);
     m_timeline = timeline;
+    m_currentClipKey = {};
+    buildEmptyState();
     if (!m_timeline)
         return;
 
     connect(m_timeline, &Timeline::clipSelectedOnTrack, this,
             [this](int trackIdx, int clipIdx) {
+                const bool changed = trackIdx != m_currentClipKey.trackIdx || clipIdx != m_currentClipKey.clipIdx;
                 m_currentClipKey = {trackIdx, clipIdx};
-                refreshFromCurrentClip();
+                refreshClip(changed);
             });
 }
 
@@ -721,38 +820,33 @@ void EffectControlsPanel::setMainWindow(MainWindow *mw)
 
 void EffectControlsPanel::refreshFromCurrentClip()
 {
-    if (!m_timeline) {
+    refreshClip(false);
+}
+
+void EffectControlsPanel::refreshClip(bool selectionChanged)
+{
+    auto *selected = selectedClipForKey(m_timeline, m_currentClipKey);
+    if (!selected) {
         buildEmptyState();
         return;
     }
 
-    const int trackIdx = m_currentClipKey.trackIdx;
-    const int clipIdx = m_currentClipKey.clipIdx;
+    auto &clip = *selected;
+    QString name = clip.displayName.isEmpty() ? QFileInfo(clip.filePath).fileName() : clip.displayName;
+    if (name.isEmpty())
+        name = tr("クリップ %1").arg(m_currentClipKey.clipIdx + 1);
+    m_clipHeader->setText(tr("V%1 • %2").arg(m_currentClipKey.trackIdx + 1).arg(name));
+    m_clipHeader->setToolTip(m_clipHeader->text());
+    const bool styleActive = !clip.layerStyle.isIdentity();
+    const bool wasActive = m_shadowEnable->isChecked() || m_strokeEnable->isChecked();
+    if (selectionChanged || (styleActive && !wasActive))
+        m_layerStyleToggle->setChecked(styleActive);
+    m_clipHeader->show();
+    m_panelToolbar->setEnabled(true);
+    m_motionWidget->show();
+    m_layerStyleToggle->show();
 
-    if (!m_currentClipKey.valid()) {
-        buildEmptyState();
-        return;
-    }
-
-    const auto &vTracks = m_timeline->videoTracks();
-    if (trackIdx < 0 || trackIdx >= vTracks.size()) {
-        buildEmptyState();
-        return;
-    }
-    if (!vTracks[trackIdx]) {
-        buildEmptyState();
-        return;
-    }
-
-    const auto &clips = vTracks[trackIdx]->clips();
-    if (clipIdx < 0 || clipIdx >= clips.size()) {
-        buildEmptyState();
-        return;
-    }
-
-    auto &clip = const_cast<ClipInfo &>(clips[clipIdx]);
     const double clipDurationSeconds = clip.effectiveDuration();
-    m_currentClipKey = {trackIdx, clipIdx};
     const double playheadSeconds = currentClipLocalPlayheadSeconds();
     m_motionWidget->setEnabled(true);
     m_motionWidget->setMotion(MotionState{
@@ -779,7 +873,7 @@ void EffectControlsPanel::refreshFromCurrentClip()
                                              clipDurationSeconds, playheadSeconds);
     }
 
-    buildEffectGroups(clip.effects);
+    buildEffectGroups(clip.effects, !selectionChanged);
 
     // Restore effect keyframe toggle states
     for (int i = 0; i < m_effectRowWidgets.size() && i < m_effects.size(); ++i) {
@@ -802,9 +896,16 @@ void EffectControlsPanel::refreshFromCurrentClip()
     setPlayheadOnVisibleNavBars(playheadSeconds);
 }
 
-void EffectControlsPanel::buildEmptyState(const QString &message)
+void EffectControlsPanel::buildEmptyState()
 {
     clearContent();
+    m_effects.clear();
+    m_clipHeader->hide();
+    m_expansionControls->hide();
+    m_panelToolbar->setEnabled(false);
+    m_motionWidget->hide();
+    m_layerStyleToggle->setChecked(false);
+    m_layerStyleToggle->hide();
     m_motionWidget->setEnabled(false);
     m_motionWidget->setMotion(MotionState{});
     setLayerStyleControls(LayerStyle{}, false);
@@ -813,13 +914,7 @@ void EffectControlsPanel::buildEmptyState(const QString &message)
         m_motionWidget->setPropKeyframeTrack(prop, nullptr, 0.0, 0.0);
     }
 
-    if (!m_emptyStateLabel) {
-        m_emptyStateLabel = new QLabel("No clip selected", m_scrollContent);
-        m_emptyStateLabel->setAlignment(Qt::AlignCenter);
-        m_emptyStateLabel->setStyleSheet("color: #888; padding: 20px;");
-    }
-    m_emptyStateLabel->setText(message);
-    m_scrollLayout->insertWidget(m_scrollLayout->count() - 1, m_emptyStateLabel);
+    m_emptyStateLabel->setText(tr("クリップを選択するとモーションとエフェクトを編集できます"));
     m_emptyStateLabel->show();
 }
 
@@ -925,24 +1020,40 @@ void EffectControlsPanel::chooseStrokeColor()
     persistLayerStyleFromControls();
 }
 
-void EffectControlsPanel::buildEffectGroups(const QVector<VideoEffect> &effects)
+void EffectControlsPanel::setEffectsExpanded(bool expanded)
 {
+    for (auto *toggle : m_effectToggles)
+        toggle->setChecked(expanded);
+}
+
+void EffectControlsPanel::buildEffectGroups(const QVector<VideoEffect> &effects, bool keepExpansion)
+{
+    // Keep the disclosure state when keyframe edits rebuild the same rows.
+    QVector<bool> expanded;
+    if (keepExpansion) {
+        for (int i = 0; i < m_effectToggles.size() && i < effects.size(); ++i) {
+            const auto *toggle = m_effectToggles[i];
+            expanded.append(toggle->isChecked() || toggle->text() != VideoEffect::typeName(effects[i].type));
+        }
+    }
     clearContent();
     m_effects = effects;
-    m_effectGroupBoxes.clear();
-    m_rowToolbars.clear();
-    m_effectRowWidgets.clear();
+    m_expansionControls->setVisible(!effects.isEmpty());
 
     for (int i = 0; i < effects.size(); ++i) {
         const auto &effect = effects[i];
-        auto *groupBox = new QGroupBox(VideoEffect::typeName(effect.type), m_scrollContent);
-        groupBox->setCheckable(false);
+        auto *toggle = makeSectionToggle(VideoEffect::typeName(effect.type), m_scrollContent);
+        m_effectToggles.append(toggle);
+        m_scrollLayout->insertWidget(m_scrollLayout->count() - 1, toggle);
+
+        auto *groupBox = new QGroupBox(m_scrollContent);
         m_effectGroupBoxes.append(groupBox);
 
         auto *layout = new QVBoxLayout(groupBox);
         layout->setContentsMargins(4, 4, 4, 4);
 
         auto *rowToolbar = new EffectControlsRowToolbar(i, groupBox);
+        localizeSharedControls(rowToolbar);
         rowToolbar->setBypassed(effect.enabled);
         m_rowToolbars.append(rowToolbar);
         connect(rowToolbar, &EffectControlsRowToolbar::bypassToggled,
@@ -958,15 +1069,15 @@ void EffectControlsPanel::buildEffectGroups(const QVector<VideoEffect> &effects)
         connect(rowToolbar, &EffectControlsRowToolbar::moveDownRequested,
                 this, &EffectControlsPanel::onMoveDownRequested);
 
-        auto *titleLayout = new QHBoxLayout();
-        titleLayout->addStretch();
-        titleLayout->addWidget(rowToolbar);
-        layout->addLayout(titleLayout);
+        layout->addWidget(rowToolbar, 0, Qt::AlignRight);
 
         auto *rowWidget = new EffectRowWidget(groupBox);
         rowWidget->setEffect(effect);
         layout->addWidget(rowWidget);
         m_effectRowWidgets.append(rowWidget);
+        groupBox->hide();
+        connect(toggle, &QToolButton::toggled, groupBox, &QWidget::setVisible);
+        toggle->setChecked(expanded.value(i, true));
 
         connect(rowWidget, &EffectRowWidget::paramChanged,
                 this, [this, i](const QString &paramName, const QVariant &newValue) {
@@ -983,13 +1094,7 @@ void EffectControlsPanel::buildEffectGroups(const QVector<VideoEffect> &effects)
     }
 
     if (effects.isEmpty()) {
-        if (!m_emptyStateLabel) {
-            m_emptyStateLabel = new QLabel(QStringLiteral("No effects on this clip"), m_scrollContent);
-            m_emptyStateLabel->setAlignment(Qt::AlignCenter);
-            m_emptyStateLabel->setStyleSheet("color: #888; padding: 20px;");
-        }
-        m_emptyStateLabel->setText(QStringLiteral("No effects on this clip"));
-        m_scrollLayout->insertWidget(m_scrollLayout->count() - 1, m_emptyStateLabel);
+        m_emptyStateLabel->setText(tr("「エフェクトを追加」から効果を選択してください"));
         m_emptyStateLabel->show();
     }
 }
@@ -1030,20 +1135,20 @@ void EffectControlsPanel::onParamChanged(int effectIndex, const QString &paramNa
 
 void EffectControlsPanel::clearContent()
 {
-    if (m_emptyStateLabel) {
-        m_scrollLayout->removeWidget(m_emptyStateLabel);
-        m_emptyStateLabel->hide();
-        m_emptyStateLabel->setParent(nullptr);
-        m_emptyStateLabel = nullptr;
-    }
+    m_emptyStateLabel->hide();
 
-    const auto groups = m_effectGroupBoxes;
-    for (auto *gb : groups) {
-        m_scrollLayout->removeWidget(gb);
-        gb->deleteLater();
-    }
+    const auto remove = [this](QWidget *widget) {
+        m_scrollLayout->removeWidget(widget);
+        widget->hide();
+        widget->deleteLater();
+    };
+    for (auto *toggle : m_effectToggles)
+        remove(toggle);
+    for (auto *group : m_effectGroupBoxes)
+        remove(group);
 
     m_effectGroupBoxes.clear();
+    m_effectToggles.clear();
     m_rowToolbars.clear();
     m_effectRowWidgets.clear();
 }
@@ -1206,8 +1311,8 @@ void EffectControlsPanel::removeKeyframeTrack(const QString &trackName, const QS
     }
 
     auto result = QMessageBox::question(this,
-        QStringLiteral("Remove Keyframes"),
-        QStringLiteral("Remove all keyframes for %1?").arg(displayName),
+        QStringLiteral("キーフレームの削除"),
+        QStringLiteral("%1 のキーフレームをすべて削除しますか？").arg(displayName),
         QMessageBox::Yes | QMessageBox::No,
         QMessageBox::No);
     if (result != QMessageBox::Yes) {
@@ -1259,8 +1364,8 @@ void EffectControlsPanel::onEffectKeyframeToggled(int effectIndex, const QString
         } else {
             auto result = QMessageBox::question(
                 this,
-                QStringLiteral("Remove Keyframes"),
-                QStringLiteral("Remove all keyframes for %1 RGB?").arg(displayName),
+                QStringLiteral("キーフレームの削除"),
+                QStringLiteral("%1 の RGB キーフレームをすべて削除しますか？").arg(displayName),
                 QMessageBox::Yes | QMessageBox::No,
                 QMessageBox::No);
             if (result != QMessageBox::Yes) {

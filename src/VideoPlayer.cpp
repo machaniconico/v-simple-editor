@@ -71,6 +71,7 @@ extern "C" void *veditor_avHwDeviceCtxToD3D11Device(AVBufferRef *ref);
 #include <QLinearGradient>
 #include <QRadialGradient>
 #include <QPen>
+#include <QFontDatabase>
 #include <QFontMetrics>
 #include <atomic>
 #include <cmath>
@@ -1525,14 +1526,14 @@ inline constexpr qint64 kStallThresholdTickMs = 200;
 
 inline qint64 nsToMs(qint64 ns) { return ns / 1000000LL; }
 
-QString formatTimestamp(int64_t positionUs)
+QString formatTimestamp(int64_t positionUs, bool showHours)
 {
     const int totalSeconds = static_cast<int>(qMax<int64_t>(0, positionUs / AV_TIME_BASE));
     const int hours = totalSeconds / 3600;
     const int minutes = (totalSeconds % 3600) / 60;
     const int seconds = totalSeconds % 60;
 
-    if (hours > 0) {
+    if (showHours) {
         return QString("%1:%2:%3")
             .arg(hours, 2, 10, QChar('0'))
             .arg(minutes, 2, 10, QChar('0'))
@@ -1707,7 +1708,7 @@ void VideoPlayer::setupUI()
     // m_playButton doubles as pause: updatePlayButton() flips its glyph
     // and tooltip based on m_playing, and the click is wired to togglePlay()
     // so a single press swaps the state instead of needing two buttons.
-    m_playButton = new QPushButton(QString::fromUtf8("\xE2\x96\xB6"), this);
+    m_playButton = new QPushButton(this);
     m_stopButton = new QPushButton(QString::fromUtf8("\xE2\x8F\xB9"), this);
     m_seekBar = new QSlider(Qt::Horizontal, this);
     m_timeLabel = new QLabel("00:00 / 00:00", this);
@@ -1720,9 +1721,8 @@ void VideoPlayer::setupUI()
         "QPushButton:disabled { color: #777; background-color: #383838; }";
     m_playButton->setFixedSize(40, 32);
     m_stopButton->setFixedSize(40, 32);
-    m_playButton->setStyleSheet(mediaBtnStyle);
+    updatePlayButton();
     m_stopButton->setStyleSheet(mediaBtnStyle);
-    m_playButton->setToolTip(QStringLiteral("再生"));
     m_stopButton->setToolTip(QStringLiteral("停止"));
     m_stepBackButton->setFixedSize(40, 32);
     m_stepFwdButton->setFixedSize(40, 32);
@@ -1755,7 +1755,10 @@ void VideoPlayer::setupUI()
     // affordance and the toolbar's "プロキシモード切替" / "プロキシ生成..."
     // entries all drive the same configuration surface.
     connect(m_proxyButton, &QPushButton::clicked, this, &VideoPlayer::proxySettingsRequested);
-    m_timeLabel->setFixedWidth(120);
+    m_timeLabel->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+    m_timeLabel->setAlignment(Qt::AlignCenter);
+    const int timeWidth = m_timeLabel->fontMetrics().horizontalAdvance(QStringLiteral("00:00:00 / 00:00:00"));
+    m_timeLabel->setMinimumWidth(qMax(136, timeWidth + 8));
     m_seekBar->setRange(0, 0);
     m_seekBar->setTracking(false);
 
@@ -3652,9 +3655,7 @@ void VideoPlayer::forceTimelineUiToCurrent()
         if (!m_seekBar->isSliderDown())
             m_seekBar->setValue(sliderValue);
     }
-    m_timeLabel->setText(QString("%1 / %2")
-        .arg(formatTimestamp(displayUs))
-        .arg(formatTimestamp(totalUs)));
+    updateTimeLabel(displayUs, totalUs);
     emit positionChanged(static_cast<double>(displayUs) / AV_TIME_BASE);
 }
 
@@ -3817,6 +3818,13 @@ void VideoPlayer::setPreviewMaximized(bool maximized)
     emit previewMaximizeChanged(maximized);
 }
 
+void VideoPlayer::updateTimeLabel(int64_t displayUs, int64_t totalUs)
+{
+    const bool showHours = qMax(displayUs, totalUs) >= 3600LL * AV_TIME_BASE;
+    m_timeLabel->setText(QStringLiteral("%1 / %2")
+        .arg(formatTimestamp(displayUs, showHours), formatTimestamp(totalUs, showHours)));
+}
+
 void VideoPlayer::updatePlayButton()
 {
     // The play button doubles as pause: flip its glyph and tooltip
@@ -3825,9 +3833,22 @@ void VideoPlayer::updatePlayButton()
         m_playButton->setText(m_playing
             ? QString::fromUtf8("\xE2\x8F\xB8")    // ⏸ pause
             : QString::fromUtf8("\xE2\x96\xB6")); // ▶ play
+        const QString action = m_playing ? QStringLiteral("一時停止") : QStringLiteral("再生");
+        m_playButton->setAccessibleName(action);
         m_playButton->setToolTip(m_playing
-            ? QStringLiteral("一時停止")
-            : QStringLiteral("再生"));
+            ? QStringLiteral("一時停止 (Space)")
+            : QStringLiteral("再生 (Space)"));
+        static const QString style = QStringLiteral(
+            "QPushButton { background-color: %1; color: white; border: 1px solid %2;"
+            "  border-radius: 4px; font-size: 16px; padding: 0; }"
+            "QPushButton:hover { background-color: %3; }"
+            "QPushButton:pressed { background-color: %4; }"
+            "QPushButton:focus { border-color: white; }");
+        static const QString playStyle = style.arg("#2563eb", "#75a7ff", "#296ade", "#1947a8");
+        static const QString pauseStyle = style.arg("#04765f", "#53d8b3", "#068268", "#055342");
+        const QString &buttonStyle = m_playing ? pauseStyle : playStyle;
+        if (m_playButton->styleSheet() != buttonStyle)
+            m_playButton->setStyleSheet(buttonStyle);
         m_playButton->setEnabled(true);
     }
     if (m_stopButton) m_stopButton->setEnabled(true);
@@ -5819,9 +5840,7 @@ void VideoPlayer::updatePositionUi()
     const QSignalBlocker blocker(m_seekBar);
     if (!m_seekBar->isSliderDown())
         m_seekBar->setValue(sliderValue);
-    m_timeLabel->setText(QString("%1 / %2")
-        .arg(formatTimestamp(displayUs))
-        .arg(formatTimestamp(totalUs)));
+    updateTimeLabel(displayUs, totalUs);
     emit positionChanged(static_cast<double>(displayUs) / AV_TIME_BASE);
 }
 

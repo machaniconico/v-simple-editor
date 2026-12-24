@@ -829,6 +829,7 @@ private:
     // WS-3: m_workspaces (toJson) を QSettings に永続化 / 起動時に復元する。
     void saveWorkspacesToSettings();
     void loadWorkspacesFromSettings();
+    void applyDefaultWorkspacePreset(const QString &name);
     void showWelcomeScreen();
     void hideWelcomeScreen();
     void loadMediaFile(const QString &filePath, bool addToTimeline, const QString &statusPrefix);
@@ -1175,6 +1176,8 @@ private:
     // m_workspaceMenu が「表示」配下のサブメニュー (rebuildWorkspaceMenu で動的再構築)。
     workspace::WorkspaceManager m_workspaces;
     QMenu *m_workspaceMenu = nullptr;
+    QToolBar *m_workspaceBar = nullptr;
+    bool m_showToolbarTooltips = true;
     QActionGroup *m_workspaceActionGroup = nullptr;  // 切替アクションの排他グループ
 
     // MP-5: メディアプール (NLE のビン/素材管理)。m_mediaPool が SSOT モデル、
