@@ -4,8 +4,12 @@
 #include "../CredentialDialog.h"
 #include "../EffectControlsPanel.h"
 #include "../EffectLibraryPanel.h"
+#include "../FeatureGuideDialog.h"
 #include "../MainWindow.h"
+#include "../ThemeManager.h"
 #include "../Timeline.h"
+#include "../TimelineClipBadges.h"
+#include "../libavcore/AudioExtract.h"
 #include "../VideoPlayer.h"
 
 #include <algorithm>
@@ -14,17 +18,22 @@
 #include <QAction>
 #include <QApplication>
 #include <QCheckBox>
+#include <QColor>
 #include <QDebug>
 #include <QFileInfo>
 #include <QFontInfo>
 #include <QGroupBox>
+#include <QImage>
 #include <QLabel>
 #include <QListWidget>
 #include <QMenu>
 #include <QMenuBar>
+#include <QMouseEvent>
 #include <QOffscreenSurface>
 #include <QOpenGLContext>
+#include <QPixmap>
 #include <QPushButton>
+#include <QRegularExpression>
 #include <QScopeGuard>
 #include <QScrollArea>
 #include <QSettings>
@@ -32,8 +41,12 @@
 #include <QSlider>
 #include <QSplitter>
 #include <QStringList>
+#include <QStyle>
+#include <QStyleOptionButton>
 #include <QTabWidget>
 #include <QTemporaryDir>
+#include <QTest>
+#include <QTextBrowser>
 #include <QToolBar>
 #include <QToolButton>
 #include <QVBoxLayout>
@@ -166,6 +179,170 @@ bool checkTimeline()
     return summary->text().isEmpty();
 }
 
+QString checkLinkedEffectBadgeClicks()
+{
+    Timeline timeline;
+    timeline.setLinkedSelectionEnabled(true);
+    timeline.addVideoTrack(false);
+    timeline.setZoomLevel(80);
+    auto *video = timeline.videoTracks().value(1);
+    auto *audio = timeline.audioTracks().value(0);
+    if (!video || !audio) return QStringLiteral("missing V2 or A1");
+    video->setRowHeight(72);
+    audio->setRowHeight(72);
+
+    ClipInfo first{};
+    first.duration = 1;
+    ClipInfo sound{};
+    sound.duration = 4;
+    sound.linkGroup = 7;
+    sound.clipEqEnabled = true;
+    ClipInfo picture{};
+    picture.duration = 4;
+    picture.linkGroup = sound.linkGroup;
+    picture.displayName = QStringLiteral("Linked picture");
+    VideoEffect blur;
+    blur.type = VideoEffectType::Blur;
+    picture.effects.append(blur);
+    video->setClips({first, picture});
+    audio->setClips({sound});
+
+    effectctrl::EffectControlsPanel panel;
+    panel.setTimeline(&timeline);
+    auto *header = panel.findChild<QLabel *>(QStringLiteral("effectControlsClipHeader"));
+    if (!header) return QStringLiteral("effect controls header missing");
+    QSignalSpy selected(&timeline, &Timeline::clipSelectedOnTrack);
+    QSignalSpy clicked(&timeline, &Timeline::clipEffectsBadgeClicked);
+    QSignalSpy audioClicked(audio, &TimelineTrack::clipEffectsBadgeClicked);
+    QSignalSpy dragStarted(audio, &TimelineTrack::linkedDragStarted);
+    // Deliver directly to the hidden rows, without requiring a native window.
+    const auto clickPill = [](TimelineTrack *row, int index) {
+        const QPoint pos(row->clipStartX(index) + 15, 58);
+        const QPoint global = row->mapToGlobal(pos);
+        QMouseEvent press(QEvent::MouseButtonPress, pos, global, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(row, &press);
+        QMouseEvent release(QEvent::MouseButtonRelease, pos, global, Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+        QApplication::sendEvent(row, &release);
+    };
+    clickPill(audio, 0);
+    if (!audioClicked.isEmpty() || !clicked.isEmpty())
+        return QStringLiteral("audio EQ badge emitted clipEffectsBadgeClicked");
+    if (dragStarted.isEmpty()) return QStringLiteral("audio EQ badge blocked drag initiation");
+    if (selected.isEmpty() || selected.last().at(0).toInt() != -1
+        || audio->selectedClip() != 0 || video->selectedClip() != 1)
+        return QStringLiteral("audio click did not establish A1 selection linked to V2 clip 1");
+
+    selected.clear();
+    QString headerAtClick;
+    QObject::connect(&timeline, &Timeline::clipEffectsBadgeClicked, &panel, [&](int) {
+        panel.refreshFromCurrentClip();
+        if (!header->isHidden()) headerAtClick = header->text();
+    });
+    clickPill(video, 1);
+    if (selected.size() != 1 || selected.first().at(0).toInt() != 1 || selected.first().at(1).toInt() != 1)
+        return QStringLiteral("expected one clipSelectedOnTrack(1, 1) after linked audio selection");
+    if (clicked.size() != 1 || clicked.first().first().toInt() != 1)
+        return QStringLiteral("expected one clipEffectsBadgeClicked(1) on V2");
+    if (timeline.activeVideoTrackIndex() != 1 || video->selectedClip() != 1 || audio->selectedClip() != 0)
+        return QStringLiteral("V2 did not become active with the linked pair selected");
+    if (headerAtClick != QStringLiteral("V2 • Linked picture"))
+        return QStringLiteral("wrong effect controls header at badge notification: '%1'").arg(headerAtClick);
+    return {};
+}
+
+QString checkTimelineVisualBadgesAndWaveform()
+{
+    using T = TransitionType;
+    ClipInfo clip{};
+    clip.displayName = QStringLiteral("A<&B");
+    clip.duration = clip.waveform.duration = 6;
+    clip.inPoint = 1;
+    clip.outPoint = 5;
+    clip.waveform.peaks = {1.f, .125f, .75f, .25f, .5f, 1.f};
+    if (waveformPeakForClipPixel(clip, 0, 4) != .125
+        || waveformPeakForClipPixel(clip, 3, 4) != .5
+        || waveformPeakForClipPixel(clip, 0, 1) != .75)
+        return QStringLiteral("trimmed waveform peaks");
+    clip.reversed = true;
+    clip.volume = 2;
+    if (waveformPeakForClipPixel(clip, 0, 4) != 1
+        || waveformPeakForClipPixel(clip, 3, 4) != .25
+        || waveformPeakForClipPixel(clip, 1, 2) != 1.5)
+        return QStringLiteral("reversed waveform peaks with volume gain");
+
+    VideoEffect fx;
+    fx.type = VideoEffectType::Blur;
+    fx.enabled = false;
+    clip.effects.append(fx);
+    clip.lutFilePath = QStringLiteral("fixture.cube");
+    clip.clipEqEnabled = true;
+    clip.leadIn.type = T::FadeIn;
+    clip.trailOut.type = T::CrossDissolve;
+    const auto badges = collectClipBadges(clip, true);
+    if (badges.size() != 4 || !badges.first().muted
+        || badges.first().label != VideoEffect::typeName(fx.type)
+        || badges.at(1).category != BadgeCategory::Color
+        || badges.last().category != BadgeCategory::Audio)
+        return QStringLiteral("effect badge order, category or disabled state");
+
+    const QFontMetrics fm(QApplication::font());
+    if (transitionDisplayLabel(T::FadeIn, .5, 500, fm) != QStringLiteral("フェードイン 0.5s")
+        || transitionDisplayLabel(T::FadeIn, .5, fm.horizontalAdvance("イン 0.5s"), fm) != "イン 0.5s"
+        || transitionDisplayLabel(T::CrossDissolve, .5, fm.horizontalAdvance("X 0.5s"), fm) != "X 0.5s"
+        || transitionDisplayLabel(T::FadeIn, .5, 1, fm) != "0.5s"
+        || transitionBadgeColor(T::FadeIn) == transitionBadgeColor(T::CrossDissolve)
+        || transitionBadgeColor(T::WipeLeft) != transitionBadgeColor(T::PushRight)
+        || transitionBadgeColor(T::SlideUp) == transitionBadgeColor(T::Glitch))
+        return QStringLiteral("transition label sizing or color grouping");
+    const QString tip = formatClipRichTooltip(clip, true, true);
+    const QString summary = formatSelectionSummary(clip, true);
+    if (!tip.contains("A&lt;&amp;B") || !tip.contains("(無効)") || !tip.contains("オフライン")
+        || !tip.contains("リバース") || !tip.contains("端をドラッグ") || !tip.contains("終了")
+        || !summary.startsWith("選択: A<&B (00:04) | FX: ") || !summary.contains("LUT")
+        || !summary.contains(" | Tr: 開始: フェードイン") || !summary.contains("クロスディゾルブ"))
+        return QStringLiteral("rich tooltip or selection summary");
+
+    TimelineTrack track;
+    track.setIsAudioTrack(true);
+    track.setRowHeight(72);
+    track.setPixelsPerSecond(80);
+    track.resize(340, 72);
+    track.setClips({clip});
+    const QImage processed = track.grab().toImage();
+    ClipInfo plain{};
+    plain.duration = 4;
+    plain.displayName = clip.displayName;
+    track.setClips({plain});
+    const QImage original = track.grab().toImage();
+    if (processed.isNull() || original.isNull() || original == processed)
+        return QStringLiteral("processed and plain clip images missing or identical");
+    track.setClips({clip});
+    for (double pps : {20., 5.}) {
+        track.setPixelsPerSecond(pps);
+        if (track.grab().isNull())
+        return QStringLiteral("render failed at %1 pixels/sec").arg(pps);
+    }
+    // Restored clips can share one source. A missing neighbour must stay empty.
+    QTemporaryDir dir;
+    if (!dir.isValid()) return QStringLiteral("temporary waveform directory unavailable");
+    plain.filePath = dir.filePath("audio.wav");
+    plain.duration = 1;
+    if (!libavcore::writePcm16AsWav(plain.filePath, QByteArray(32000, char(32)), 16000, 1))
+        return QStringLiteral("WAV fixture creation failed");
+    ClipInfo missing = plain;
+    missing.filePath = dir.filePath("missing.wav");
+    Timeline timeline;
+    auto *audio = timeline.audioTracks().first();
+    audio->setClips({missing, plain, plain});
+    if (!QTest::qWaitFor([audio] {
+        const auto &clips = audio->clips();
+        return clips.size() == 3 && clips.at(0).waveform.isEmpty()
+            && !clips.at(1).waveform.isEmpty() && !clips.at(2).waveform.isEmpty();
+    }, 5000))
+        return QStringLiteral("shared WAV did not populate both clips or missing file gained a waveform");
+    return checkLinkedEffectBadgeClicks();
+}
+
 bool checkVideoPlayer()
 {
     // A hidden player exposes its controls without initializing the GL widget.
@@ -195,7 +372,96 @@ bool canCreateOpenGlContext()
     return true;
 }
 
-QString checkMainWindow()
+QString checkFeatureGuidePages()
+{
+    FeatureGuideDialog dialog;
+    const auto *tabs = dialog.findChild<QTabWidget *>("FeatureGuideTabs");
+    if (dialog.objectName() != "FeatureGuideDialog" || !tabs || tabs->count() != 3)
+        return QStringLiteral("expected a three-tab feature guide");
+    const QStringList titles{"クイックスタート", "ツール・パネル一覧", "ワークスペース"};
+    const QList<QStringList> terms{
+        {"素材", "カット", "テキスト", "エフェクト", "書き出", "Ctrl+E"},
+        {"左パネル", "素材", "エフェクトコントロール", "右パネル", "カラー", "オーディオ", "Ctrl+C"},
+        {"編集", "エフェクト", "カラー", "オーディオ"}
+    };
+    for (int i = 0; i < tabs->count(); ++i) {
+        const auto *page = qobject_cast<QTextBrowser *>(tabs->widget(i));
+        if (!page || tabs->tabText(i) != titles[i])
+            return QStringLiteral("missing guide page %1").arg(titles[i]);
+        const QString text = page->toPlainText();
+        for (const auto &term : terms[i]) {
+            if (!text.contains(term))
+                return QStringLiteral("%1 does not explain %2").arg(titles[i], term);
+        }
+    }
+    return {};
+}
+
+QString checkBeginnerGuides(MainWindow &window, QSettings &preferences)
+{
+    auto *toolbar = window.findChild<QToolBar *>("MainToolBar");
+    auto *popup = window.findChild<ToolGuidePopup *>("ToolGuidePopup", Qt::FindDirectChildrenOnly);
+    if (!toolbar || !popup || popup->isWindow() || popup->focusPolicy() != Qt::NoFocus)
+        return QStringLiteral("missing toolbar or non-focusing child overlay");
+    auto *box = popup->findChild<QCheckBox *>("toolGuideDontShowCheck");
+    auto *dismiss = popup->findChild<QToolButton *>();
+    QAction *toggle = nullptr;
+    QAction *help = nullptr;
+    QAction *textTool = nullptr;
+    QAction *workspace = nullptr;
+    for (auto *action : window.menuBar()->findChildren<QAction *>()) {
+        if (action->text() == "ツール切替ガイドを表示")
+            toggle = action;
+        if (action->text() == "機能ガイド / クイックスタート...")
+            help = action;
+    }
+    if (!help || !help->toolTip().contains("基本手順"))
+        return QStringLiteral("missing feature guide menu action or help text");
+    for (auto *button : toolbar->findChildren<QToolButton *>()) {
+        auto *action = button->defaultAction();
+        if (!action || !button->parentWidget()->actions().contains(action))
+            continue;
+        const auto tip = button->property("toolbarShortTip").toString();
+        if (!tip.startsWith("<b>") || tip.count("<br>") < 2)
+            return QStringLiteral("missing rich toolbar tip for %1").arg(action->text());
+        if (action->text() == "テキスト")
+            textTool = action;
+        if (action->data().toString() == "カラー")
+            workspace = action;
+    }
+    if (!box || !dismiss || !toggle || !toggle->isChecked() || !textTool || !workspace)
+        return QStringLiteral("missing guide controls or guides disabled by default");
+
+    // G6 leaves the editing workspace selected. Use explicit visibility with the hidden parent.
+    popup->hide();
+    textTool->setChecked(true);
+    if (popup->isHidden() || box->isChecked())
+        return QStringLiteral("text tool did not show a fresh guide");
+    dismiss->click();
+    textTool->setChecked(false);
+    if (!popup->isHidden() || !toggle->isChecked())
+        return QStringLiteral("closing the guide should dismiss it once");
+    workspace->trigger();
+    if (popup->isHidden())
+        return QStringLiteral("workspace did not show a guide");
+    box->click();
+    dismiss->click();
+    if (!popup->isHidden() || toggle->isChecked() || preferences.value("showToolGuides", true).toBool())
+        return QStringLiteral("guide opt-out was not saved");
+    textTool->setChecked(true);
+    workspace->trigger();
+    if (!popup->isHidden())
+        return QStringLiteral("a disabled guide appeared");
+    toggle->trigger();
+    workspace->trigger();
+    if (popup->isHidden() || box->isChecked() || !preferences.value("showToolGuides", false).toBool())
+        return QStringLiteral("View menu did not restore guides");
+    return {};
+}
+
+QString checkMainWindow(MainWindow &window);
+
+QString checkWindowGates(QString &guideFailure)
 {
     // Match the native QSettings constructors used by MainWindow.
     const QString org = QStringLiteral("VSimpleEditor");
@@ -249,8 +515,25 @@ QString checkMainWindow()
     if (preferences.status() != QSettings::NoError)
         return QStringLiteral("could not enable menu hints for the selftest");
 
+    const QString guideKey = QStringLiteral("showToolGuides");
+    const bool hadKey = preferences.contains(guideKey);
+    const QVariant saved = preferences.value(guideKey);
+    const auto restoreGuides = qScopeGuard([&] {
+        if (hadKey)
+            preferences.setValue(guideKey, saved);
+        else
+            preferences.remove(guideKey);
+        preferences.sync();
+    });
+    preferences.remove(guideKey);
     MainWindow window;
+    const QString failure = checkMainWindow(window);
+    guideFailure = checkBeginnerGuides(window, preferences);
+    return failure;
+}
 
+QString checkMainWindow(MainWindow &window)
+{
     const auto *toolbar = window.findChild<QToolBar *>(QStringLiteral("MainToolBar"));
     if (!toolbar)
         return QStringLiteral("MainToolBar is missing");
@@ -290,20 +573,23 @@ QString checkMainWindow()
 
     struct WorkspacePreset {
         QString name;
+        QStringList leftTabs;
         QStringList rightTabs;
-        QString leftDock;
         QString bottomDock;
     };
     const WorkspacePreset presets[]{
-        {QStringLiteral("カラー"), {QStringLiteral("ColorGradingPanel"),
-                                    QStringLiteral("LumetriScopesDock"), QStringLiteral("stillGalleryDock")},
+        {QStringLiteral("カラー"),
+         {QStringLiteral("stillGalleryDock")},
+         {QStringLiteral("ColorGradingPanel"), QStringLiteral("LumetriScopesDock")}, {}},
+        {QStringLiteral("オーディオ"), {},
+         {QStringLiteral("AudioBusPanel"), QStringLiteral("LoudnessPanelDock"), QStringLiteral("spectrumAnalyzerDock")},
+         QStringLiteral("AudioMixerDock")},
+        {QStringLiteral("エフェクト"),
+         {QStringLiteral("EffectControlsDock"), QStringLiteral("EffectLibraryDock"), QStringLiteral("MediaPoolDock")},
          {}, {}},
-        {QStringLiteral("オーディオ"), {QStringLiteral("AudioBusPanel"),
-                                       QStringLiteral("LoudnessPanelDock"), QStringLiteral("spectrumAnalyzerDock")},
-         {}, QStringLiteral("AudioMixerDock")},
-        {QStringLiteral("エフェクト"), {QStringLiteral("EffectControlsDock"), QStringLiteral("EffectLibraryDock")},
-         {}, {}},
-        {QStringLiteral("編集"), {}, QStringLiteral("MediaPoolDock"), {}}
+        {QStringLiteral("編集"),
+         {QStringLiteral("MediaPoolDock"), QStringLiteral("EffectLibraryDock"), QStringLiteral("EffectControlsDock")},
+         {}, {}}
     };
     const auto docks = window.findChildren<QDockWidget *>(QString(), Qt::FindDirectChildrenOnly);
     for (const auto &preset : presets) {
@@ -328,16 +614,18 @@ QString checkMainWindow()
         if (!workspaceChecked)
             return QStringLiteral("workspace selection is missing for %1").arg(preset.name);
 
+        QList<QDockWidget *> leftDocks;
         QList<QDockWidget *> rightDocks;
         int openDocks = 0;
         for (auto *dock : docks) {
             const QString name = dock->objectName();
             Qt::DockWidgetArea expected = Qt::NoDockWidgetArea;
-            if (preset.rightTabs.contains(name)) {
+            if (preset.leftTabs.contains(name)) {
+                expected = Qt::LeftDockWidgetArea;
+                leftDocks.append(dock);
+            } else if (preset.rightTabs.contains(name)) {
                 expected = Qt::RightDockWidgetArea;
                 rightDocks.append(dock);
-            } else if (!preset.leftDock.isEmpty() && name == preset.leftDock) {
-                expected = Qt::LeftDockWidgetArea;
             } else if (!preset.bottomDock.isEmpty() && name == preset.bottomDock) {
                 expected = Qt::BottomDockWidgetArea;
             }
@@ -351,11 +639,13 @@ QString checkMainWindow()
             if (!dock->isHidden())
                 ++openDocks;
         }
-        if (openDocks != preset.rightTabs.size() + !preset.leftDock.isEmpty() + !preset.bottomDock.isEmpty())
+        if (openDocks != preset.leftTabs.size() + preset.rightTabs.size() + !preset.bottomDock.isEmpty())
             return QStringLiteral("expected docks are missing for %1").arg(preset.name);
-        if (!rightDocks.isEmpty()) {
-            const auto tabs = window.tabifiedDockWidgets(rightDocks.first());
-            for (auto *dock : rightDocks.sliced(1)) {
+        for (const auto &group : {leftDocks, rightDocks}) {
+            if (group.size() < 2)
+                continue;
+            const auto tabs = window.tabifiedDockWidgets(group.first());
+            for (auto *dock : group.sliced(1)) {
                 if (!tabs.contains(dock))
                     return QStringLiteral("%1 has an ungrouped dock %2").arg(preset.name, dock->objectName());
             }
@@ -387,6 +677,53 @@ QString checkMainWindow()
     return {};
 }
 
+QString checkCheckboxIndicators()
+{
+    const QPixmap checkmark(QStringLiteral(":/icons/check.svg"));
+    if (checkmark.isNull())
+        return QStringLiteral("could not load :/icons/check.svg as a pixmap");
+
+    const QRegularExpression checkedImage(QStringLiteral(
+        R"(QCheckBox::indicator:checked\s*\{(?:[^{};]*;)*\s*image\s*:\s*url\(\s*:/icons/check\.svg\s*\)\s*;)"));
+    for (const auto &theme : ThemeManager::instance().availableThemes()) {
+        if (!checkedImage.match(theme.stylesheet).hasMatch())
+            return QStringLiteral("%1 is missing the checked indicator image rule").arg(theme.name);
+
+        QCheckBox box;
+        box.setStyleSheet(theme.stylesheet);
+        box.ensurePolished();
+        box.adjustSize();
+
+        QStyleOptionButton option;
+        option.initFrom(&box);
+        const QRect interior = box.style()->subElementRect(QStyle::SE_CheckBoxIndicator, &option, &box)
+                                   .adjusted(2, 2, -2, -2);
+        if (interior.isEmpty() || !box.rect().contains(interior))
+            return QStringLiteral("%1 has an invalid indicator area").arg(theme.name);
+
+        const QImage unchecked = box.grab(interior).toImage();
+        box.setChecked(true);
+        const QImage checked = box.grab(interior).toImage();
+        if (unchecked.isNull() || checked.isNull() || unchecked == checked)
+            return QStringLiteral("%1 does not draw distinct checked and unchecked indicators").arg(theme.name);
+
+        // Sample inside the border and allow for antialiasing at fractional scale factors.
+        bool hasWhite = false;
+        for (int y = 0; y < checked.height() && !hasWhite; ++y) {
+            for (int x = 0; x < checked.width(); ++x) {
+                const QColor pixel = checked.pixelColor(x, y);
+                if (pixel.alpha() == 255 && pixel.red() >= 245 && pixel.green() >= 245 && pixel.blue() >= 245) {
+                    hasWhite = true;
+                    break;
+                }
+            }
+        }
+        if (!hasWhite)
+            return QStringLiteral("%1 checked indicator has no white checkmark pixels").arg(theme.name);
+    }
+    return {};
+}
+
 } // namespace
 
 int runUiUxSelftest()
@@ -415,8 +752,10 @@ int runUiUxSelftest()
     check(4, "timeline zoom controls, selection summary and bidirectional zoom", checkTimeline());
     check(5, "monospaced player timecode and Space tooltip", checkVideoPlayer());
 
-    if (canCreateOpenGlContext()) {
-        const QString failure = checkMainWindow();
+    const bool hasGl = canCreateOpenGlContext();
+    QString guideFailure = QStringLiteral("could not initialize isolated MainWindow");
+    if (hasGl) {
+        const QString failure = checkWindowGates(guideFailure);
         if (!failure.isEmpty())
             qCritical().noquote() << "[ui-ux] G6" << failure;
         check(6, "shared edit actions, Undo menu tooltip and default workspace layouts", failure.isEmpty());
@@ -424,6 +763,28 @@ int runUiUxSelftest()
         ++skipped;
         qInfo() << "[ui-ux] SKIP G6 no usable OpenGL context for MainWindow";
     }
+
+    const QString failure = checkCheckboxIndicators();
+    if (!failure.isEmpty())
+        qCritical().noquote() << "[ui-ux] G7" << failure;
+    check(7, "white checkmark renders on checked checkboxes in all four themes", failure.isEmpty());
+
+    const QString pageFailure = checkFeatureGuidePages();
+    if (!pageFailure.isEmpty())
+        guideFailure = pageFailure;
+    if (!hasGl && pageFailure.isEmpty()) {
+        ++skipped;
+        qInfo() << "[ui-ux] SKIP G8 guide pages passed, no OpenGL context for MainWindow";
+    } else {
+        if (!guideFailure.isEmpty())
+            qCritical().noquote() << "[ui-ux] G8" << guideFailure;
+        check(8, "feature guide pages, tool and workspace guides, preferences and rich tips", guideFailure.isEmpty());
+    }
+
+    const QString badgeFailure = checkTimelineVisualBadgesAndWaveform();
+    if (!badgeFailure.isEmpty())
+        qCritical().noquote() << "[ui-ux] G9" << badgeFailure;
+    check(9, "timeline badges, transitions and trimmed waveform", badgeFailure.isEmpty());
 
     qInfo().noquote() << QStringLiteral("[ui-ux] summary: %1 PASS, %2 FAIL, %3 SKIP")
                             .arg(passed).arg(failed).arg(skipped);

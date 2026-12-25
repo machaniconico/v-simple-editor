@@ -228,6 +228,8 @@ add_executable(${PROJECT_NAME} ${APP_EXECUTABLE_TYPE}
     src/ContextMenuOrder.cpp
     src/VideoPlayer.cpp
     src/Timeline.cpp
+    src/TimelineClipBadges.h
+    src/TimelineClipBadges.cpp
     src/Timecode.cpp
     src/Timecode.h
     src/SnapEngine.cpp
@@ -1120,6 +1122,8 @@ add_executable(${PROJECT_NAME} ${APP_EXECUTABLE_TYPE}
     src/LumetriScopes.cpp
     src/SplashScreen.h
     src/WelcomeWidget.h
+    src/FeatureGuideDialog.h
+    src/FeatureGuideDialog.cpp
     src/HDRSettingsDialog.h
     src/HDRSettingsDialog.cpp
     src/HDRTransfer.h

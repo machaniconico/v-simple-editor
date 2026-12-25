@@ -976,7 +976,7 @@ const ArgvSelftestEntry kArgvSelftests[] = {
     { "workspace",         "VEDITOR_WORKSPACE_SELFTEST",          runWorkspaceSelftest,          false,
       "WorkspaceManager: named layout CRUD + base64 blob JSON round-trip" },
     { "ui-ux",             "VEDITOR_UI_UX_SELFTEST",              runUiUxSelftest,               true,
-      "UI/UX: dock panels, timeline zoom, player controls and workspace switching (6 gates)" },
+      "UI/UX: dock panels, timeline zoom, player controls, workspace switching, checkbox checkmarks, beginner guides and timeline badges/waveform (9 gates)" },
     { "text-based-edit",   "VEDITOR_TEXT_BASED_EDIT_SELFTEST",    runTextBasedEditSelftest,      false,
       "TextBasedEdit: transcript search + deletion range merge + kept complement" },
     { "text3d-export", "VEDITOR_TEXT3D_EXPORT_SELFTEST", runText3dExportSelftest, true,

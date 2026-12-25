@@ -4,6 +4,7 @@
 #include "libavcore/FrameGrab.h"
 #include "RenderInPlace.h"
 #include "MainWindow.h"
+#include "FeatureGuideDialog.h"
 #include "AafExchange.h"
 #include "AeProTools.h"
 #include "ClipRoles.h"
@@ -61,6 +62,7 @@ double exporter_loudnessGainDb();
 #include "PasteAttributesDialog.h"
 #include <QDockWidget>
 #include <QScopedValueRollback>
+#include <QScopeGuard>
 #include <QVariant>
 #include "AiChatDock.h"
 #include "mcp/McpConnectionInfoDialog.h"
@@ -7683,7 +7685,7 @@ void MainWindow::setupMenuBar()
             this, &MainWindow::onSourceOverwriteRequested);
 
     m_sequenceListDock = new SequenceListDock(m_timeline, this);
-    addDockWidget(Qt::RightDockWidgetArea, m_sequenceListDock);
+    addDockWidget(Qt::LeftDockWidgetArea, m_sequenceListDock);
     m_sequenceListDock->hide();
     auto *sequenceListAction = viewMenu->addAction(QStringLiteral("シーケンス一覧"));
     sequenceListAction->setCheckable(true);
@@ -7695,7 +7697,7 @@ void MainWindow::setupMenuBar()
     // display-local 経路だけで行い、Timeline / renderFrameAt は変更しない。
     m_stillGalleryDock = new StillGalleryDock(this);
     m_stillGalleryDock->setStore(&m_stillStore);
-    addDockWidget(Qt::RightDockWidgetArea, m_stillGalleryDock);
+    addDockWidget(Qt::LeftDockWidgetArea, m_stillGalleryDock);
     m_stillGalleryDock->setVisible(false);
     connect(m_stillGalleryDock, &StillGalleryDock::stillSelected,
             this, [this](const QString &id, const QImage &image) {
@@ -8460,11 +8462,16 @@ void MainWindow::setupMenuBar()
     // US-EFC-1: Effect Controls panel — per-clip effect parameter panel.
     m_effectControlsPanel = new effectctrl::EffectControlsPanel(this);
     m_effectControlsPanel->setVisible(false);
-    addDockWidget(Qt::RightDockWidgetArea, m_effectControlsPanel);
+    addDockWidget(Qt::LeftDockWidgetArea, m_effectControlsPanel);
     m_effectControlsPanel->close();
 
     m_effectControlsPanel->setTimeline(m_timeline);
     m_effectControlsPanel->setMainWindow(this);
+    connect(m_timeline, &Timeline::clipEffectsBadgeClicked, this, [this](int) {
+        m_effectControlsPanel->refreshFromCurrentClip();
+        m_effectControlsPanel->show();
+        m_effectControlsPanel->raise();
+    });
     // Keep this action on the dock so rebuilding effect rows does not remove it.
     auto *effectMaskAction = new QAction(QStringLiteral("このエフェクトにマスクを設定…"), m_effectControlsPanel);
     m_effectControlsPanel->addAction(effectMaskAction);
@@ -8558,7 +8565,7 @@ void MainWindow::setupMenuBar()
 
     m_effectLibraryPanel = new EffectLibraryPanel(this);
     m_effectLibraryPanel->setVisible(false);
-    addDockWidget(Qt::RightDockWidgetArea, m_effectLibraryPanel);
+    addDockWidget(Qt::LeftDockWidgetArea, m_effectLibraryPanel);
     connect(m_effectLibraryPanel, &EffectLibraryPanel::applyRequested,
             this, [this](const QString &entryId) {
         applyEffectLibraryEntry(entryId);
@@ -8606,7 +8613,7 @@ void MainWindow::setupMenuBar()
     m_vfxControlsDock = new QDockWidget(QStringLiteral("VFX コントロール"), this);
     m_vfxControlsDock->setObjectName(QStringLiteral("VfxControlsDock"));
     m_vfxControlsDock->setWidget(m_vfxControlsPanel);
-    addDockWidget(Qt::RightDockWidgetArea, m_vfxControlsDock);
+    addDockWidget(Qt::LeftDockWidgetArea, m_vfxControlsDock);
     m_vfxControlsDock->setVisible(false);
 
     connect(m_vfxControlsPanel, &VfxControlsPanel::glowChanged,
@@ -9508,6 +9515,28 @@ void MainWindow::setupMenuBar()
     m_menuHelpEntries.append({aboutAction,
         QStringLiteral("このアプリのバージョンや情報を表示します。")});
 
+    // 既存のお気に入り ID を保つため、登録時は末尾に追加し、登録後に表示位置を調整する。
+    m_showToolGuidesAction = viewMenu->addAction("ツール切替ガイドを表示");
+    m_showToolGuidesAction->setCheckable(true);
+    m_showToolGuidesAction->setChecked(
+        QSettings("VSimpleEditor", "Preferences").value("showToolGuides", true).toBool());
+    m_menuHelpEntries.append({m_showToolGuidesAction,
+        QStringLiteral("テキストツールやワークスペースに切り替えたとき、右下に使い方を表示します。")});
+    m_toolGuidePopup = new ToolGuidePopup(this);
+    connect(m_toolGuidePopup, &ToolGuidePopup::disableRequested, this, [this] {
+        m_showToolGuidesAction->setChecked(false);
+    });
+    connect(m_showToolGuidesAction, &QAction::toggled, this, [this](bool enabled) {
+        QSettings("VSimpleEditor", "Preferences").setValue("showToolGuides", enabled);
+        if (!enabled)
+            m_toolGuidePopup->hide();
+    });
+
+    auto *featureGuideAction = helpMenu->addAction("機能ガイド / クイックスタート...");
+    connect(featureGuideAction, &QAction::triggered, this, &MainWindow::showFeatureGuide);
+    m_menuHelpEntries.append({featureGuideAction,
+        QStringLiteral("動画編集の基本手順と、ツール・パネル・ワークスペースの使い方を確認します。")});
+
     // 全メニュー（サブメニュー含む）でツールチップを有効化。これをしないと
     // Qt のメニューはマウスを当てても説明（ツールチップ）を出さない。
     const QList<QMenu *> allMenus = menuBar()->findChildren<QMenu *>();
@@ -9634,6 +9663,9 @@ void MainWindow::setupMenuBar()
         }
     }
 
+    viewMenu->insertAction(menuHintsAction, m_showToolGuidesAction);
+    helpMenu->insertAction(resourceGuideAction, featureGuideAction);
+
     // Populate the お気に入り menu's dynamic part from the persisted list.
     rebuildFavoritesMenu();
 }
@@ -9747,49 +9779,55 @@ void MainWindow::setupToolBar()
 
     auto icon = [](const QString &name) { return QIcon(":/icons/" + name + ".svg"); };
 
+    // メニューと共有する QAction の説明は変えず、eventFilter でボタン専用の説明を表示する。
+    auto setButtonTip = [toolbar](QAction *action, const QString &title,
+                                  const QString &description, const QString &hint) {
+        if (auto *button = toolbar->widgetForAction(action))
+            button->setProperty("toolbarShortTip", formatRichToolTip(title, description, hint));
+    };
     auto addBtn = [&](const QString &iconName, const QString &label,
-                      const QString &tooltip, auto slot) {
+                      const QString &description, const QString &hint, auto slot) {
         auto *action = toolbar->addAction(icon(iconName), label, this, slot);
-        action->setToolTip(tooltip);
+        setButtonTip(action, label, description, hint);
         return action;
     };
 
-    // メニューの文言・ショートカット・有効状態を保ち、編集ボタンはアイコンに絞る。
-    auto addEditAction = [&](QAction *action, const QString &iconName, const QString &tip) {
+    auto addEditAction = [&](QAction *action, const QString &iconName) {
         action->setIcon(icon(iconName));
         action->setPriority(QAction::LowPriority);
         toolbar->addAction(action);
-        // QAction の説明は編集メニュー用。短い説明はボタンに保持する。
-        if (auto *button = qobject_cast<QToolButton *>(toolbar->widgetForAction(action)))
-            button->setProperty("toolbarShortTip", tip);
+        for (const auto &entry : m_menuHelpEntries) {
+            if (entry.first == action) {
+                setButtonTip(action, action->iconText(), entry.second, action->shortcut().toString());
+                break;
+            }
+        }
     };
 
     // 1280px 幅でも切替バーの領域を確保する。
-    addBtn("new", "新規", "新規プロジェクト (Ctrl+N)", &MainWindow::newProject)->setPriority(QAction::LowPriority);
-    addBtn("open", "開く", "ファイルを開く (Ctrl+O)", &MainWindow::openFile)->setPriority(QAction::LowPriority);
-    addBtn("save", "保存", "プロジェクトを保存 (Ctrl+S)", &MainWindow::saveProject)->setPriority(QAction::LowPriority);
+    addBtn("new", "新規", "新しいプロジェクトを作成します。", "Ctrl+N", &MainWindow::newProject)->setPriority(QAction::LowPriority);
+    addBtn("open", "開く", "動画ファイルを読み込みます。", "Ctrl+O", &MainWindow::openFile)->setPriority(QAction::LowPriority);
+    addBtn("save", "保存", "編集中のプロジェクトを保存します。", "Ctrl+S", &MainWindow::saveProject)->setPriority(QAction::LowPriority);
     toolbar->addSeparator();
-    addEditAction(m_undoAction, "undo", "元に戻す (Ctrl+Z)");
-    addEditAction(m_redoAction, "redo", "やり直し (Ctrl+Shift+Z)");
+    addEditAction(m_undoAction, "undo");
+    addEditAction(m_redoAction, "redo");
     toolbar->addSeparator();
-    addBtn("split", "分割", "再生ヘッドで分割 (S)", &MainWindow::splitClip);
-    addEditAction(m_deleteAction, "delete", "クリップ削除 (Del)");
-    addEditAction(m_copyAction, "copy", "クリップをコピー (Ctrl+C)");
-    addEditAction(m_pasteAction, "paste", "クリップを貼り付け (Ctrl+V)");
+    addBtn("split", "分割", "再生ヘッドの位置でクリップを切り分けます。", "S", &MainWindow::splitClip);
+    addEditAction(m_deleteAction, "delete");
+    addEditAction(m_copyAction, "copy");
+    addEditAction(m_pasteAction, "paste");
     toolbar->addSeparator();
-    // Text tool: toolbar button toggles Adobe-style text-tool mode instead
-    // of opening the modal dialog directly. The legacy dialog is still
-    // reachable via 挿入 → テキスト / テロップ追加 for users who prefer it.
     m_textToolAction = toolbar->addAction(icon("text"), "テキスト");
-    m_textToolAction->setToolTip("テキストツール (T) — ドラッグでテキスト枠を指定");
+    const auto textGuide = ToolGuide::textTool();
+    setButtonTip(m_textToolAction, textGuide.title, textGuide.description, textGuide.hint);
     m_textToolAction->setCheckable(true);
     connect(m_textToolAction, &QAction::toggled, this, &MainWindow::onTextToolToggled);
-    addBtn("color", "色補正", "色補正 (Ctrl+G)", &MainWindow::colorCorrection);
-    addBtn("effects", "効果", "ビデオエフェクト (Ctrl+Shift+F)", &MainWindow::videoEffects);
-    addBtn("marker", "マーカー", "マーカー追加 (Ctrl+M)", &MainWindow::addMarker);
+    addBtn("color", "色補正", "映像の明るさや色合いを調整します。", "Ctrl+G", &MainWindow::colorCorrection);
+    addBtn("effects", "効果", "ぼかしやモザイクなどを追加します。", "Ctrl+Shift+F", &MainWindow::videoEffects);
+    addBtn("marker", "マーカー", "再生位置に名前付きの目印を付けます。", "Ctrl+M", &MainWindow::addMarker);
     toolbar->addSeparator();
-    addBtn("export", "出力", "動画をエクスポート (Ctrl+E)", &MainWindow::exportVideo);
-    addBtn("record", "録画", "画面録画を開始", &MainWindow::startScreenRecording);
+    addBtn("export", "出力", "編集結果を動画ファイルに書き出します。", "Ctrl+E", &MainWindow::exportVideo);
+    addBtn("record", "録画", "パソコンの画面を録画します。", "停止は「ツール」メニューから。", &MainWindow::startScreenRecording);
 
     auto *spacer = new QWidget(toolbar);
     spacer->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
@@ -14096,6 +14134,8 @@ void MainWindow::setupToolPropertyPanel()
 
 void MainWindow::onTextToolToggled(bool checked)
 {
+    if (checked && m_showToolGuidesAction->isChecked())
+        m_toolGuidePopup->showGuide(ToolGuide::textTool());
     m_textToolActive = checked;
     if (m_player)
         m_player->setTextToolActive(checked);
@@ -19125,6 +19165,12 @@ void MainWindow::precomposeSelected()
     }
 }
 
+void MainWindow::showFeatureGuide()
+{
+    FeatureGuideDialog dialog(this);
+    dialog.exec();
+}
+
 void MainWindow::showResourceGuide()
 {
     ResourceGuideDialog dialog(this);
@@ -22268,6 +22314,9 @@ void MainWindow::rebuildWorkspaceMenu()
             if (auto *button = qobject_cast<QToolButton *>(m_workspaceBar->widgetForAction(act))) {
                 button->setFocusPolicy(Qt::StrongFocus);
                 button->setAccessibleName(name);
+                const auto guide = ToolGuide::workspace(name);
+                button->setProperty("toolbarShortTip",
+                    formatRichToolTip(guide.title, guide.description, guide.hint));
             }
         }
         connect(act, &QAction::triggered, this, [this, name]() { switchWorkspace(name); });
@@ -22324,6 +22373,8 @@ void MainWindow::switchWorkspace(const QString &name)
     else
         applyDefaultWorkspacePreset(name);
     m_workspaces.setCurrent(name);
+    if (!property("suppressToolGuideOnce").toBool() && m_showToolGuidesAction->isChecked())
+        m_toolGuidePopup->showGuide(ToolGuide::workspace(name));
     // 切替だけならボタンを再生成せず、キーボードフォーカスを維持する。
     if (m_workspaceActionGroup) {
         for (auto *action : m_workspaceActionGroup->actions()) {
@@ -22339,15 +22390,20 @@ void MainWindow::switchWorkspace(const QString &name)
 
 void MainWindow::applyDefaultWorkspacePreset(const QString &name)
 {
-    QList<QDockWidget *> tabs;
-    if (name == QStringLiteral("カラー")) {
-        tabs = {m_colorGradingPanel, findChild<QDockWidget *>(QStringLiteral("LumetriScopesDock")),
-                m_stillGalleryDock};
-    } else if (name == QStringLiteral("オーディオ")) {
-        tabs = {m_audioBusPanel, m_loudnessDock, m_spectrumAnalyzerDock};
+    QList<QDockWidget *> leftTabs;
+    QList<QDockWidget *> rightTabs;
+    QDockWidget *bottomDock = nullptr;
+    if (name == QStringLiteral("編集")) {
+        leftTabs = {m_mediaPoolDock, m_effectLibraryPanel, m_effectControlsPanel};
     } else if (name == QStringLiteral("エフェクト")) {
-        tabs = {m_effectControlsPanel, m_effectLibraryPanel};
-    } else if (name != QStringLiteral("編集")) {
+        leftTabs = {m_effectControlsPanel, m_effectLibraryPanel, m_mediaPoolDock};
+    } else if (name == QStringLiteral("カラー")) {
+        leftTabs = {m_stillGalleryDock};
+        rightTabs = {m_colorGradingPanel, findChild<QDockWidget *>(QStringLiteral("LumetriScopesDock"))};
+    } else if (name == QStringLiteral("オーディオ")) {
+        rightTabs = {m_audioBusPanel, m_loudnessDock, m_spectrumAnalyzerDock};
+        bottomDock = m_audioMixerDock;
+    } else {
         return;
     }
 
@@ -22363,23 +22419,24 @@ void MainWindow::applyDefaultWorkspacePreset(const QString &name)
         addDockWidget(area, dock);
         dock->show();
     };
-    if (name == QStringLiteral("編集"))
-        showDock(Qt::LeftDockWidgetArea, m_mediaPoolDock);
-    if (name == QStringLiteral("オーディオ"))
-        showDock(Qt::BottomDockWidgetArea, m_audioMixerDock);
-
-    QDockWidget *first = nullptr;
-    for (auto *dock : tabs) {
-        if (!dock)
-            continue;
-        showDock(Qt::RightDockWidgetArea, dock);
+    auto showTabs = [this, &showDock](Qt::DockWidgetArea area, const QList<QDockWidget *> &tabs) {
+        QDockWidget *first = nullptr;
+        for (auto *dock : tabs) {
+            if (!dock)
+                continue;
+            showDock(area, dock);
+            if (first)
+                tabifyDockWidget(first, dock);
+            else
+                first = dock;
+        }
         if (first)
-            tabifyDockWidget(first, dock);
-        else
-            first = dock;
-    }
-    if (first)
-        first->raise();
+            first->raise();
+    };
+
+    showDock(Qt::BottomDockWidgetArea, bottomDock);
+    showTabs(Qt::LeftDockWidgetArea, leftTabs);
+    showTabs(Qt::RightDockWidgetArea, rightTabs);
 }
 
 void MainWindow::deleteWorkspace()
@@ -22432,9 +22489,22 @@ void MainWindow::loadWorkspacesFromSettings()
     const QString last = m_workspaces.currentName();
     if (!last.isEmpty()) {
         const workspace::Workspace *w = m_workspaces.get(last);
-        if (w && (!w->windowState.isEmpty() || !w->geometry.isEmpty()))
+        if (w && (!w->windowState.isEmpty() || !w->geometry.isEmpty())) {
+            const QVariant previous = property("suppressToolGuideOnce");
+            setProperty("suppressToolGuideOnce", true);
+            const auto restoreGuide = qScopeGuard([this, previous] {
+                setProperty("suppressToolGuideOnce", previous);
+            });
             switchWorkspace(last);
+        }
     }
+}
+
+void MainWindow::resizeEvent(QResizeEvent *event)
+{
+    QMainWindow::resizeEvent(event);
+    if (m_toolGuidePopup && !m_toolGuidePopup->isHidden())
+        m_toolGuidePopup->reposition();
 }
 
 void MainWindow::dragEnterEvent(QDragEnterEvent *event)

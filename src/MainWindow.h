@@ -262,6 +262,8 @@ enum class FavoritableActionRisk {
     Quit
 };
 
+class ToolGuidePopup;
+
 class MainWindow : public QMainWindow
 {
     Q_OBJECT
@@ -475,6 +477,7 @@ private slots:
     void applyWarpEffect();
     void editExpressions();
     void precomposeSelected();
+    void showFeatureGuide();
     void showResourceGuide();
     void stabilizeVideo();
     void openDeflicker();
@@ -773,6 +776,7 @@ protected:
     bool eventFilter(QObject *watched, QEvent *event) override;
     void dragEnterEvent(QDragEnterEvent *event) override;
     void dropEvent(QDropEvent *event) override;
+    void resizeEvent(QResizeEvent *event) override;
     void closeEvent(QCloseEvent *event) override;
     void changeEvent(QEvent *event) override;
     void showEvent(QShowEvent *event) override;
@@ -1178,6 +1182,8 @@ private:
     QMenu *m_workspaceMenu = nullptr;
     QToolBar *m_workspaceBar = nullptr;
     bool m_showToolbarTooltips = true;
+    QAction *m_showToolGuidesAction = nullptr;
+    ToolGuidePopup *m_toolGuidePopup = nullptr;
     QActionGroup *m_workspaceActionGroup = nullptr;  // 切替アクションの排他グループ
 
     // MP-5: メディアプール (NLE のビン/素材管理)。m_mediaPool が SSOT モデル、

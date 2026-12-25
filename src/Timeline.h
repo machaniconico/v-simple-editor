@@ -737,6 +737,7 @@ public:
 
 signals:
     void clipClicked(int index);
+    void clipEffectsBadgeClicked(int clipIndex);
     void selectionChanged(int primaryIndex, bool additive);
     // Selected indices moved because a clip was inserted in front of them (the
     // selection stays on the same clips); no linked selection sync follows.
@@ -793,6 +794,10 @@ protected:
     void dropEvent(QDropEvent *event) override;
 
 private:
+    friend class Timeline;
+    bool event(QEvent *event) override;
+    bool hitsEffectPill(int index, const QPoint &pos) const;
+    QString transitionTipAt(int index, const QPoint &pos, bool &handle) const;
     // US-1505: every write of m_clips (other than setClips) goes through here; it
     // advances the owning Timeline's clip generation (Timeline::audioClipGeneration).
     QVector<ClipInfo> &mutableClips();
@@ -1717,6 +1722,7 @@ signals:
     // V3 sprint — track-aware overload. emitted alongside the int-only
     // signal so MainWindow can drop its playhead heuristic and resolve
     // the (sourceTrack, sourceClipIndex) directly.
+    void clipEffectsBadgeClicked(int clipIndex);
     void clipSelectedOnTrack(int trackIdx, int clipIdx);
     void effectDropped(int trackIdx, int clipIdx, const QString &entryId);
     void scrubPositionChanged(double seconds);
@@ -1814,6 +1820,12 @@ private:
     void captureExternalTrackState();
     // US-1505: see audioClipGeneration(); TimelineTrack advances it (noteClipsChanged).
     friend class TimelineTrack;
+    void requestWaveform(const ClipInfo &clip);
+    void generateNextWaveform();
+    QSet<QString> m_waveformPaths;
+    QStringList m_waveformQueue;
+    bool m_waveformBusy = false;
+
     void noteClipsChanged() { ++m_clipGeneration; }
     quint64 m_clipGeneration = 0;
     std::shared_ptr<const audiokf::ExprAudioEnv> m_exprAudioEnv;
