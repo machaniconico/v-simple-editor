@@ -17,17 +17,17 @@ src/CameraMotionDialog.cpp:219	makeSpinBox(1.0, 100000.0, 1.0, 60.0)
 src/CameraSolver.cpp:302-373	applySolvedPosesToCamera(Camera3D& camera
 src/GLPreview.cpp:1259	if (m_brushAnimation && !cameraBaked && !specialCompositeHoldsBrush)
 src/GLPreview.cpp:159	clipanim::layer3DAt(clip, clipLocalSeconds)
-src/GLPreview.cpp:2255	m_projectCameraFrame = tlrender::renderFrameAt(
-src/GLPreview.cpp:2998	!m_solvePointOverlay.isEmpty()
-src/MainWindow.cpp:13475	400% = max
-src/MainWindow.cpp:17137	MainWindow::createNullAtSolvePoint(int index)
-src/MainWindow.cpp:18031-18034	applied.poses.cbegin(), applied.poses.cend()
-src/MainWindow.cpp:18051-18059	3D カメラ解析を適用できませんでした
-src/MainWindow.cpp:9792	preview/text3dProxyThreshold
-src/MainWindow.cpp:10196	active.layer.zOrder = trackIdx;
-src/MainWindow.cpp:10197	active.layer.layer3D = clipanim::layer3DAt(
-src/MainWindow.cpp:10239	activeLayers[a].layer.zOrder < activeLayers[b].layer.zOrder
-src/MainWindow.cpp:10286-10293	if (!hasTrackMatteLayer)
+src/GLPreview.cpp:2267	m_projectCameraFrame = tlrender::renderFrameAt(
+src/GLPreview.cpp:3016	!m_solvePointOverlay.isEmpty()
+src/MainWindow.cpp:13738	400% = max
+src/MainWindow.cpp:17404	MainWindow::createNullAtSolvePoint(int index)
+src/MainWindow.cpp:18321-18324	applied.poses.cbegin(), applied.poses.cend()
+src/MainWindow.cpp:18342-18350	3D カメラ解析を適用できませんでした
+src/MainWindow.cpp:10043	preview/text3dProxyThreshold
+src/MainWindow.cpp:10447	active.layer.zOrder = trackIdx;
+src/MainWindow.cpp:10448	active.layer.layer3D = clipanim::layer3DAt(
+src/MainWindow.cpp:10490	activeLayers[a].layer.zOrder < activeLayers[b].layer.zOrder
+src/MainWindow.cpp:10537-10544	if (!hasTrackMatteLayer)
 src/PlanarTrackerDialog.cpp:920	m_cameraFovWarning->setText(
 src/ProjectFile.cpp:1725	clip.dynamicTimeOffsetSec != 0.0
 src/RenderInPlace.cpp:27-29	The brush (brushData, brush_progress) is drawn
@@ -41,18 +41,18 @@ src/Text3DExtrusionDialog.cpp:438-440	result->setTimeOffsetSec(timeOffset.toDoub
 src/Text3DLayer.cpp:382	kPreviewProxyLongEdge) / static_cast<double>(longDim)
 src/Text3DLayer.cpp:390	if (threshold <= 0 || !layer.extrudeEnabled())
 src/Text3DLayer.cpp:394	std::max(frameSize.width(), frameSize.height()) > threshold
-src/Timeline.cpp:2001	bool splitClipByConsumedSource(
-src/Timeline.cpp:2040	piece.timeRemapCurve = timeremap::TimeRemapCurve{};
-src/Timeline.cpp:2049	clip.timeRemapCurve.sliced(fromSec, toSec, mn)
-src/Timeline.cpp:2199-2202	secondHalf.timeRemapCurve = timeremap::TimeRemapCurve{};
-src/Timeline.cpp:2207	secondHalf.leadIn = Transition{};
-src/Timeline.cpp:2280	secondHalf.dynamicTimeOffsetSec += cutLocalSec;
-src/TimelineFrameRenderer.cpp:1921	bool timelineBrushWantsSpecialPath(
-src/TimelineFrameRenderer.cpp:2408-2411	hit.decodable = clipgeom::isNullObjectFilePath(
-src/TimelineFrameRenderer.cpp:3526	V1 base painted last
-src/VideoPlayer.cpp:4519	tlrender::EchoFrameProvider echoFrameProvider;
-src/VideoPlayer.cpp:4606	return VideoEffectProcessor::applyEffectStack(
+src/Timeline.cpp:2007	bool splitClipByConsumedSource(
+src/Timeline.cpp:2046	piece.timeRemapCurve = timeremap::TimeRemapCurve{};
+src/Timeline.cpp:2055	clip.timeRemapCurve.sliced(fromSec, toSec, mn)
+src/Timeline.cpp:2203-2206	secondHalf.timeRemapCurve = timeremap::TimeRemapCurve{};
+src/Timeline.cpp:2213	secondHalf.leadIn = Transition{};
+src/Timeline.cpp:2286	secondHalf.dynamicTimeOffsetSec += cutLocalSec;
+src/TimelineFrameRenderer.cpp:2366	bool timelineBrushWantsSpecialPath(
+src/TimelineFrameRenderer.cpp:2872-2875	hit.decodable = clipgeom::isNullObjectFilePath(
+src/TimelineFrameRenderer.cpp:4031	V1 base painted last
+src/VideoPlayer.cpp:4557	tlrender::EchoFrameProvider echoFrameProvider;
+src/VideoPlayer.cpp:4644	return VideoEffectProcessor::applyEffectStack(
 src/clipanim/ClipAnim.cpp:712	Layer3DTransform layer3DAt(
 src/clipanim/ClipAnim.cpp:739	clipLocalSeconds + clip.dynamicTimeOffsetSec
-src/mcp/McpEditorTools.cpp:3241-3251	windowGuard->prepareExportAudioMix(
-src/mcp/McpEditorTools.cpp:3251	RenderQueue::setIntermediateProjectFile(job, audioMixPath)
+src/mcp/McpEditorTools.cpp:4887-4897	windowGuard->prepareExportAudioMix(
+src/mcp/McpEditorTools.cpp:4897	RenderQueue::setIntermediateProjectFile(job, audioMixPath)
