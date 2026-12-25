@@ -28,5 +28,6 @@
         <file>icons/plugin.svg</file>
         <file>icons/spin-up.svg</file>
         <file>icons/spin-down.svg</file>
+        <file>icons/check.svg</file>
     </qresource>
 </RCC>

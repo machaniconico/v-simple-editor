@@ -228,6 +228,8 @@ add_executable(${PROJECT_NAME} ${APP_EXECUTABLE_TYPE}
     src/ContextMenuOrder.cpp
     src/VideoPlayer.cpp
     src/Timeline.cpp
+    src/TimelineClipBadges.h
+    src/TimelineClipBadges.cpp
     src/Timecode.cpp
     src/Timecode.h
     src/SnapEngine.cpp
@@ -632,6 +634,7 @@ add_executable(${PROJECT_NAME} ${APP_EXECUTABLE_TYPE}
     src/WorkspaceManager.h
     src/WorkspaceManager.cpp
     src/selftests/workspace_selftest.cpp
+    src/selftests/ui_ux_selftest.cpp
     # TB (テキストベース編集): 文字起こし駆動編集の純粋エンジン (Premiere/Descript 相当)。
     src/TextBasedEdit.h
     src/TextBasedEdit.cpp
@@ -1119,6 +1122,8 @@ add_executable(${PROJECT_NAME} ${APP_EXECUTABLE_TYPE}
     src/LumetriScopes.cpp
     src/SplashScreen.h
     src/WelcomeWidget.h
+    src/FeatureGuideDialog.h
+    src/FeatureGuideDialog.cpp
     src/HDRSettingsDialog.h
     src/HDRSettingsDialog.cpp
     src/HDRTransfer.h

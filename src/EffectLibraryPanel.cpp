@@ -19,6 +19,7 @@
 #include <QPainter>
 #include <QPushButton>
 #include <QScrollArea>
+#include <QSplitter>
 #include <QScrollBar>
 #include <QSignalBlocker>
 #include <QSizePolicy>
@@ -144,9 +145,8 @@ EffectLibraryPanel::EffectLibraryPanel(QWidget *parent)
     footageEmptyLayout->addWidget(m_openFootageFolder);
     rootLayout->addWidget(m_footageEmptyState);
 
-    auto *splitterLayout = new QVBoxLayout();
-    splitterLayout->setContentsMargins(0, 0, 0, 0);
-    splitterLayout->setSpacing(6);
+    auto *splitter = new QSplitter(Qt::Vertical, root);
+    splitter->setObjectName(QStringLiteral("EffectLibrarySplitter"));
 
     m_grid = new EffectGridWidget(root);
     m_grid->setObjectName(QStringLiteral("EffectLibraryGrid"));
@@ -160,7 +160,7 @@ EffectLibraryPanel::EffectLibraryPanel(QWidget *parent)
     m_grid->setContextMenuPolicy(Qt::CustomContextMenu);
     m_grid->setWordWrap(true);
     m_grid->setUniformItemSizes(true);
-    splitterLayout->addWidget(m_grid, 1);
+    splitter->addWidget(m_grid);
 
     m_inspectorScroll = new QScrollArea(root);
     m_inspectorScroll->setObjectName(QStringLiteral("EffectLibraryInspector"));
@@ -171,8 +171,11 @@ EffectLibraryPanel::EffectLibraryPanel(QWidget *parent)
     m_inspectorLayout->setContentsMargins(8, 8, 8, 8);
     m_inspectorLayout->setSpacing(6);
     m_inspectorScroll->setWidget(m_inspectorWidget);
-    splitterLayout->addWidget(m_inspectorScroll, 0);
-    rootLayout->addLayout(splitterLayout, 1);
+    splitter->addWidget(m_inspectorScroll);
+    splitter->setStretchFactor(0, 3);
+    splitter->setStretchFactor(1, 1);
+    splitter->setCollapsible(0, false);
+    rootLayout->addWidget(splitter, 1);
     setWidget(root);
 
     connect(m_search, &QLineEdit::textChanged, this,

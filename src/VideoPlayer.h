@@ -512,6 +512,7 @@ private:
     int sliderPositionForUs(int64_t positionUs) const;
     void handlePlaybackTick();
     void updatePlayButton();
+    void updateTimeLabel(int64_t displayUs, int64_t totalUs);
     // `overlaysAlreadyBaked` is used only by the nested-sequence SSOT path:
     // tlrender::renderFrameAt has already applied the parent timeline's text,
     // so composing m_textOverlays again would darken/double every caption.

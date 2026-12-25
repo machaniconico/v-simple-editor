@@ -491,6 +491,7 @@ QString ThemeManager::darkTheme()
             background-color: #252540;
         }
         QCheckBox::indicator:checked {
+            image: url(:/icons/check.svg);
             background-color: #e94560;
             border-color: #e94560;
         }
@@ -961,6 +962,7 @@ QString ThemeManager::lightTheme()
             background-color: #ffffff;
         }
         QCheckBox::indicator:checked {
+            image: url(:/icons/check.svg);
             background-color: #e94560;
             border-color: #e94560;
         }
@@ -1433,6 +1435,7 @@ QString ThemeManager::midnightTheme()
             background-color: #181830;
         }
         QCheckBox::indicator:checked {
+            image: url(:/icons/check.svg);
             background-color: #6366f1;
             border-color: #6366f1;
         }
@@ -1906,6 +1909,7 @@ QString ThemeManager::oceanTheme()
             background-color: #162a35;
         }
         QCheckBox::indicator:checked {
+            image: url(:/icons/check.svg);
             background-color: #06b6d4;
             border-color: #06b6d4;
         }

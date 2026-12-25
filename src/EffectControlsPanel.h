@@ -19,6 +19,7 @@ class QDoubleSpinBox;
 class QPushButton;
 class QSlider;
 class QSpinBox;
+class QToolButton;
 
 namespace effectctrl {
 class EffectRowWidget;
@@ -59,8 +60,10 @@ private slots:
     void onMotionKeyframeToggled(const QString &propPath, bool now);
 
 private:
-    void buildEmptyState(const QString &message = QStringLiteral("No clip selected"));
-    void buildEffectGroups(const QVector<VideoEffect> &effects);
+    void refreshClip(bool selectionChanged);
+    void buildEmptyState();
+    void setEffectsExpanded(bool expanded);
+    void buildEffectGroups(const QVector<VideoEffect> &effects, bool keepExpansion = true);
     void clearContent();
     void rebuildRowToolbars();
     void setPlayheadOnVisibleNavBars(double seconds);
@@ -84,6 +87,7 @@ private:
     ClipKey m_currentClipKey;
     QVector<VideoEffect> m_effects;
     MotionSectionWidget *m_motionWidget = nullptr;
+    QToolButton *m_layerStyleToggle = nullptr;
     QGroupBox *m_layerStyleGroup = nullptr;
     QCheckBox *m_shadowEnable = nullptr;
     QPushButton *m_shadowColorButton = nullptr;
@@ -99,6 +103,8 @@ private:
     QColor m_strokeColor = QColor(Qt::white);
     bool m_blockLayerStyleUi = false;
 
+    QLabel *m_clipHeader = nullptr;
+    QWidget *m_expansionControls = nullptr;
     QLabel *m_emptyStateLabel = nullptr;
     QScrollArea *m_scrollArea = nullptr;
     QWidget *m_scrollContent = nullptr;
@@ -106,6 +112,7 @@ private:
 
     EffectControlsPanelToolbar *m_panelToolbar = nullptr;
     QVector<QGroupBox *> m_effectGroupBoxes;
+    QVector<QToolButton *> m_effectToggles;
     QVector<EffectControlsRowToolbar *> m_rowToolbars;
     QVector<EffectRowWidget *> m_effectRowWidgets;
 };

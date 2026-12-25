@@ -404,6 +404,7 @@ int runTrimOpsSelftest();
 int runTwitchSelftest();
 int runUnsavedPromptSelftest();
 int runVersionedSaveSelftest();
+int runUiUxSelftest();
 int runVfxFootageSelftest();
 int runVfxGeneratorsSelftest();
 int runVfxSelftest();
@@ -974,6 +975,8 @@ const ArgvSelftestEntry kArgvSelftests[] = {
       "Timecode burn-in: disabled no-op, six positions, drop-frame, JSON and HH:MM:SS (9 gates)" },
     { "workspace",         "VEDITOR_WORKSPACE_SELFTEST",          runWorkspaceSelftest,          false,
       "WorkspaceManager: named layout CRUD + base64 blob JSON round-trip" },
+    { "ui-ux",             "VEDITOR_UI_UX_SELFTEST",              runUiUxSelftest,               true,
+      "UI/UX: dock panels, timeline zoom, player controls, workspace switching, checkbox checkmarks, beginner guides and timeline badges/waveform (9 gates)" },
     { "text-based-edit",   "VEDITOR_TEXT_BASED_EDIT_SELFTEST",    runTextBasedEditSelftest,      false,
       "TextBasedEdit: transcript search + deletion range merge + kept complement" },
     { "text3d-export", "VEDITOR_TEXT3D_EXPORT_SELFTEST", runText3dExportSelftest, true,

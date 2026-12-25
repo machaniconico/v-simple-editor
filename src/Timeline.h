@@ -5,6 +5,7 @@
 #include "ThumbnailCache.h"
 #include <QScrollArea>
 #include <QLabel>
+#include <QSlider>
 #include <QHBoxLayout>
 #include <QVBoxLayout>
 #include <QMouseEvent>
@@ -736,6 +737,7 @@ public:
 
 signals:
     void clipClicked(int index);
+    void clipEffectsBadgeClicked(int clipIndex);
     void selectionChanged(int primaryIndex, bool additive);
     // Selected indices moved because a clip was inserted in front of them (the
     // selection stays on the same clips); no linked selection sync follows.
@@ -792,6 +794,10 @@ protected:
     void dropEvent(QDropEvent *event) override;
 
 private:
+    friend class Timeline;
+    bool event(QEvent *event) override;
+    bool hitsEffectPill(int index, const QPoint &pos) const;
+    QString transitionTipAt(int index, const QPoint &pos, bool &handle) const;
     // US-1505: every write of m_clips (other than setClips) goes through here; it
     // advances the owning Timeline's clip generation (Timeline::audioClipGeneration).
     QVector<ClipInfo> &mutableClips();
@@ -1712,9 +1718,11 @@ signals:
     void mediaImported();
     void renderInPlaceRequested(int trackIndex, int clipIndex);
     void clipSelected(int index);
+    void clipboardChanged();
     // V3 sprint — track-aware overload. emitted alongside the int-only
     // signal so MainWindow can drop its playhead heuristic and resolve
     // the (sourceTrack, sourceClipIndex) directly.
+    void clipEffectsBadgeClicked(int clipIndex);
     void clipSelectedOnTrack(int trackIdx, int clipIdx);
     void effectDropped(int trackIdx, int clipIdx, const QString &entryId);
     void scrubPositionChanged(double seconds);
@@ -1812,6 +1820,12 @@ private:
     void captureExternalTrackState();
     // US-1505: see audioClipGeneration(); TimelineTrack advances it (noteClipsChanged).
     friend class TimelineTrack;
+    void requestWaveform(const ClipInfo &clip);
+    void generateNextWaveform();
+    QSet<QString> m_waveformPaths;
+    QStringList m_waveformQueue;
+    bool m_waveformBusy = false;
+
     void noteClipsChanged() { ++m_clipGeneration; }
     quint64 m_clipGeneration = 0;
     std::shared_ptr<const audiokf::ExprAudioEnv> m_exprAudioEnv;
@@ -1827,6 +1841,7 @@ public:
 private:
     void syncPlayheadOverlay();
     void updateInfoLabel();
+    void updateSelectionSummary(const TimelineTrack *track, int clipIndex);
     void ensureSequenceFitsViewport();
     QWidget *createTrackHeader(TimelineTrack *track, const QString &name, bool isAudioRow);
     void syncTrackHeaderFlags(TimelineTrack *track);
@@ -2030,6 +2045,8 @@ private:
     bool m_textOverlayTimeEditActive = false;
     bool m_textOverlayTimeEditChanged = false;
     QLabel *m_infoLabel;
+    QLabel *m_selectionSummaryLabel = nullptr;
+    QSlider *m_zoomSlider = nullptr;
     double m_playheadPos = 0.0;
     // プロジェクト出力ジオメトリの複製 (SSOT は MainWindow::m_projectConfig)。
     // currentState() で undo スナップショットへ捕捉する。
