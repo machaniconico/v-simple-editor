@@ -256,6 +256,132 @@ QString checkLinkedEffectBadgeClicks()
     return {};
 }
 
+QString checkAudioFadeHandles()
+{
+    Timeline timeline;
+    auto &track = *timeline.audioTracks().first();
+    track.setRowHeight(72);
+    track.setPixelsPerSecond(80);
+    ClipInfo clip{};
+    clip.duration = 4.0;
+    track.setClips({clip});
+    timeline.saveUndoState(QStringLiteral("Audio fade fixture"));
+
+    QSignalSpy modified(&track, &TimelineTrack::modified);
+    QSignalSpy completed(&track, &TimelineTrack::interactionCompleted);
+    const auto sendMouse = [&](QEvent::Type type, const QPoint &pos, Qt::MouseButton button,
+                               Qt::MouseButtons buttons) {
+        QMouseEvent event(type, pos, track.mapToGlobal(pos), button, buttons, Qt::NoModifier);
+        QApplication::sendEvent(&track, &event);
+    };
+    const auto press = [&](const QPoint &pos) {
+        sendMouse(QEvent::MouseButtonPress, pos, Qt::LeftButton, Qt::LeftButton);
+    };
+    const auto move = [&](const QPoint &pos) {
+        sendMouse(QEvent::MouseMove, pos, Qt::NoButton, Qt::LeftButton);
+    };
+    const auto release = [&](const QPoint &pos) {
+        sendMouse(QEvent::MouseButtonRelease, pos, Qt::LeftButton, Qt::NoButton);
+    };
+    const auto current = [&]() -> const ClipInfo & { return track.clips().at(0); };
+    const auto committed = [&](int count, const QString &label) {
+        return modified.size() == count && completed.size() == count
+            && completed.last().first().toString() == label;
+    };
+    using T = TransitionType;
+    const QString fadeInLabel = QStringLiteral("Adjust audio fade in");
+    const QString fadeOutLabel = QStringLiteral("Adjust audio fade out");
+    const QPoint left(track.clipStartX(0), 6);
+    const QPoint right = left + QPoint(320, 0);
+    const QPoint fadeIn = left + QPoint(40, 0);
+    const QPoint fadeOut = right - QPoint(40, 0);
+
+    press(left + QPoint(6, 0));
+    move(fadeIn);
+    const bool liveFadeIn = current().leadIn.type == T::FadeIn && current().leadIn.duration > 0.0
+        && modified.isEmpty() && completed.isEmpty();
+    release(fadeIn);
+    if (!liveFadeIn || track.selectedClip() != 0 || !committed(1, fadeInLabel))
+        return QStringLiteral("audio fade-in handle did not select, preview and commit the fade");
+
+    const QPoint activeIn = left + QPoint(qRound(current().leadIn.duration * track.pixelsPerSecond()), 0);
+    press(activeIn);
+    move(left);
+    release(left);
+    if (current().leadIn.type != T::None || current().leadIn.duration != 0.0 || !committed(2, fadeInLabel))
+        return QStringLiteral("audio fade-in handle did not clear the fade at the clip edge");
+
+    press(right - QPoint(6, 0));
+    move(fadeOut);
+    release(fadeOut);
+    const double originalOut = current().trailOut.duration;
+    if (current().trailOut.type != T::FadeOut || originalOut <= 0.0 || !committed(3, fadeOutLabel))
+        return QStringLiteral("audio fade-out handle did not create and commit the fade");
+
+    const QPoint activeOut = right - QPoint(qRound(originalOut * track.pixelsPerSecond()), 0);
+    press(activeOut);
+    move(left - QPoint(80, 0));
+    const bool extendedOut = current().trailOut.duration > originalOut
+        && current().trailOut.duration <= current().effectiveDuration();
+    sendMouse(QEvent::MouseButtonPress, left, Qt::RightButton, Qt::LeftButton | Qt::RightButton);
+    const bool restoredOnPress = current().trailOut.type == T::FadeOut
+        && current().trailOut.duration == originalOut;
+    sendMouse(QEvent::MouseButtonRelease, left, Qt::RightButton, Qt::LeftButton);
+    release(left);
+    if (!extendedOut || !restoredOnPress || !committed(3, fadeOutLabel))
+        return QStringLiteral("right click did not roll back the live audio fade-out adjustment");
+
+    press(activeOut);
+    move(right);
+    const bool clearedOut = current().trailOut.type == T::None;
+    sendMouse(QEvent::MouseMove, right, Qt::NoButton, Qt::NoButton);
+    release(right);
+    if (!clearedOut || current().trailOut.type != T::FadeOut
+        || current().trailOut.duration != originalOut || !committed(3, fadeOutLabel))
+        return QStringLiteral("losing the left button did not roll back the live audio fade-out adjustment");
+
+    timeline.undo();
+    if (current().trailOut.type != T::None)
+        return QStringLiteral("undo did not remove the committed audio fade-out");
+    timeline.redo();
+    if (current().trailOut.type != T::FadeOut || current().trailOut.duration != originalOut)
+        return QStringLiteral("redo did not restore the committed audio fade-out");
+
+    track.setPixelsPerSecond(80);
+    press(left + QPoint(6, 0));
+    move(right + QPoint(80, 0));
+    const double available = current().effectiveDuration() - originalOut;
+    const bool clampedIn = current().leadIn.type == T::FadeIn
+        && qFuzzyCompare(current().leadIn.duration, available);
+    timeline.setTrackLocked(TrackKind::Audio, 0, true);
+    release(right);
+    if (!clampedIn || current().leadIn.type != T::None || !committed(3, fadeOutLabel))
+        return QStringLiteral("audio fade-in overlapped fade-out or failed to roll back on track lock");
+
+    timeline.setTrackLocked(TrackKind::Audio, 0, false);
+    clip.leadIn.type = T::CrossDissolve;
+    track.setClips({clip});
+    press(left + QPoint(6, 0));
+    move(fadeIn);
+    release(fadeIn);
+    if (current().leadIn.type != T::CrossDissolve || current().leadIn.duration != clip.leadIn.duration
+        || !committed(3, fadeOutLabel))
+        return QStringLiteral("audio fade handle replaced a cross dissolve");
+
+    clip.leadIn = {};
+    clip.trailOut = {T::CrossDissolve, 1.0};
+    track.setClips({clip});
+    const QPoint pastRight = right + QPoint(80, 0);
+    press(left + QPoint(6, 0));
+    move(pastRight);
+    release(pastRight);
+    if (current().leadIn.type != T::FadeIn || current().leadIn.duration != 3.0
+        || current().trailOut.type != T::CrossDissolve || current().trailOut.duration != 1.0
+        || !committed(4, fadeInLabel))
+        return QStringLiteral("audio fade-in did not clamp to 3.0s before the trailing cross dissolve");
+    return {};
+}
+
 QString checkTimelineVisualBadgesAndWaveform()
 {
     using T = TransitionType;
@@ -399,6 +525,9 @@ QString checkTimelineVisualBadgesAndWaveform()
             || !modified.isEmpty() || !completed.isEmpty())
             return QStringLiteral("B3: right click did not roll back the live volume adjustment");
     }
+
+    if (const QString fadeFailure = checkAudioFadeHandles(); !fadeFailure.isEmpty())
+        return fadeFailure;
 
     track.setClips({clip});
     for (double pps : {20., 5.}) {
@@ -1113,7 +1242,7 @@ int runUiUxSelftest()
     const QString badgeFailure = checkTimelineVisualBadgesAndWaveform();
     if (!badgeFailure.isEmpty())
         qCritical().noquote() << "[ui-ux] G9" << badgeFailure;
-    check(9, "timeline badges, transitions, waveform and clip volume", badgeFailure.isEmpty());
+    check(9, "timeline badges, transitions, waveform, clip volume and audio fades", badgeFailure.isEmpty());
 
     qInfo().noquote() << QStringLiteral("[ui-ux] summary: %1 PASS, %2 FAIL, %3 SKIP")
                             .arg(passed).arg(failed).arg(skipped);
