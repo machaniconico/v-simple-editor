@@ -289,7 +289,7 @@ QString checkEffectPillContextMenu()
     const QString openText = QStringLiteral("エフェクトコントロールを開く");
     QSignalSpy opened(&timeline, &Timeline::clipEffectsBadgeClicked);
     QSignalSpy refreshed(&timeline, &Timeline::clipSelectedOnTrack);
-    enum class PillAction { Toggle, Remove, Open };
+    enum class PillAction { Toggle, Remove, Open, Dismiss };
     const auto rightClickPill = [&](int effectIndex, PillAction requestedAction, bool locked,
                                     const std::function<void()> &beforeTrigger = {}) {
         const auto &effects = track->clips().first().effects;
@@ -322,7 +322,12 @@ QString checkEffectPillContextMenu()
                 failure = QStringLiteral("effect pill menu has incorrect lock state");
                 return;
             }
-            if (track->selectedClip() != 0 || timeline.activeVideoTrackIndex() != 0) {
+            if (requestedAction == PillAction::Dismiss) {
+                failure.clear();
+                return;
+            }
+            if (requestedAction != PillAction::Open
+                && (track->selectedClip() != 0 || timeline.activeVideoTrackIndex() != 0)) {
                 failure = QStringLiteral("effect pill menu did not select its clip");
                 return;
             }
@@ -419,11 +424,44 @@ QString checkEffectPillContextMenu()
     if (remaining.size() != 2 || remaining.at(0).type != sharpen.type || !remaining.at(0).enabled
         || remaining.at(1).type != mosaic.type || !remaining.at(1).enabled)
         return QStringLiteral("stale Sharpen delete action changed the remaining effects");
+
+    ClipInfo secondClip;
+    secondClip.duration = secondClip.outPoint = 2.0;
+    track->setClips({clip, secondClip});
+    track->setSelectedClip(0);
+    track->toggleClipSelection(1);
+    const auto selected = track->selectedClips();
+    QSignalSpy selectionChanged(track, &TimelineTrack::selectionChanged);
+    if (const QString failure = rightClickPill(0, PillAction::Dismiss, false); !failure.isEmpty())
+        return failure;
+    if (selected != QList<int>{0, 1} || track->selectedClips() != selected || !selectionChanged.isEmpty())
+        return QStringLiteral("right-clicking a selected effect pill changed the multi-selection");
+
+    timeline.addVideoTrack(false);
+    auto *otherTrack = timeline.videoTracks().at(1);
+    otherTrack->setClips({secondClip});
+    otherTrack->toggleClipSelection(0);
+    if (timeline.activeVideoTrackIndex() != 1 || track->selectedClips() != selected)
+        return QStringLiteral("expected V2 to be active with V1 clips 0 and 1 selected and clip 1 primary");
+
+    opened.clear();
+    if (const QString failure = rightClickPill(0, PillAction::Open, false); !failure.isEmpty())
+        return failure;
+    if (track->selectedClips() != QList<int>{1, 0} || otherTrack->selectedClips() != QList<int>{0})
+        return QStringLiteral("opening Effect Controls did not preserve the selection and make V1 clip 0 primary");
+    if (timeline.activeVideoTrackIndex() != 0 || opened.size() != 1 || opened.first().first().toInt() != 0)
+        return QStringLiteral("expected one Effect Controls request for V1 clip 0");
     return {};
 }
 
 QString checkAudioFadeHandles()
 {
+    const bool envelopeEditMode = TimelineTrack::envelopeEditMode();
+    const auto restoreEnvelopeMode = qScopeGuard([envelopeEditMode] {
+        TimelineTrack::setEnvelopeEditMode(envelopeEditMode);
+    });
+    TimelineTrack::setEnvelopeEditMode(false);
+
     Timeline timeline;
     auto &track = *timeline.audioTracks().first();
     track.setRowHeight(72);
@@ -545,6 +583,34 @@ QString checkAudioFadeHandles()
         || current().trailOut.type != T::CrossDissolve || current().trailOut.duration != 1.0
         || !committed(4, fadeInLabel))
         return QStringLiteral("audio fade-in did not clamp to 3.0s before the trailing cross dissolve");
+
+    clip.trailOut = {T::FadeOut, -1.0};
+    track.setClips({clip});
+    press(left + QPoint(6, 0));
+    move(pastRight);
+    release(pastRight);
+    if (current().leadIn.type != T::FadeIn || current().leadIn.duration != current().effectiveDuration()
+        || current().trailOut.duration != -1.0 || !committed(5, fadeInLabel))
+        return QStringLiteral("negative fade-out duration extended the available fade-in beyond the clip");
+
+    clip.trailOut = {};
+    clip.volumeEnvelope = {{0.0, audio::kMaxClipGain}, {clip.effectiveDuration(), audio::kMaxClipGain}};
+    track.setClips({clip});
+    track.clearClipSelection();
+    // Both positions are inside the fade handle and keyframe hit radii.
+    const QPoint keyframeHoverPositions[] = {left + QPoint(3, -3), right + QPoint(-3, -3)};
+    for (const auto &pos : keyframeHoverPositions) {
+        sendMouse(QEvent::MouseMove, pos, Qt::NoButton, Qt::NoButton);
+        if (track.cursor().shape() != Qt::SizeHorCursor)
+            return QStringLiteral("expected a fade cursor over the overlapping hit region with envelope editing off");
+    }
+    track.setSelectedClip(0);
+    TimelineTrack::setEnvelopeEditMode(true);
+    for (const auto &pos : keyframeHoverPositions) {
+        sendMouse(QEvent::MouseMove, pos, Qt::NoButton, Qt::NoButton);
+        if (track.cursor().shape() == Qt::SizeHorCursor)
+            return QStringLiteral("envelope keyframe hover showed a horizontal resize cursor");
+    }
     return {};
 }
 
@@ -1050,6 +1116,14 @@ QString checkWindowGates(QString &guideFailure)
     }
 
     {
+        // Restart with the versioned, empty color preset saved by the migration above.
+        MainWindow restartedWindow;
+        auto *grading = restartedWindow.findChild<ColorGradingPanel *>(QStringLiteral("ColorGradingPanel"));
+        if (!grading || grading->isHidden() || restartedWindow.dockWidgetArea(grading) != Qt::RightDockWidgetArea)
+            return QStringLiteral("restarting with the empty color preset did not show Color Grading");
+    }
+
+    {
         workspace::WorkspaceManager workspaces;
         workspaces.ensureDefaults();
         workspaces.addOrUpdate(colorPreset, rightDockState, QByteArray());
@@ -1134,6 +1208,9 @@ QString checkWindowGates(QString &guideFailure)
     auto *dock = restartedWindow.findChild<QDockWidget *>(dockName);
     if (!dock || restartedWindow.dockWidgetArea(dock) != Qt::RightDockWidgetArea)
         return QStringLiteral("editing workspace saved after migration was lost without closeEvent");
+    const auto *grading = restartedWindow.findChild<ColorGradingPanel *>(QStringLiteral("ColorGradingPanel"));
+    if (!grading || !grading->isHidden())
+        return QStringLiteral("restarting in the editing workspace opened Color Grading");
     return {};
 }
 

@@ -420,10 +420,34 @@ int paintedClipWidth(const ClipInfo &clip, double pps)
     return qMax(20, int(qMin(2000000.0, clip.effectiveDuration() * pps)));
 }
 
+std::optional<int> envelopeKeyframeAt(const TimelineTrack &track, int clipIndex, const QPoint &pos)
+{
+    if (!track.isAudioTrack() || clipIndex < 0 || clipIndex >= track.clipCount())
+        return std::nullopt;
+    const auto &clip = track.clips().at(clipIndex);
+    const double duration = clip.effectiveDuration();
+    if (duration <= 0.0)
+        return std::nullopt;
+    const int width = paintedClipWidth(clip, track.pixelsPerSecond());
+    const int localX = pos.x() - track.clipStartX(clipIndex);
+    if (localX < 0 || localX > width)
+        return std::nullopt;
+    for (int i = 0; i < clip.volumeEnvelope.size(); ++i) {
+        const auto &point = clip.volumeEnvelope.at(i);
+        const double dx = localX - qBound(0.0, point.time / duration, 1.0) * width;
+        const double dy = pos.y() - envelopeGainToY(point.gain, track.rowHeight());
+        if (dx * dx + dy * dy <= kEnvelopeHitRadiusPx * kEnvelopeHitRadiusPx)
+            return i;
+    }
+    return std::nullopt;
+}
+
 std::optional<bool> audioFadeHandleAt(const TimelineTrack &track, int clipIndex, const QPoint &pos)
 {
     if (!track.isAudioTrack() || track.isLocked() || clipIndex < 0
         || qAbs(pos.y() - kAudioFadeHandleY) > kAudioFadeHitRadius)
+        return std::nullopt;
+    if (g_envelopeEditMode && envelopeKeyframeAt(track, clipIndex, pos))
         return std::nullopt;
     const auto &clip = track.clips().at(clipIndex);
     const int width = paintedClipWidth(clip, track.pixelsPerSecond());
@@ -3340,6 +3364,14 @@ bool TimelineTrack::event(QEvent *event)
         auto *help = static_cast<QHelpEvent *>(event);
         const int index = clipAtX(help->pos().x());
         if (index >= 0 && m_dragMode == DragMode::None) {
+            const auto &clip = m_clips.at(index);
+            if (g_envelopeEditMode) {
+                if (const auto point = envelopeKeyframeAt(*this, index, help->pos())) {
+                    QToolTip::showText(help->globalPos(), QStringLiteral("音量キーフレーム: %1")
+                        .arg(formatVolumePercentDb(clip.volumeEnvelope.at(*point).gain)), this);
+                    return true;
+                }
+            }
             bool handle = false;
             QString tip;
             if (const auto edge = audioFadeHandleAt(*this, index, help->pos()))
@@ -3349,7 +3381,6 @@ bool TimelineTrack::event(QEvent *event)
             if (tip.isEmpty())
                 tip = clipVolumeHoverTip(*this, index, help->pos(),
                                          TRIM_HANDLE_WIDTH, RESIZE_HANDLE_HEIGHT);
-            const auto &clip = m_clips.at(index);
             if (tip.isEmpty())
                 tip = formatClipRichTooltip(clip, m_isAudioTrack,
                     m_timeline && !clip.filePath.isEmpty() && m_timeline->isPathOffline(clip.filePath));
@@ -3838,69 +3869,52 @@ bool TimelineTrack::tryHitEnvelopeKeyframe(QMouseEvent *ev, int clipIndex)
         return false;
     if (clipIndex < 0 || clipIndex >= m_clips.size())
         return false;
+    const auto hit = envelopeKeyframeAt(*this, clipIndex, ev->pos());
+    if (ev->button() == Qt::RightButton) {
+        if (!hit)
+            return false;
+        mutableClips()[clipIndex].volumeEnvelope.remove(*hit);
+        update();
+        emit modified();
+        ev->accept();
+        return true;
+    }
+    if (hit) {
+        m_envelopeDragClipIdx = clipIndex;
+        m_envelopeDragPointIdx = *hit;
+        ev->accept();
+        return true;
+    }
+    if (!(ev->modifiers() & Qt::AltModifier))
+        return false;
+
     ClipInfo &clip = mutableClips()[clipIndex];
     const double effDur = clip.effectiveDuration();
     if (effDur <= 0.0) return false;
     const QPoint pos = ev->pos();
     const int clipStartXpx = clipStartX(clipIndex);
-    const int clipWidth = qMax(20, static_cast<int>(
-        qMin<double>(2000000.0, effDur * m_pixelsPerSecond)));
+    const int clipWidth = paintedClipWidth(clip, m_pixelsPerSecond);
     const double localPx = pos.x() - clipStartXpx;
     if (localPx < 0.0 || localPx > clipWidth) return false;
-    int hitPt = -1;
-    for (int k = 0; k < clip.volumeEnvelope.size(); ++k) {
-        const auto &pt = clip.volumeEnvelope[k];
-        const double frac = qBound(0.0, pt.time / effDur, 1.0);
-        const double px = frac * clipWidth;
-        const double py = envelopeGainToY(pt.gain, m_rowHeight);
-        const double dx = localPx - px;
-        const double dy = pos.y() - py;
-        if (dx * dx + dy * dy <= kEnvelopeHitRadiusPx * kEnvelopeHitRadiusPx) {
-            hitPt = k;
-            break;
-        }
-    }
-    const bool altHeld = ev->modifiers() & Qt::AltModifier;
-    if (ev->button() == Qt::RightButton) {
-        if (hitPt >= 0) {
-            clip.volumeEnvelope.remove(hitPt);
-            update();
-            emit modified();
-            ev->accept();
-            return true;
-        }
+    const bool inBadgeBand = pos.y() >= kTransBadgeYTop && pos.y() <= kTransBadgeYBot;
+    const bool clipHasTrans = clip.leadIn.type != TransitionType::None
+        || clip.trailOut.type != TransitionType::None;
+    if (inBadgeBand && clipHasTrans)
         return false;
-    }
-    if (hitPt >= 0) {
-        m_envelopeDragClipIdx = clipIndex;
-        m_envelopeDragPointIdx = hitPt;
-        ev->accept();
-        return true;
-    }
-    if (altHeld) {
-        const bool inBadgeBand = pos.y() >= kTransBadgeYTop
-                                  && pos.y() <= kTransBadgeYBot;
-        const bool clipHasTrans = clip.leadIn.type != TransitionType::None
-                                   || clip.trailOut.type != TransitionType::None;
-        if (!(inBadgeBand && clipHasTrans)) {
-            AudioGainPoint np;
-            np.time = qBound(0.0,
-                (localPx / clipWidth) * effDur, effDur);
-            np.gain = envelopeYToGain(pos.y(), m_rowHeight);
-            int insertAt = 0;
-            while (insertAt < clip.volumeEnvelope.size()
-                   && clip.volumeEnvelope[insertAt].time <= np.time)
-                ++insertAt;
-            clip.volumeEnvelope.insert(insertAt, np);
-            m_envelopeDragClipIdx = clipIndex;
-            m_envelopeDragPointIdx = insertAt;
-            update();
-            emit modified();
-            ev->accept();
-            return true;
-        }
-    }
-    return false;
+
+    AudioGainPoint np;
+    np.time = qBound(0.0, (localPx / clipWidth) * effDur, effDur);
+    np.gain = envelopeYToGain(pos.y(), m_rowHeight);
+    int insertAt = 0;
+    while (insertAt < clip.volumeEnvelope.size() && clip.volumeEnvelope[insertAt].time <= np.time)
+        ++insertAt;
+    clip.volumeEnvelope.insert(insertAt, np);
+    m_envelopeDragClipIdx = clipIndex;
+    m_envelopeDragPointIdx = insertAt;
+    update();
+    emit modified();
+    ev->accept();
+    return true;
 }
 
 bool TimelineTrack::tryHitTransitionDragHandle(QMouseEvent *ev, int clipIndex, const QRectF &clipRect)
@@ -4079,9 +4093,11 @@ void TimelineTrack::mouseMoveEvent(QMouseEvent *event)
             const int width = paintedClipWidth(clip, m_pixelsPerSecond);
             const int inset = isLeadIn ? offset : width - offset;
             const auto &opposite = audioFadeTransition(clip, !isLeadIn);
-            const double oppositeDuration = opposite.type != TransitionType::None ? opposite.duration : 0.0;
+            const double oppositeDuration = opposite.type != TransitionType::None
+                ? qMax(0.0, opposite.duration) : 0.0;
             const double maxFade = qMax(0.0, clip.effectiveDuration() - oppositeDuration);
-            const double originalDuration = original.type == audioFadeType(isLeadIn) ? original.duration : 0.0;
+            const double originalDuration = original.type == audioFadeType(isLeadIn)
+                ? qMax(0.0, original.duration) : 0.0;
             Transition next = original;
             double duration = originalDuration;
             if (inset != g_audioFadeDrag.startInset) {
@@ -4384,6 +4400,11 @@ void TimelineTrack::mouseMoveEvent(QMouseEvent *event)
 
     int hover = clipAtX(event->pos().x());
     if (hover >= 0) {
+        if (!m_locked && g_envelopeEditMode && envelopeKeyframeAt(*this, hover, event->pos())) {
+            setCursor(Qt::PointingHandCursor);
+            QToolTip::hideText();
+            return;
+        }
         if (const auto edge = audioFadeHandleAt(*this, hover, event->pos())) {
             setCursor(Qt::SizeHorCursor);
             QToolTip::showText(event->globalPosition().toPoint(),
@@ -11237,10 +11258,10 @@ void Timeline::showClipContextMenu(TimelineTrack *track, int clipIndex, const QP
     if (!m_audioTracks.contains(track)) {
         const auto hit = effectPillAt(*track, clipIndex, track->mapFromGlobal(globalPos));
         if (hit) {
-            if (track->selectedClips().size() == 1 && track->selectedClip() == clipIndex)
-                emit track->selectionChanged(clipIndex, false);
-            else
+            if (!track->isClipSelected(clipIndex))
                 track->setSelectedClip(clipIndex);
+            else if (track->selectedClips().size() == 1 && track->selectedClip() == clipIndex)
+                emit track->selectionChanged(clipIndex, true);
 
             const auto &clip = track->clips().at(clipIndex);
             const QPointer<TimelineTrack> target(track);
@@ -11323,6 +11344,20 @@ void Timeline::showClipContextMenu(TimelineTrack *track, int clipIndex, const QP
             menu.addSeparator();
             auto *open = menu.addAction(tr("エフェクトコントロールを開く"));
             connect(open, &QAction::triggered, this, [target, clipIndex, stillTargetsClip] {
+                if (!stillTargetsClip())
+                    return;
+                if (!target->isClipSelected(clipIndex)) {
+                    target->setSelectedClip(clipIndex);
+                } else {
+                    if (target->selectedClip() != clipIndex) {
+                        auto reordered = target->selectedClips();
+                        reordered.removeAll(clipIndex);
+                        reordered.append(clipIndex);
+                        target->restoreClipSelection(reordered);
+                    }
+                    // Publish the active target without clearing selections on other tracks.
+                    emit target->selectionChanged(clipIndex, true);
+                }
                 if (stillTargetsClip())
                     emit target->clipEffectsBadgeClicked(clipIndex);
             });
