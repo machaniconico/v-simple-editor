@@ -1284,7 +1284,7 @@ const ArgvSelftestEntry kArgvSelftests[] = {
     { "grade-wheel-wiring", "VEDITOR_GRADE_WHEEL_WIRING_SELFTEST", runGradeWheelWiringSelftest, true,
       "LGG wheels + WB -> per-clip ColorCorrection wiring: value mapping, restore, render reflection" },
     { "grade-keyframe-ext", "VEDITOR_GRADE_KEYFRAME_EXT_SELFTEST", runGradeKeyframeExtSelftest, true,
-      "HSL secondary and color warper keyframes: interpolation, static identity, and project roundtrip (5 gates)" },
+      "HSL secondary and color warper keyframes: interpolation, static identity, project roundtrip, GL preview caching, gap and explicit-resolution seeks, track visibility, scan-free gaps after key removal, and fractional cut frame steps (13 gates)" },
     { "grade-keyframe", "VEDITOR_GRADE_KEYFRAME_SELFTEST", runGradeKeyframeSelftest, true,
       "ColorCorrection grade.* keyframes: render evaluation, byte identity, undo, and roundtrip (12 gates)" },
     { "graph-editor", "VEDITOR_GRAPH_EDITOR_SELFTEST", runGraphEditorSelftest, true,

@@ -656,7 +656,7 @@ public:
     bool isMuted() const { return m_muted; }
     void setSolo(bool solo) { m_solo = solo; update(); }
     bool isSolo() const { return m_solo; }
-    void setHidden(bool hidden) { m_hidden = hidden; update(); }
+    void setHidden(bool hidden);
     bool isHidden() const { return m_hidden; }
 
     static constexpr int SNAP_THRESHOLD = 8;
@@ -1027,6 +1027,8 @@ public:
     // (TimelineTrack::mutableClips / setClips), track add / remove / move and
     // restoreState. Read on the UI thread only.
     quint64 audioClipGeneration() const { return m_clipGeneration; }
+    // Includes visibility and pending sequence edits before the debounce fires.
+    quint64 previewSequenceGeneration() const { return m_previewSequenceGeneration; }
     // Selftest entry to the private unlinkClipGroup.
     void unlinkClipGroupForTest(int linkGroup) { unlinkClipGroup(linkGroup); }
     // タイムライン時刻からソース時刻を引く。選択中の動画トラックを優先し、
@@ -1826,7 +1828,8 @@ private:
     QStringList m_waveformQueue;
     bool m_waveformBusy = false;
 
-    void noteClipsChanged() { ++m_clipGeneration; }
+    void noteClipsChanged() { ++m_clipGeneration; ++m_previewSequenceGeneration; }
+    quint64 m_previewSequenceGeneration = 0;
     quint64 m_clipGeneration = 0;
     std::shared_ptr<const audiokf::ExprAudioEnv> m_exprAudioEnv;
     std::function<void()> m_exprAudioEnvRebuildHook;

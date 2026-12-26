@@ -2309,6 +2309,15 @@ void TimelineTrack::ensureUid(ClipInfo &clip)
     if (clip.uid.isEmpty()) clip.uid = QUuid::createUuid().toString(QUuid::WithoutBraces);
 }
 
+void TimelineTrack::setHidden(bool hidden)
+{
+    if (m_hidden == hidden) return;
+    m_hidden = hidden;
+    // trackFlagsChanged observers can present a frame before scheduling.
+    if (m_timeline) ++m_timeline->m_previewSequenceGeneration;
+    update();
+}
+
 QVector<ClipInfo> &TimelineTrack::mutableClips()
 {
     if (m_timeline) m_timeline->noteClipsChanged();
@@ -5502,6 +5511,7 @@ Timeline::Timeline(QWidget *parent) : QWidget(parent)
 
 void Timeline::scheduleEmitSequenceChanged()
 {
+    ++m_previewSequenceGeneration;
     if (m_emitSequenceTimer)
         m_emitSequenceTimer->start();
 }
@@ -6146,7 +6156,6 @@ QWidget *Timeline::createTrackHeader(TimelineTrack *track, const QString &name, 
                     ? QString::fromUtf8("\xE2\x8A\x98")    // ⊘
                     : QString::fromUtf8("\xE2\x97\x89")); // ◉
             }
-            scheduleEmitSequenceChanged();
             scheduleEmitSequenceChanged();
         });
     }

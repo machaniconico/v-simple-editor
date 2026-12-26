@@ -91,6 +91,20 @@ QImage applyRasterAlphaMask(const QImage &sourceImage, const QVector<Mask> &mask
 }
 
 namespace videopreview {
+const ClipInfo *clipForPlaybackEntry(const Timeline *timeline, const PlaybackEntry &entry)
+{
+    if (!timeline)
+        return nullptr;
+    const auto &tracks = timeline->videoTracks();
+    const auto *track = tracks.value(entry.sourceTrack, nullptr);
+    if (!track)
+        return nullptr;
+    const auto &clips = track->clips();
+    if (entry.sourceClipIndex < 0 || entry.sourceClipIndex >= clips.size())
+        return nullptr;
+    return &clips[entry.sourceClipIndex];
+}
+
 namespace {
 
 bool gpuPreviewSupportsEffect(VideoEffectType type)
@@ -340,19 +354,7 @@ bool pixelFormatHasAlpha(AVPixelFormat pixelFormat)
     return descriptor && (descriptor->flags & AV_PIX_FMT_FLAG_ALPHA) != 0;
 }
 
-const ClipInfo *clipForPlaybackEntry(const Timeline *timeline, const PlaybackEntry &entry)
-{
-    if (!timeline)
-        return nullptr;
-    const auto &tracks = timeline->videoTracks();
-    const auto *track = tracks.value(entry.sourceTrack, nullptr);
-    if (!track)
-        return nullptr;
-    const auto &clips = track->clips();
-    if (entry.sourceClipIndex < 0 || entry.sourceClipIndex >= clips.size())
-        return nullptr;
-    return &clips[entry.sourceClipIndex];
-}
+using videopreview::clipForPlaybackEntry;
 
 ReversePlaybackKey playbackEntryKey(const PlaybackEntry &entry)
 {
@@ -607,6 +609,15 @@ NestedPreview nestedSequencePreviewMode(const Timeline *timeline, qint64 timelin
 bool nestedSequencePreviewActive(const Timeline *timeline, qint64 timelineUs)
 {
     return nestedSequencePreviewMode(timeline, timelineUs) != NestedPreview::None;
+}
+
+// Match the half-open entry comparisons even when the cut falls between µs ticks.
+int64_t firstUsAtOrAfter(double cutSec)
+{
+    int64_t t = static_cast<int64_t>(std::floor(cutSec * AV_TIME_BASE));
+    while (static_cast<double>(t) / AV_TIME_BASE < cutSec)
+        ++t;
+    return t;
 }
 
 // US-2400: the most frames one decoder sync decodes (the GOP of the Wave 23 media).
@@ -2746,11 +2757,14 @@ bool VideoPlayer::seekToTimelineUs(int64_t timelineUs, bool precise)
             const int h = m_canvasHeight > 0 ? m_canvasHeight : 36;
             QImage black(w, h, QImage::Format_RGBA8888);
             black.fill(Qt::black);
+            setCompositeBakedModeForDisplay(false);
+            updateGlEffectsForBakedDisplay(timelineUs);
+            emit aboutToDisplayGlFrame(timelineUs);
             m_glPreview->displayFrame(black);
         }
     } else {
         ok = seekInternal(localUs, !nestedSequencePreview, precise,
-                          nestedMode == NestedPreview::KeepDecoder);
+                          nestedMode == NestedPreview::KeepDecoder, SeekDisplayMode::Timeline);
         nestedSequenceRendered = nestedSequencePreview
             && displayNestedSequenceFrameAt(previewTimeline, timelineUs);
         if (nestedSequenceRendered)
@@ -2759,7 +2773,7 @@ bool VideoPlayer::seekToTimelineUs(int64_t timelineUs, bool precise)
             if (!nestedSequenceRendered) {
                 // Keep the historic flattened-frame fallback when the nested
                 // renderer cannot produce an image (missing/offline media).
-                ok = seekInternal(localUs, true, precise);
+                ok = seekInternal(localUs, true, precise, false, SeekDisplayMode::Timeline);
             }
         }
     }
@@ -2801,7 +2815,7 @@ bool VideoPlayer::seekToTimelineUs(int64_t timelineUs, bool precise)
     return ok;
 }
 
-bool VideoPlayer::advanceToEntry(int newEntryIdx)
+bool VideoPlayer::advanceToEntry(int newEntryIdx, bool snapToEntryStart)
 {
     if (newEntryIdx < 0 || newEntryIdx >= m_sequence.size())
         return false;
@@ -2879,6 +2893,15 @@ bool VideoPlayer::advanceToEntry(int newEntryIdx)
     const NestedPreview nestedMode =
         nestedSequencePreviewMode(previewTimeline, m_timelinePositionUs);
     const bool nestedSequencePreview = nestedMode != NestedPreview::None;
+    if (snapToEntryStart && !nestedSequencePreview) {
+        const int64_t startUs = firstUsAtOrAfter(next.timelineStart);
+        // Present an ordinary boundary frame at the time the step will land on,
+        // so GL evaluates the new entry's grade. The step handles nested cuts.
+        if (startUs != m_timelinePositionUs
+            && !nestedSequencePreviewActive(previewTimeline, startUs)) {
+            m_timelinePositionUs = startUs;
+        }
+    }
     bool seekOk = seekInternal(
         startLocalUs, !nestedSequencePreview, true,
         nestedMode == NestedPreview::KeepDecoder);
@@ -3390,15 +3413,6 @@ void VideoPlayer::stepForward()
     if (newPos == m_timelinePositionUs) return; // at end of sequence
     // US-2403: the playhead before the step (the decode below can reproject it).
     const int64_t fromUs = m_timelinePositionUs;
-    // US-2403: the first integer us at or past a cut, by findActiveEntryAt's comparison
-    // (truncation and qRound64 can give a time before it, inside the previous entry:
-    // 2999499.9999999995 us -> 2999499, 2999500.25 us -> 2999500).
-    const auto firstUsAtOrAfter = [](double cutSec) {
-        int64_t t = static_cast<int64_t>(std::floor(cutSec * AV_TIME_BASE));
-        while (static_cast<double>(t) / AV_TIME_BASE < cutSec)
-            ++t;
-        return t;
-    };
     // Resolve a cut without selecting an overlay that began inside the old entry.
     // cutUs is computed once by each caller and also used for its crossing test.
     const auto nextEntryAtCut = [this](int curIdx, int64_t cutUs) {
@@ -3420,7 +3434,7 @@ void VideoPlayer::stepForward()
     };
     // US-2403: after advanceToEntry, which truncates the start, the step lands on the
     // first us of the entry, and an SSOT frame shown at the truncated time is shown at it.
-    const auto landOnEntryStart = [this, &firstUsAtOrAfter]() {
+    const auto landOnEntryStart = [this]() {
         const int64_t startUs = firstUsAtOrAfter(m_sequence[m_activeEntry].timelineStart);
         if (m_timelinePositionUs >= startUs)
             return;
@@ -3466,7 +3480,7 @@ void VideoPlayer::stepForward()
             const bool fromInsideCur = fromUs < endUs;
             const int cutIdx = fromInsideCur ? nextEntryAtCut(m_activeEntry, endUs) : -1;
             const int nextIdx = fromInsideCur && cutIdx >= 0 ? cutIdx : idx;
-            advanceToEntry(nextIdx);
+            advanceToEntry(nextIdx, /*snapToEntryStart=*/fromInsideCur);
             if (fromInsideCur)
                 landOnEntryStart();
             // advanceToEntry sets m_timelinePositionUs to next.timelineStart.
@@ -3535,7 +3549,7 @@ void VideoPlayer::stepForward()
             const int64_t endUs = firstUsAtOrAfter(cur.timelineEnd);
             const int nextIdx = nextEntryAtCut(m_activeEntry, endUs);
             if (nextIdx >= 0 && fromUs < endUs && projected >= endUs) {
-                advanceToEntry(nextIdx);
+                advanceToEntry(nextIdx, /*snapToEntryStart=*/true);
                 landOnEntryStart();
                 return;
             }
@@ -3566,7 +3580,7 @@ void VideoPlayer::stepForward()
         const int64_t endUs = firstUsAtOrAfter(cur.timelineEnd);
         const int nextIdx = nextEntryAtCut(m_activeEntry, endUs);
         if (fromUs < endUs && newPos + step > endUs && nextIdx >= 0) {
-            advanceToEntry(nextIdx);
+            advanceToEntry(nextIdx, /*snapToEntryStart=*/true);
             landOnEntryStart();
             return;
         }
@@ -3879,7 +3893,8 @@ bool VideoPlayer::canUseInteropFastPath(const AVFrame *frame) const
 }
 
 void VideoPlayer::displaySeekFrameConformed(const QImage &v1Image,
-                                            qint64 displayTimelineUsec)
+                                            qint64 displayTimelineUsec,
+                                            SeekDisplayMode mode)
 {
     const qint64 timelineUsec =
         resolvedDisplayTimelineUsec(displayTimelineUsec);
@@ -3894,6 +3909,10 @@ void VideoPlayer::displaySeekFrameConformed(const QImage &v1Image,
     const ClipInfo *seekClip = entry ? clipForPlaybackEntry(previewTimeline(), *entry) : nullptr;
     const bool v1StabBaked = seekClip && !seekClip->isAdjustment
         && hasClipLocalCpuFxAt(timelineUsec);
+    // Match seekToTimelineUs's final ordinary-frame mode before GL reads
+    // the uniforms. presentDisplay can still override it for special/still frames.
+    if (mode == SeekDisplayMode::Timeline)
+        setCompositeBakedModeForDisplay(false);
     if (!m_projectOutputSize.isValid()) {
         displayFrame(v1Image, false, timelineUsec, v1StabBaked);
         return;
@@ -3931,7 +3950,7 @@ void VideoPlayer::displaySeekFrameConformed(const QImage &v1Image,
     QVector<DecodedLayer> singleLayer;
     singleLayer.append(layer);
     composeMultiTrackFrameInto(canvas, singleLayer);
-    if (m_glPreview)
+    if (m_glPreview && mode == SeekDisplayMode::Default)
         setCompositeBakedModeForDisplay(true);
     m_lastFrameOdtApplied = false;
     displayFrame(canvas, false, timelineUsec, v1StabBaked);
@@ -4358,6 +4377,7 @@ void VideoPlayer::presentDisplay(const QImage &composed, qint64 timelineUsec,
             && display.format() != QImage::Format_ARGB32_Premultiplied)
             display = display.convertToFormat(QImage::Format_ARGB32_Premultiplied);
         undotrace::log("displayFrame:beforeGL");
+        emit aboutToDisplayGlFrame(timelineUsec);
         m_glPreview->displayFrame(display);
         undotrace::log("displayFrame:afterGL");
     } else {
@@ -5845,7 +5865,7 @@ void VideoPlayer::updatePositionUi()
 }
 
 bool VideoPlayer::seekInternal(int64_t positionUs, bool displayFrame, bool precise,
-                               bool decodeWithoutDisplay)
+                               bool decodeWithoutDisplay, SeekDisplayMode mode)
 {
     undotrace::log("seek:enter");
     if (!m_formatCtx || !m_codecCtx || m_videoStreamIndex < 0)
@@ -5946,7 +5966,7 @@ bool VideoPlayer::seekInternal(int64_t positionUs, bool displayFrame, bool preci
             if (!reverseTimelineDriven || !m_deferDisplayThisTick)
                 this->displaySeekFrameConformed(
                     displayImage,
-                    sequenceActive() ? m_timelinePositionUs : targetUs);
+                    sequenceActive() ? m_timelinePositionUs : targetUs, mode);
         }
         m_currentPositionUs = targetUs;
         updatePositionUi();

@@ -381,6 +381,7 @@ private:
     VideoPlayer *ownerPlayer() const;
     // US-1704: timeline seconds the project camera is evaluated at (no GL needed).
     double resolveCameraSeconds() const;
+    friend int runGradeKeyframeExtSelftest();
     friend int runCamera3DSelftest();
     // letterboxRect() moved to public section (US-T32).
 

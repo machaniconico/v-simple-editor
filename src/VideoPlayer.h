@@ -93,6 +93,7 @@ class QResizeEvent;
 struct ClipInfo;
 
 namespace videopreview {
+const ClipInfo *clipForPlaybackEntry(const Timeline *timeline, const PlaybackEntry &entry);
 // The GL preview implements only a small effect subset. If an enabled stack
 // contains anything outside that subset (or a timed effect), the complete
 // ordered stack must run on the clip before mask/transform/composition.
@@ -440,6 +441,8 @@ signals:
     // (called from each frame tick), so consumers must rate-limit if they
     // do non-trivial work — e.g. LumetriScopes throttles to ~10 fps.
     void frameComposited(const QImage &frame);
+    // Synchronous GL uniform updates after display bypasses have been resolved.
+    void aboutToDisplayGlFrame(qint64 timelineUsec);
     // Emitted when the user clicks the seekbar-left proxy button. MainWindow
     // owns the settings dialog so it can drive both the file-level proxy
     // mode (ProxyManager) and the preview divisor (VideoPlayer) through
@@ -483,10 +486,12 @@ private:
     // would otherwise snap the playhead back to the active entry's
     // file-local PTS, undoing the step).
     void forceTimelineUiToCurrent();
+    enum class SeekDisplayMode { Default, Timeline };
     // decodeWithoutDisplay (US-2302): with displayFrame false, still decode to the
     // target (and refresh the frame cache) without presenting the frame.
     bool seekInternal(int64_t positionUs, bool displayFrame, bool precise,
-                      bool decodeWithoutDisplay = false);
+                      bool decodeWithoutDisplay = false,
+                      SeekDisplayMode mode = SeekDisplayMode::Default);
     bool decodeNextFrame(bool displayFrame);
     bool presentDecodedFrame(AVFrame *frame, bool displayFrame);
     // US-2400: where the nested-sequence SSOT shows the frame and the decoder is
@@ -522,7 +527,8 @@ private:
     void displayFrame(const QImage &image, bool overlaysAlreadyBaked,
                       qint64 displayTimelineUsec, bool v1StabBaked);
     void displaySeekFrameConformed(const QImage &v1Image,
-                                   qint64 displayTimelineUsec);
+                                   qint64 displayTimelineUsec,
+                                   SeekDisplayMode mode = SeekDisplayMode::Default);
 
     // Sequence helpers (Phase A/B). When m_sequence is empty, the player runs
     // in single-file legacy mode and these are unused.
@@ -541,7 +547,7 @@ private:
     bool displayNestedSequenceFrameAt(const Timeline *timeline,
                                       int64_t timelineUs);
     bool seekToTimelineUs(int64_t timelineUs, bool precise);
-    bool advanceToEntry(int newEntryIdx);
+    bool advanceToEntry(int newEntryIdx, bool snapToEntryStart = false);
     // Phase 1e Win #16 (Iteration 9) — Premiere Pro-style decoder hot-swap.
     // When `m_sequence[newEntryIdx]` already has a warm TrackDecoder in
     // m_trackDecoders (typically prerolled by handlePlaybackTick before the
@@ -667,6 +673,7 @@ public:
                                     const QVector<DecodedLayer> &layers,
                                     const QVector<PlaybackEntry> &seq, int activeEntry,
                                     qint64 tlUs);
+    friend int runGradeKeyframeExtSelftest();
     // US-2203 G10 (f) drives the nested-sequence SSOT present
     // (displayNestedSequenceFrameAt) on its own player.
     friend int runStabilizerExportSelftest();
