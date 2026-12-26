@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 
 #include <QAction>
 #include <QApplication>
@@ -24,6 +25,7 @@
 #include <QDockWidget>
 #include <QFileInfo>
 #include <QFontInfo>
+#include <QFontMetrics>
 #include <QGroupBox>
 #include <QImage>
 #include <QInputDialog>
@@ -253,6 +255,170 @@ QString checkLinkedEffectBadgeClicks()
         return QStringLiteral("V2 did not become active with the linked pair selected");
     if (headerAtClick != QStringLiteral("V2 • Linked picture"))
         return QStringLiteral("wrong effect controls header at badge notification: '%1'").arg(headerAtClick);
+    return {};
+}
+
+QString checkEffectPillContextMenu()
+{
+    Timeline timeline;
+    auto *track = timeline.videoTracks().first();
+    track->setRowHeight(72);
+    track->setPixelsPerSecond(80);
+
+    VideoEffect blur;
+    blur.type = VideoEffectType::Blur;
+    blur.enabled = true;
+    VideoEffect sharpen;
+    sharpen.type = VideoEffectType::Sharpen;
+    sharpen.enabled = true;
+    ClipInfo clip;
+    clip.duration = clip.outPoint = 8.0;
+    clip.effects = {blur, sharpen};
+    const QString blurTrackName = QStringLiteral("effect.0.radius");
+    const QString sharpenTrackName = QStringLiteral("effect.1.amount");
+    const QString shiftedTrackName = QStringLiteral("effect.0.amount");
+    KeyframeTrack blurTrack(blurTrackName, 0.0);
+    blurTrack.addKeyframe(1.0, 6.0);
+    clip.keyframes.addTrack(blurTrack);
+    KeyframeTrack sharpenTrack(sharpenTrackName, 0.0);
+    sharpenTrack.addKeyframe(1.0, 3.0);
+    clip.keyframes.addTrack(sharpenTrack);
+    track->setClips({clip});
+    timeline.saveUndoState(QStringLiteral("Effect pill fixture"));
+
+    const QString openText = QStringLiteral("エフェクトコントロールを開く");
+    QSignalSpy opened(&timeline, &Timeline::clipEffectsBadgeClicked);
+    QSignalSpy refreshed(&timeline, &Timeline::clipSelectedOnTrack);
+    enum class PillAction { Toggle, Remove, Open };
+    const auto rightClickPill = [&](int effectIndex, PillAction requestedAction, bool locked,
+                                    const std::function<void()> &beforeTrigger = {}) {
+        const auto &effects = track->clips().first().effects;
+        const QString name = VideoEffect::typeName(effects.at(effectIndex).type);
+        const QString toggleText = QStringLiteral("「%1」を無効にする").arg(name);
+        const QString deleteText = QStringLiteral("「%1」を削除").arg(name);
+        QString failure = QStringLiteral("right-click did not open an effect pill menu");
+        QObject driver;
+        QTimer::singleShot(0, &driver, [&] {
+            auto *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget());
+            if (!menu)
+                return;
+            const auto closeMenu = qScopeGuard([menu] { menu->close(); });
+            if (menu->objectName() != QStringLiteral("EffectPillContextMenu"))
+                return;
+
+            QAction *toggle = nullptr;
+            QAction *remove = nullptr;
+            QAction *open = nullptr;
+            for (auto *action : menu->actions()) {
+                if (action->text() == toggleText) toggle = action;
+                if (action->text() == deleteText) remove = action;
+                if (action->text() == openText) open = action;
+            }
+            if (!toggle || !remove || !open || menu->actions().size() != 4) {
+                failure = QStringLiteral("effect pill menu did not target %1").arg(name);
+                return;
+            }
+            if (toggle->isEnabled() == locked || remove->isEnabled() == locked || !open->isEnabled()) {
+                failure = QStringLiteral("effect pill menu has incorrect lock state");
+                return;
+            }
+            if (track->selectedClip() != 0 || timeline.activeVideoTrackIndex() != 0) {
+                failure = QStringLiteral("effect pill menu did not select its clip");
+                return;
+            }
+            if (beforeTrigger)
+                beforeTrigger();
+            refreshed.clear();
+            QAction *chosen = requestedAction == PillAction::Toggle ? toggle
+                : requestedAction == PillAction::Remove ? remove : open;
+            chosen->trigger();
+            failure.clear();
+        });
+
+        QFont font = track->font();
+        font.setPixelSize(11);
+        font.setBold(true);
+        const QFontMetrics metrics(font);
+        int x = track->clipStartX(0) + 8 + 5;
+        for (int i = 0; i < effectIndex; ++i)
+            x += metrics.horizontalAdvance(VideoEffect::typeName(effects.at(i).type)) + 12 + 3;
+        const QPoint pos(x, track->rowHeight() - 14);
+        QMouseEvent press(QEvent::MouseButtonPress, pos, track->mapToGlobal(pos),
+                          Qt::RightButton, Qt::RightButton, Qt::NoModifier);
+        QApplication::sendEvent(track, &press);
+        return failure;
+    };
+    const auto effectsMatch = [&](bool secondPresent, bool secondEnabled) {
+        if (track->clipCount() != 1)
+            return false;
+        const auto &effects = track->clips().first().effects;
+        return effects.size() == (secondPresent ? 2 : 1)
+            && effects.first().type == blur.type && effects.first().enabled
+            && (!secondPresent || (effects.at(1).type == sharpen.type
+                                   && effects.at(1).enabled == secondEnabled));
+    };
+
+    if (const QString failure = rightClickPill(1, PillAction::Toggle, false); !failure.isEmpty())
+        return failure;
+    if (!effectsMatch(true, false) || refreshed.isEmpty() || !opened.isEmpty())
+        return QStringLiteral("toggle did not disable only Sharpen and refresh Effect Controls");
+    timeline.undo();
+    if (!effectsMatch(true, true))
+        return QStringLiteral("undo did not re-enable Sharpen");
+
+    if (const QString failure = rightClickPill(1, PillAction::Remove, false); !failure.isEmpty())
+        return failure;
+    if (!effectsMatch(false, false) || refreshed.isEmpty() || !opened.isEmpty())
+        return QStringLiteral("delete did not remove only Sharpen and refresh Effect Controls");
+    timeline.undo();
+    if (!effectsMatch(true, true))
+        return QStringLiteral("undo did not restore Sharpen");
+
+    if (const QString failure = rightClickPill(0, PillAction::Remove, false); !failure.isEmpty())
+        return failure;
+    if (track->clipCount() != 1)
+        return QStringLiteral("deleting the Blur pill changed the clip count");
+    {
+        const auto &edited = track->clips().first();
+        if (edited.effects.size() != 1 || edited.effects.first().type != sharpen.type
+            || edited.keyframes.hasTrack(blurTrackName) || edited.keyframes.hasTrack(sharpenTrackName)
+            || edited.keyframes.valueAt(shiftedTrackName, 1.0) != 3.0)
+            return QStringLiteral("deleting the Blur pill did not remove its keyframes and remap Sharpen's");
+    }
+    timeline.undo();
+    if (!effectsMatch(true, true))
+        return QStringLiteral("undo did not restore both effects after deleting Blur");
+    {
+        const auto &restored = track->clips().first().keyframes;
+        if (restored.valueAt(blurTrackName, 1.0) != 6.0
+            || restored.valueAt(sharpenTrackName, 1.0) != 3.0
+            || restored.hasTrack(shiftedTrackName))
+            return QStringLiteral("undo did not restore both original effect keyframe tracks");
+    }
+
+    track->setLocked(true);
+    if (const QString failure = rightClickPill(1, PillAction::Open, true); !failure.isEmpty())
+        return failure;
+    if (!effectsMatch(true, true) || opened.size() != 1 || opened.first().first().toInt() != 0)
+        return QStringLiteral("locked pill menu did not open Effect Controls for the selected clip");
+
+    track->setLocked(false);
+    VideoEffect mosaic;
+    mosaic.type = VideoEffectType::Mosaic;
+    ClipInfo staleMenuClip;
+    staleMenuClip.duration = staleMenuClip.outPoint = clip.duration;
+    staleMenuClip.effects = {blur, sharpen, mosaic};
+    track->setClips({staleMenuClip});
+    const auto removeBlurWhileMenuIsOpen = [&] { auto updated = track->clips(); updated[0].effects.removeAt(0); track->setClips(updated); };
+    if (const QString failure = rightClickPill(1, PillAction::Remove, false, removeBlurWhileMenuIsOpen);
+        !failure.isEmpty())
+        return failure;
+    if (track->clipCount() != 1)
+        return QStringLiteral("stale Sharpen menu changed the clip count");
+    const auto &remaining = track->clips().first().effects;
+    if (remaining.size() != 2 || remaining.at(0).type != sharpen.type || !remaining.at(0).enabled
+        || remaining.at(1).type != mosaic.type || !remaining.at(1).enabled)
+        return QStringLiteral("stale Sharpen delete action changed the remaining effects");
     return {};
 }
 
@@ -528,6 +694,8 @@ QString checkTimelineVisualBadgesAndWaveform()
 
     if (const QString fadeFailure = checkAudioFadeHandles(); !fadeFailure.isEmpty())
         return fadeFailure;
+    if (const QString menuFailure = checkEffectPillContextMenu(); !menuFailure.isEmpty())
+        return menuFailure;
 
     track.setClips({clip});
     for (double pps : {20., 5.}) {
@@ -1242,7 +1410,8 @@ int runUiUxSelftest()
     const QString badgeFailure = checkTimelineVisualBadgesAndWaveform();
     if (!badgeFailure.isEmpty())
         qCritical().noquote() << "[ui-ux] G9" << badgeFailure;
-    check(9, "timeline badges, transitions, waveform, clip volume and audio fades", badgeFailure.isEmpty());
+    check(9, "timeline badges, effect pill menu, transitions, waveform, clip volume and audio fades",
+          badgeFailure.isEmpty());
 
     qInfo().noquote() << QStringLiteral("[ui-ux] summary: %1 PASS, %2 FAIL, %3 SKIP")
                             .arg(passed).arg(failed).arg(skipped);

@@ -3,6 +3,7 @@
 #include "ClipRoles.h"
 #include "CreativeEffects.h"
 #include "CreatorTools.h"
+#include "EffectKeyframeEdits.h"
 #include "ExternalGenerator.h"
 #include "GradeVersions.h"
 #include "LoudnessPresets.h"
@@ -3215,6 +3216,7 @@ struct EffectPill {
     QString text;
     QColor background;
     bool muted;
+    int effectIndex = -1;
 };
 
 QFont pillFont(QFont font)
@@ -3244,12 +3246,30 @@ QVector<EffectPill> effectPills(const ClipInfo &clip, bool audio, QRect rect, co
                                      : b.label;
         const QRect box(left, rect.bottom() - 20, qMin(right - left, width(text)), 15);
         const bool muted = (!compact || count == 1) && b.muted;
+        // collectClipBadges puts every effect first, in clip.effects order.
+        const int effectIndex = !compact && b.category == BadgeCategory::VideoEffect
+            && i < clip.effects.size() ? i : -1;
         pills.push_back({box, text, muted ? QColor("#42434c") : compact ? QColor("#252336")
-                                                                      : pillColor(b.category), muted});
+                                                     : pillColor(b.category), muted, effectIndex});
         if (compact) break;
         left += w + 3;
     }
     return pills;
+}
+
+std::optional<EffectPill> effectPillAt(const TimelineTrack &track, int index, const QPoint &pos)
+{
+    if (track.isAudioTrack() || index < 0 || index >= track.clipCount()
+        || pos.y() < track.rowHeight() - 21 || pos.y() >= track.rowHeight())
+        return std::nullopt;
+    const auto &clip = track.clips().at(index);
+    const QRect rect(track.clipStartX(index), 0,
+                     paintedClipWidth(clip, track.pixelsPerSecond()), track.rowHeight());
+    for (const auto &pill : effectPills(clip, false, rect, track.font())) {
+        if (pill.rect.contains(pos))
+            return pill;
+    }
+    return std::nullopt;
 }
 
 void paintWaveform(QPainter &p, const ClipInfo &clip, QRect rect, QRect visible)
@@ -3287,15 +3307,7 @@ void paintWaveform(QPainter &p, const ClipInfo &clip, QRect rect, QRect visible)
 
 bool TimelineTrack::hitsEffectPill(int index, const QPoint &pos) const
 {
-    if (m_isAudioTrack) return false;
-    if (pos.y() < m_rowHeight - 21 || pos.y() >= m_rowHeight - RESIZE_HANDLE_HEIGHT)
-        return false;
-    const auto &clip = m_clips.at(index);
-    const int width = qBound(20, int(clip.effectiveDuration() * m_pixelsPerSecond), 2000000);
-    const QRect rect(clipStartX(index), 0, width, m_rowHeight);
-    for (const auto &pill : effectPills(clip, m_isAudioTrack, rect, font()))
-        if (pill.rect.contains(pos)) return true;
-    return false;
+    return effectPillAt(*this, index, pos).has_value();
 }
 
 QString TimelineTrack::transitionTipAt(int index, const QPoint &pos, bool &handle) const
@@ -3705,7 +3717,15 @@ void TimelineTrack::mousePressEvent(QMouseEvent *event)
         }
     }
     if (m_timeline && m_timeline->skimmingEnabled()) m_timeline->clearSkim();
-    if (m_locked) { event->accept(); return; }
+    if (m_locked) {
+        if (event->button() == Qt::RightButton) {
+            const int index = clipAtX(event->pos().x());
+            if (hitsEffectPill(index, event->pos()))
+                emit clipContextMenuRequested(index, event->globalPosition().toPoint());
+        }
+        event->accept();
+        return;
+    }
     if (event->button() == Qt::LeftButton
         && event->pos().y() >= m_rowHeight - RESIZE_HANDLE_HEIGHT) {
         m_resizingHeight = true;
@@ -11171,11 +11191,6 @@ void Timeline::showClipContextMenu(TimelineTrack *track, int clipIndex, const QP
 {
     if (!track || clipIndex < 0 || clipIndex >= track->clips().size()) return;
 
-    // Make sure the right-clicked clip is the active selection — NLE users
-    // expect "right click acts on the thing under the cursor".
-    if (!track->isClipSelected(clipIndex))
-        track->setSelectedClip(clipIndex);
-
     auto applyLabelToSelection = [&](ClipLabel label) {
         const TrackClipSnapshot snapBefore = snapshotTrackClips(this);
         bool changed = false;
@@ -11218,6 +11233,108 @@ void Timeline::showClipContextMenu(TimelineTrack *track, int clipIndex, const QP
                 player->pause();
         }
     }
+
+    if (!m_audioTracks.contains(track)) {
+        const auto hit = effectPillAt(*track, clipIndex, track->mapFromGlobal(globalPos));
+        if (hit) {
+            if (track->selectedClips().size() == 1 && track->selectedClip() == clipIndex)
+                emit track->selectionChanged(clipIndex, false);
+            else
+                track->setSelectedClip(clipIndex);
+
+            const auto &clip = track->clips().at(clipIndex);
+            const QPointer<TimelineTrack> target(track);
+            const auto stillTargetsClip = [target, clipIndex, uid = clip.uid] {
+                return target && clipIndex >= 0 && clipIndex < target->clipCount()
+                    && target->clips().at(clipIndex).uid == uid;
+            };
+            const bool individual = hit->effectIndex >= 0 && hit->effectIndex < clip.effects.size();
+            // The menu's nested event loop can change which effect an index refers to.
+            QVector<VideoEffectType> effectTypes;
+            effectTypes.reserve(clip.effects.size());
+            for (const auto &effect : clip.effects)
+                effectTypes.append(effect.type);
+
+            QMenu menu;
+            menu.setObjectName(QStringLiteral("EffectPillContextMenu"));
+            const auto editEffect = [this, target, clipIndex, stillTargetsClip, effectTypes]
+                (int effectIndex, bool remove) {
+                if (!stillTargetsClip() || target->isLocked() || effectIndex < 0
+                    || effectIndex >= effectTypes.size())
+                    return;
+
+                const auto &currentEffects = target->clips().at(clipIndex).effects;
+                if (!std::equal(effectTypes.cbegin(), effectTypes.cend(),
+                                currentEffects.cbegin(), currentEffects.cend(),
+                                [](VideoEffectType type, const VideoEffect &effect) {
+                                    return type == effect.type;
+                                }))
+                    return;
+
+                auto &editedClip = target->mutableClips()[clipIndex];
+                if (remove) {
+                    effectctrl::removeEffectKeyframeTracks(editedClip.keyframes, effectIndex);
+                    editedClip.effects.removeAt(effectIndex);
+                } else {
+                    auto &effect = editedClip.effects[effectIndex];
+                    effect.enabled = !effect.enabled;
+                }
+                saveUndoState(remove ? QStringLiteral("Remove clip effect")
+                                     : QStringLiteral("Toggle clip effect"));
+                updateInfoLabel();
+                scheduleEmitSequenceChanged();
+                if (target) {
+                    target->update();
+                    if (m_videoTracks.value(m_activeVideoTrackIndex) == target
+                        && target->selectedClip() == clipIndex)
+                        emit clipSelectedOnTrack(m_activeVideoTrackIndex, clipIndex);
+                }
+            };
+            const auto addEffectActions = [&](int effectIndex, QMenu &removeMenu) {
+                const auto &effect = clip.effects.at(effectIndex);
+                const QString name = VideoEffect::typeName(effect.type);
+                auto *toggle = menu.addAction(individual
+                    ? (effect.enabled ? tr("「%1」を無効にする") : tr("「%1」を有効にする")).arg(name)
+                    : name);
+                if (!individual) {
+                    toggle->setCheckable(true);
+                    toggle->setChecked(effect.enabled);
+                }
+                toggle->setEnabled(!track->isLocked());
+                connect(toggle, &QAction::triggered, this, [editEffect, effectIndex] {
+                    editEffect(effectIndex, false);
+                });
+
+                auto *remove = removeMenu.addAction(individual ? tr("「%1」を削除").arg(name) : name);
+                remove->setEnabled(!track->isLocked());
+                connect(remove, &QAction::triggered, this, [editEffect, effectIndex] {
+                    editEffect(effectIndex, true);
+                });
+            };
+            if (individual) {
+                addEffectActions(hit->effectIndex, menu);
+            } else if (!clip.effects.isEmpty()) {
+                auto *removeMenu = new QMenu(tr("エフェクトを削除"), &menu);
+                removeMenu->setEnabled(!track->isLocked());
+                for (int i = 0; i < clip.effects.size(); ++i)
+                    addEffectActions(i, *removeMenu);
+                menu.addMenu(removeMenu);
+            }
+            menu.addSeparator();
+            auto *open = menu.addAction(tr("エフェクトコントロールを開く"));
+            connect(open, &QAction::triggered, this, [target, clipIndex, stillTargetsClip] {
+                if (stillTargetsClip())
+                    emit target->clipEffectsBadgeClicked(clipIndex);
+            });
+            menu.exec(globalPos);
+            return;
+        }
+    }
+
+    // Make sure the right-clicked clip is the active selection — NLE users
+    // expect "right click acts on the thing under the cursor".
+    if (!track->isClipSelected(clipIndex))
+        track->setSelectedClip(clipIndex);
 
     // Audio-track context menu — visual transitions don't apply, so we
     // show a simplified menu with just the audio-relevant transitions
