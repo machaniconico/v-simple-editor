@@ -289,13 +289,15 @@ QString checkEffectPillContextMenu()
     const QString openText = QStringLiteral("エフェクトコントロールを開く");
     QSignalSpy opened(&timeline, &Timeline::clipEffectsBadgeClicked);
     QSignalSpy refreshed(&timeline, &Timeline::clipSelectedOnTrack);
-    enum class PillAction { Toggle, Remove, Open };
+    enum class PillAction { Toggle, Remove, Open, Dismiss };
     const auto rightClickPill = [&](int effectIndex, PillAction requestedAction, bool locked,
                                     const std::function<void()> &beforeTrigger = {}) {
         const auto &effects = track->clips().first().effects;
         const QString name = VideoEffect::typeName(effects.at(effectIndex).type);
         const QString toggleText = QStringLiteral("「%1」を無効にする").arg(name);
         const QString deleteText = QStringLiteral("「%1」を削除").arg(name);
+        const bool canMoveEarlier = effectIndex > 0;
+        const bool canMoveLater = effectIndex + 1 < effects.size();
         QString failure = QStringLiteral("right-click did not open an effect pill menu");
         QObject driver;
         QTimer::singleShot(0, &driver, [&] {
@@ -309,20 +311,35 @@ QString checkEffectPillContextMenu()
             QAction *toggle = nullptr;
             QAction *remove = nullptr;
             QAction *open = nullptr;
+            QAction *add = nullptr;
+            QAction *earlier = nullptr;
+            QAction *later = nullptr;
             for (auto *action : menu->actions()) {
                 if (action->text() == toggleText) toggle = action;
                 if (action->text() == deleteText) remove = action;
                 if (action->text() == openText) open = action;
+                if (action->text() == QStringLiteral("エフェクトを追加")) add = action;
+                if (action->text() == QStringLiteral("前へ移動")) earlier = action;
+                if (action->text() == QStringLiteral("後ろへ移動")) later = action;
             }
-            if (!toggle || !remove || !open || menu->actions().size() != 4) {
+            if (!toggle || !remove || !open || !add || !add->menu()
+                || bool(earlier) != canMoveEarlier || bool(later) != canMoveLater
+                || menu->actions().size() != 5 + int(canMoveEarlier) + int(canMoveLater)) {
                 failure = QStringLiteral("effect pill menu did not target %1").arg(name);
                 return;
             }
-            if (toggle->isEnabled() == locked || remove->isEnabled() == locked || !open->isEnabled()) {
+            if (toggle->isEnabled() == locked || remove->isEnabled() == locked || !open->isEnabled()
+                || add->isEnabled() == locked || (earlier && earlier->isEnabled() == locked)
+                || (later && later->isEnabled() == locked)) {
                 failure = QStringLiteral("effect pill menu has incorrect lock state");
                 return;
             }
-            if (track->selectedClip() != 0 || timeline.activeVideoTrackIndex() != 0) {
+            if (requestedAction == PillAction::Dismiss) {
+                failure.clear();
+                return;
+            }
+            if (requestedAction != PillAction::Open
+                && (track->selectedClip() != 0 || timeline.activeVideoTrackIndex() != 0)) {
                 failure = QStringLiteral("effect pill menu did not select its clip");
                 return;
             }
@@ -419,11 +436,262 @@ QString checkEffectPillContextMenu()
     if (remaining.size() != 2 || remaining.at(0).type != sharpen.type || !remaining.at(0).enabled
         || remaining.at(1).type != mosaic.type || !remaining.at(1).enabled)
         return QStringLiteral("stale Sharpen delete action changed the remaining effects");
+
+    ClipInfo secondClip;
+    secondClip.duration = secondClip.outPoint = 2.0;
+    track->setClips({clip, secondClip});
+    track->setSelectedClip(0);
+    track->toggleClipSelection(1);
+    const auto selected = track->selectedClips();
+    QSignalSpy selectionChanged(track, &TimelineTrack::selectionChanged);
+    if (const QString failure = rightClickPill(0, PillAction::Dismiss, false); !failure.isEmpty())
+        return failure;
+    if (selected != QList<int>{0, 1} || track->selectedClips() != selected || !selectionChanged.isEmpty())
+        return QStringLiteral("right-clicking a selected effect pill changed the multi-selection");
+
+    timeline.addVideoTrack(false);
+    auto *otherTrack = timeline.videoTracks().at(1);
+    otherTrack->setClips({secondClip});
+    otherTrack->toggleClipSelection(0);
+    if (timeline.activeVideoTrackIndex() != 1 || track->selectedClips() != selected)
+        return QStringLiteral("expected V2 to be active with V1 clips 0 and 1 selected and clip 1 primary");
+
+    opened.clear();
+    if (const QString failure = rightClickPill(0, PillAction::Open, false); !failure.isEmpty())
+        return failure;
+    if (track->selectedClips() != QList<int>{1, 0} || otherTrack->selectedClips() != QList<int>{0})
+        return QStringLiteral("opening Effect Controls did not preserve the selection and make V1 clip 0 primary");
+    if (timeline.activeVideoTrackIndex() != 0 || opened.size() != 1 || opened.first().first().toInt() != 0)
+        return QStringLiteral("expected one Effect Controls request for V1 clip 0");
+    return {};
+}
+
+QString checkEffectPillReorderAndQuickAdd()
+{
+    Timeline timeline;
+    auto *track = timeline.videoTracks().first();
+    track->setRowHeight(72);
+    track->setPixelsPerSecond(80);
+
+    ClipInfo clip;
+    clip.duration = clip.outPoint = 8.0;
+    clip.effects = {VideoEffect::createBlur(), VideoEffect::createSepia()};
+    const QString firstName = QStringLiteral("effect.0.shared");
+    const QString secondName = QStringLiteral("effect.1.shared");
+    const QString blurRadius = QStringLiteral("effect.0.radius");
+    const QString movedRadius = QStringLiteral("effect.1.radius");
+    for (const auto &name : {firstName, secondName, blurRadius}) {
+        KeyframeTrack keyframes(name, 0.0);
+        keyframes.addKeyframe(1.0, name == firstName ? 6.0 : name == secondName ? 3.0 : 9.0);
+        clip.keyframes.addTrack(keyframes);
+    }
+    clip.keyframes.setLoopOutMode(firstName, LoopMode::Cycle);
+    clip.keyframes.setLoopOutMode(secondName, LoopMode::PingPong);
+    ClipInfo emptyClip;
+    emptyClip.duration = emptyClip.outPoint = 4.0;
+    track->setClips({clip, emptyClip});
+    timeline.saveUndoState(QStringLiteral("Effect reorder and add fixture"));
+
+    const auto matchesOrder = [&](bool swapped) {
+        if (track->clipCount() != 2)
+            return false;
+        const auto &edited = track->clips().first();
+        return edited.effects.size() == 2
+            && edited.effects.at(0).type == (swapped ? VideoEffectType::Sepia : VideoEffectType::Blur)
+            && edited.effects.at(1).type == (swapped ? VideoEffectType::Blur : VideoEffectType::Sepia)
+            && edited.keyframes.valueAt(firstName, 1.0) == (swapped ? 3.0 : 6.0)
+            && edited.keyframes.valueAt(secondName, 1.0) == (swapped ? 6.0 : 3.0)
+            && edited.keyframes.loopOutMode(firstName) == (swapped ? LoopMode::PingPong : LoopMode::Cycle)
+            && edited.keyframes.loopOutMode(secondName) == (swapped ? LoopMode::Cycle : LoopMode::PingPong)
+            && edited.keyframes.valueAt(swapped ? movedRadius : blurRadius, 1.0) == 9.0
+            && !edited.keyframes.hasTrack(swapped ? blurRadius : movedRadius);
+    };
+    const auto sendMouse = [&](QEvent::Type type, QPoint pos, Qt::MouseButton button, Qt::MouseButtons buttons) {
+        QMouseEvent event(type, pos, track->mapToGlobal(pos), button, buttons, Qt::NoModifier);
+        QApplication::sendEvent(track, &event);
+    };
+    const auto press = [&](QPoint pos, Qt::MouseButton button) {
+        sendMouse(QEvent::MouseButtonPress, pos, button, button);
+    };
+    const auto release = [&](QPoint pos) {
+        sendMouse(QEvent::MouseButtonRelease, pos, Qt::LeftButton, Qt::NoButton);
+    };
+    const auto actionNamed = [](const QMenu &menu, const QString &text) -> QAction * {
+        for (auto *action : menu.actions()) {
+            if (action->text() == text)
+                return action;
+        }
+        return nullptr;
+    };
+    const auto useMenu = [&](QPoint pos, Qt::MouseButton button, const QString &name,
+                             const std::function<bool(QMenu &)> &interact) {
+        bool handled = false;
+        QObject driver;
+        QTimer::singleShot(0, &driver, [&] {
+            if (auto *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget())) {
+                const auto closeMenu = qScopeGuard([menu] { menu->close(); });
+                handled = menu->objectName() == name && interact(*menu);
+            }
+        });
+        press(pos, button);
+        return handled;
+    };
+    const QString contextName = QStringLiteral("EffectPillContextMenu");
+    const QString quickAddName = QStringLiteral("QuickAddEffectMenu");
+    const int y = track->rowHeight() - 14;
+    const QPoint firstPill(track->clipStartX(0) + 13, y);
+    QFont font = track->font();
+    font.setPixelSize(11);
+    font.setBold(true);
+    const QPoint secondPill = firstPill
+        + QPoint(QFontMetrics(font).horizontalAdvance(VideoEffect::typeName(VideoEffectType::Blur)) + 15, 0);
+    QSignalSpy opened(&timeline, &Timeline::clipEffectsBadgeClicked);
+    if (!useMenu(firstPill, Qt::RightButton, contextName, [&](QMenu &menu) {
+            auto *later = actionNamed(menu, QStringLiteral("後ろへ移動"));
+            if (!later || !later->isEnabled())
+                return false;
+            later->trigger();
+            return true;
+        }) || !matchesOrder(true))
+        return QStringLiteral("moving a pill later did not reorder its effects and keyframes");
+    timeline.undo();
+    if (!matchesOrder(false))
+        return QStringLiteral("undo did not restore the context-menu reorder");
+
+    press(secondPill, Qt::LeftButton);
+    sendMouse(QEvent::MouseMove, firstPill, Qt::NoButton, Qt::LeftButton);
+    const bool unchangedBeforeDrop = matchesOrder(false);
+    release(firstPill);
+    if (!unchangedBeforeDrop || !matchesOrder(true) || !opened.isEmpty())
+        return QStringLiteral("effect pill drag did not reorder the effects and keyframes on drop");
+    timeline.undo();
+    if (!matchesOrder(false))
+        return QStringLiteral("undo did not restore the drag reorder");
+
+    press(firstPill, Qt::LeftButton);
+    const bool deferred = opened.isEmpty();
+    release(firstPill);
+    if (!deferred || opened.size() != 1 || opened.first().first().toInt() != 0 || track->selectedClip() != 0)
+        return QStringLiteral("clicking a draggable pill did not select the clip and open Effect Controls");
+
+    const QPoint jitteredPill = firstPill + QPoint(3, 2);
+    for (const bool sendMove : {false, true}) {
+        opened.clear();
+        track->setSelectedClip(1);
+        press(firstPill, Qt::LeftButton);
+        if (sendMove)
+            sendMouse(QEvent::MouseMove, jitteredPill, Qt::NoButton, Qt::LeftButton);
+        const bool deferredWithJitter = opened.isEmpty();
+        release(jitteredPill);
+        if (!deferredWithJitter || opened.size() != 1 || opened.first().first().toInt() != 0
+            || track->selectedClip() != 0 || !matchesOrder(false))
+            return QStringLiteral("small pointer movement prevented a draggable pill click on release");
+    }
+
+    const QString addText = QStringLiteral("エフェクトを追加");
+    const QString grayscale = VideoEffect::typeName(VideoEffectType::Grayscale);
+    const auto addViaContextMenu = [&](bool locked) {
+        return useMenu(firstPill, Qt::RightButton, contextName, [&](QMenu &menu) {
+            auto *add = actionNamed(menu, addText);
+            if (!add || !add->menu() || add->isEnabled() == locked)
+                return false;
+            auto *effect = actionNamed(*add->menu(), grayscale);
+            if (!effect || effect->isEnabled() == locked)
+                return false;
+            effect->trigger();
+            return true;
+        });
+    };
+    if (!addViaContextMenu(false) || track->clips().first().effects.size() != 3
+        || track->clips().first().effects.last().type != VideoEffectType::Grayscale)
+        return QStringLiteral("adding Grayscale from the pill context menu failed");
+    timeline.undo();
+    if (!matchesOrder(false))
+        return QStringLiteral("undo did not restore the context-menu add");
+    track->setLocked(true);
+    if (!addViaContextMenu(true) || !matchesOrder(false))
+        return QStringLiteral("the locked pill context menu allowed an effect to be added");
+    track->setLocked(false);
+
+    // Quick Add follows every visible pill, including the keyframe badge.
+    int populatedPlusX = track->clipStartX(0) + 16;
+    const QFontMetrics metrics(font);
+    for (const auto &badge : collectClipBadges(track->clips().first(), false))
+        populatedPlusX += metrics.horizontalAdvance(badge.label) + 15;
+    const QPoint populatedPlus(populatedPlusX, y);
+    const QPoint plus(track->clipStartX(1) + 16, y);
+    const auto grabPlus = [track](QPoint pos) {
+        return track->grab(QRect(pos - QPoint(4, 4), QSize(9, 9))).toImage();
+    };
+    QEvent leave(QEvent::Leave);
+    QApplication::sendEvent(track, &leave);
+    const QImage populatedIdle = grabPlus(populatedPlus);
+    const QImage emptyIdle = grabPlus(plus);
+    sendMouse(QEvent::MouseMove, populatedPlus, Qt::NoButton, Qt::NoButton);
+    const QImage populatedHovered = grabPlus(populatedPlus);
+    if (populatedIdle.isNull() || emptyIdle.isNull() || populatedHovered.isNull()
+        || populatedHovered == populatedIdle || grabPlus(plus) != emptyIdle)
+        return QStringLiteral("hovering the clip with effects did not paint its plus button exclusively");
+    sendMouse(QEvent::MouseMove, plus, Qt::NoButton, Qt::NoButton);
+    const QImage emptyHovered = grabPlus(plus);
+    if (emptyHovered.isNull() || emptyHovered == emptyIdle || grabPlus(populatedPlus) != populatedIdle)
+        return QStringLiteral("hovering the empty clip did not move the painted plus button");
+
+    const auto dismissMenu = [](QMenu &) { return true; };
+    if (useMenu(populatedPlus, Qt::LeftButton, quickAddName, dismissMenu))
+        return QStringLiteral("a hidden plus button on the clip with effects accepted a click");
+    release(populatedPlus);
+
+    sendMouse(QEvent::MouseMove, populatedPlus, Qt::NoButton, Qt::NoButton);
+    if (useMenu(plus, Qt::LeftButton, quickAddName, dismissMenu))
+        return QStringLiteral("a hidden plus button on the empty clip accepted a click");
+    release(plus);
+
+    sendMouse(QEvent::MouseMove, populatedPlus, Qt::NoButton, Qt::NoButton);
+    if (!useMenu(populatedPlus, Qt::RightButton, QString{}, [&](QMenu &menu) {
+            return actionNamed(menu, QStringLiteral("メニューをカスタマイズ…")) != nullptr;
+        }))
+        return QStringLiteral("right-clicking the hovered plus did not open the regular clip context menu");
+    sendMouse(QEvent::MouseMove, populatedPlus, Qt::NoButton, Qt::NoButton);
+    if (!useMenu(populatedPlus, Qt::LeftButton, quickAddName, dismissMenu))
+        return QStringLiteral("the hovered plus button on the clip with effects did not open Quick Add");
+
+    sendMouse(QEvent::MouseMove, plus, Qt::NoButton, Qt::NoButton);
+    const QString glow = VideoEffect::typeName(VideoEffectType::Glow);
+    if (!useMenu(plus, Qt::LeftButton, quickAddName, [&](QMenu &menu) {
+            auto *action = actionNamed(menu, glow);
+            if (!action || !action->isEnabled())
+                return false;
+            action->trigger();
+            return true;
+        }) || track->clips().at(1).effects.size() != 1
+        || track->clips().at(1).effects.first().type != VideoEffectType::Glow || !matchesOrder(false))
+        return QStringLiteral("the hovered clip's plus button did not add Glow to that clip");
+    timeline.undo();
+    if (!matchesOrder(false) || !track->clips().at(1).effects.isEmpty())
+        return QStringLiteral("undo did not restore the plus-button add");
+
+    sendMouse(QEvent::MouseMove, plus, Qt::NoButton, Qt::NoButton);
+    if (!useMenu(plus, Qt::LeftButton, quickAddName, [&](QMenu &menu) {
+            auto *action = actionNamed(menu, glow);
+            if (!action || !action->isEnabled())
+                return false;
+            track->setLocked(true);
+            action->trigger();
+            return true;
+        }) || !track->clips().at(1).effects.isEmpty())
+        return QStringLiteral("the plus menu did not reject an add after its track was locked");
     return {};
 }
 
 QString checkAudioFadeHandles()
 {
+    const bool envelopeEditMode = TimelineTrack::envelopeEditMode();
+    const auto restoreEnvelopeMode = qScopeGuard([envelopeEditMode] {
+        TimelineTrack::setEnvelopeEditMode(envelopeEditMode);
+    });
+    TimelineTrack::setEnvelopeEditMode(false);
+
     Timeline timeline;
     auto &track = *timeline.audioTracks().first();
     track.setRowHeight(72);
@@ -545,6 +813,106 @@ QString checkAudioFadeHandles()
         || current().trailOut.type != T::CrossDissolve || current().trailOut.duration != 1.0
         || !committed(4, fadeInLabel))
         return QStringLiteral("audio fade-in did not clamp to 3.0s before the trailing cross dissolve");
+
+    clip.trailOut = {T::FadeOut, -1.0};
+    track.setClips({clip});
+    press(left + QPoint(6, 0));
+    move(pastRight);
+    release(pastRight);
+    if (current().leadIn.type != T::FadeIn || current().leadIn.duration != current().effectiveDuration()
+        || current().trailOut.duration != -1.0 || !committed(5, fadeInLabel))
+        return QStringLiteral("negative fade-out duration extended the available fade-in beyond the clip");
+
+    clip.trailOut = {};
+    clip.volumeEnvelope = {{0.0, audio::kMaxClipGain}, {clip.effectiveDuration(), audio::kMaxClipGain}};
+    track.setClips({clip});
+    track.clearClipSelection();
+    // Both positions are inside the fade handle and keyframe hit radii.
+    const QPoint keyframeHoverPositions[] = {left + QPoint(3, -3), right + QPoint(-3, -3)};
+    for (const auto &pos : keyframeHoverPositions) {
+        sendMouse(QEvent::MouseMove, pos, Qt::NoButton, Qt::NoButton);
+        if (track.cursor().shape() != Qt::SizeHorCursor)
+            return QStringLiteral("expected a fade cursor over the overlapping hit region with envelope editing off");
+    }
+    track.setSelectedClip(0);
+    TimelineTrack::setEnvelopeEditMode(true);
+    for (const auto &pos : keyframeHoverPositions) {
+        sendMouse(QEvent::MouseMove, pos, Qt::NoButton, Qt::NoButton);
+        if (track.cursor().shape() == Qt::SizeHorCursor)
+            return QStringLiteral("envelope keyframe hover showed a horizontal resize cursor");
+    }
+
+    TimelineTrack::setEnvelopeEditMode(false);
+    clip.volumeEnvelope.clear();
+    clip.leadIn = {T::FadeIn, 0.5};
+    track.setClips({clip});
+    timeline.saveUndoState(QStringLiteral("Audio fade curve fixture"));
+
+    const auto rightClickFade = [&](const QString &actionText, bool locked) {
+        QString failure = QStringLiteral("right-click did not open the audio fade curve menu");
+        QObject driver;
+        QTimer::singleShot(0, &driver, [&] {
+            auto *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget());
+            if (!menu)
+                return;
+            const auto closeMenu = qScopeGuard([menu] { menu->close(); });
+            if (menu->objectName() != QStringLiteral("AudioFadeCurveMenu"))
+                return;
+
+            QAction *chosen = nullptr;
+            int curveCount = 0;
+            int actionCount = 0;
+            for (auto *action : menu->actions()) {
+                if (action->isSeparator())
+                    continue;
+                ++actionCount;
+                if (action->isEnabled() == locked) {
+                    failure = QStringLiteral("audio fade action has incorrect lock state: %1").arg(action->text());
+                    return;
+                }
+                if (action->isCheckable()) {
+                    ++curveCount;
+                    const bool isDefault = action->text() == QStringLiteral("イコールパワー (既定)");
+                    if (action->isChecked() != isDefault) {
+                        failure = QStringLiteral("audio fade menu did not check the default curve");
+                        return;
+                    }
+                }
+                if (action->text() == actionText)
+                    chosen = action;
+            }
+            if (curveCount != 4 || actionCount != 5 || (!locked && !chosen)) {
+                failure = QStringLiteral("audio fade curve menu has incorrect actions");
+                return;
+            }
+            if (chosen)
+                chosen->trigger();
+            failure.clear();
+        });
+        const QPoint pos(track.clipStartX(0) + qRound(clip.leadIn.duration * track.pixelsPerSecond()), 6);
+        sendMouse(QEvent::MouseButtonPress, pos, Qt::RightButton, Qt::RightButton);
+        sendMouse(QEvent::MouseButtonRelease, pos, Qt::RightButton, Qt::NoButton);
+        return failure;
+    };
+
+    if (const QString failure = rightClickFade(QStringLiteral("S字カーブ"), false); !failure.isEmpty())
+        return failure;
+    if (current().leadIn.easing != TransitionEasing::EaseInOut)
+        return QStringLiteral("audio fade menu did not apply the S-curve");
+    timeline.undo();
+    if (current().leadIn.easing != TransitionEasing::Linear || current().leadIn.type != T::FadeIn
+        || current().leadIn.duration != clip.leadIn.duration)
+        return QStringLiteral("undo did not restore the original audio fade curve");
+
+    timeline.setTrackLocked(TrackKind::Audio, 0, true);
+    if (const QString failure = rightClickFade({}, true); !failure.isEmpty())
+        return failure;
+    timeline.setTrackLocked(TrackKind::Audio, 0, false);
+
+    if (const QString failure = rightClickFade(QStringLiteral("フェードを削除"), false); !failure.isEmpty())
+        return failure;
+    if (current().leadIn.type != T::None || current().leadIn.duration != 0.0)
+        return QStringLiteral("audio fade menu did not remove the fade");
     return {};
 }
 
@@ -696,6 +1064,8 @@ QString checkTimelineVisualBadgesAndWaveform()
         return fadeFailure;
     if (const QString menuFailure = checkEffectPillContextMenu(); !menuFailure.isEmpty())
         return menuFailure;
+    if (const QString effectFailure = checkEffectPillReorderAndQuickAdd(); !effectFailure.isEmpty())
+        return effectFailure;
 
     track.setClips({clip});
     for (double pps : {20., 5.}) {
@@ -1050,6 +1420,14 @@ QString checkWindowGates(QString &guideFailure)
     }
 
     {
+        // Restart with the versioned, empty color preset saved by the migration above.
+        MainWindow restartedWindow;
+        auto *grading = restartedWindow.findChild<ColorGradingPanel *>(QStringLiteral("ColorGradingPanel"));
+        if (!grading || grading->isHidden() || restartedWindow.dockWidgetArea(grading) != Qt::RightDockWidgetArea)
+            return QStringLiteral("restarting with the empty color preset did not show Color Grading");
+    }
+
+    {
         workspace::WorkspaceManager workspaces;
         workspaces.ensureDefaults();
         workspaces.addOrUpdate(colorPreset, rightDockState, QByteArray());
@@ -1134,6 +1512,9 @@ QString checkWindowGates(QString &guideFailure)
     auto *dock = restartedWindow.findChild<QDockWidget *>(dockName);
     if (!dock || restartedWindow.dockWidgetArea(dock) != Qt::RightDockWidgetArea)
         return QStringLiteral("editing workspace saved after migration was lost without closeEvent");
+    const auto *grading = restartedWindow.findChild<ColorGradingPanel *>(QStringLiteral("ColorGradingPanel"));
+    if (!grading || !grading->isHidden())
+        return QStringLiteral("restarting in the editing workspace opened Color Grading");
     return {};
 }
 

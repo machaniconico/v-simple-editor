@@ -22263,7 +22263,7 @@ void MainWindow::restoreWindowState()
         && restoreState(windowState);
     if (!restoredWindowState)
         applyDefaultWorkspacePreset(QStringLiteral("編集"));
-    // カラーグレーディングパネルは常に非表示で起動
+    // ウィンドウ状態から復元されたカラーグレーディングパネルを閉じる。
     if (m_colorGradingPanel)
         m_colorGradingPanel->close();
     if (m_mainSplitter && settings.contains("splitterState")) {
@@ -22521,8 +22521,9 @@ void MainWindow::loadWorkspacesFromSettings()
         m_workspaces.ensureDefaults();
 
     const QString editPreset = QStringLiteral("編集");
+    const QString colorPreset = QStringLiteral("カラー");
     const QStringList presetNames{editPreset, QStringLiteral("エフェクト"),
-                                  QStringLiteral("カラー"), QStringLiteral("オーディオ")};
+                                  colorPreset, QStringLiteral("オーディオ")};
     const QString last = m_workspaces.currentName();
     const bool useEditingLayout = settings.value("dockLayoutVersion", 1).toInt() < kDockLayoutVersion
         && (last.isEmpty() || presetNames.contains(last));
@@ -22552,11 +22553,17 @@ void MainWindow::loadWorkspacesFromSettings()
     if (useEditingLayout && last != editPreset)
         return;
 
-    // 移行対象の既定プリセットは geometry が空でも適用する。
-    const bool restoreDefaultPreset = migrateWorkspaces && !useEditingLayout && presetNames.contains(last);
     if (!last.isEmpty()) {
         const workspace::Workspace *w = m_workspaces.get(last);
-        if (w && (restoreDefaultPreset || !w->windowState.isEmpty() || !w->geometry.isEmpty())) {
+        if (!w)
+            return;
+        const bool hasSavedLayout = !w->windowState.isEmpty() || !w->geometry.isEmpty();
+        // 起動時は親ウィンドウも非表示なので、ドック自身の非表示状態を確認する。
+        const bool reopenColorPreset = last == colorPreset && m_colorGradingPanel
+            && m_colorGradingPanel->isHidden() && !hasSavedLayout;
+        const bool restoreDefaultPreset = !useEditingLayout && presetNames.contains(last)
+            && (migrateWorkspaces || reopenColorPreset);
+        if (restoreDefaultPreset || hasSavedLayout) {
             const QVariant previous = property("suppressToolGuideOnce");
             setProperty("suppressToolGuideOnce", true);
             const auto restoreGuide = qScopeGuard([this, previous] {

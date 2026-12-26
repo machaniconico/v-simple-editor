@@ -76,6 +76,60 @@ QString volumeExpressionForEntry(const PlaybackEntry &entry)
     return expr;
 }
 
+QString cubicFadeExpression(const QString &progress, TransitionEasing easing)
+{
+    // The progress is clamped before applying the same cubic curves as applyEasing().
+    switch (easing) {
+    case TransitionEasing::EaseIn:
+        return QStringLiteral("pow(%1,3)").arg(progress);
+    case TransitionEasing::EaseOut:
+        return QStringLiteral("1-pow(1-%1,3)").arg(progress);
+    case TransitionEasing::EaseInOut:
+        return QStringLiteral("if(lt(%1,0.5),4*pow(%1,3),1-4*pow(1-%1,3))").arg(progress);
+    case TransitionEasing::Linear:
+        return progress;
+    }
+    return progress;
+}
+
+struct EntryVolumeAndFades {
+    QString volumeExpression;
+    TransitionType leadInType;
+    TransitionType trailOutType;
+
+    void adjustFadeFrameSize(QString &chain, const PlaybackEntry &entry) const
+    {
+        // Only fades folded into volume need finer timestamps. At 48 kHz,
+        // eval=frame then holds gain for 1.33 ms instead of up to 85 ms.
+        if (leadInType != entry.leadInType || trailOutType != entry.trailOutType)
+            chain.replace(QStringLiteral("volume='"), QStringLiteral("asetnsamples=n=64:p=0,volume='"));
+    }
+};
+
+EntryVolumeAndFades entryVolumeAndFades(const PlaybackEntry &entry, double clipDuration)
+{
+    EntryVolumeAndFades result{volumeExpressionForEntry(entry), entry.leadInType, entry.trailOutType};
+    // PostFx single-quotes the whole volume expression and sets eval=frame.
+    // Function argument commas go inside those quotes without backslashes.
+    if (entry.leadInType == TransitionType::FadeIn && entry.leadInEasing != TransitionEasing::Linear
+        && std::isfinite(entry.leadInDuration) && entry.leadInDuration > 0.0) {
+        const QString progress = QStringLiteral("clip(t/%1,0,1)")
+            .arg(QString::number(entry.leadInDuration, 'g', 15));
+        result.volumeExpression = QStringLiteral("(%1)*(%2)")
+            .arg(result.volumeExpression, cubicFadeExpression(progress, entry.leadInEasing));
+        result.leadInType = TransitionType::None;
+    }
+    if (entry.trailOutType == TransitionType::FadeOut && entry.trailOutEasing != TransitionEasing::Linear
+        && std::isfinite(entry.trailOutDuration) && entry.trailOutDuration > 0.0) {
+        const QString progress = QStringLiteral("clip((%1-t)/%2,0,1)")
+            .arg(QString::number(clipDuration, 'g', 15), QString::number(entry.trailOutDuration, 'g', 15));
+        result.volumeExpression = QStringLiteral("(%1)*(%2)")
+            .arg(result.volumeExpression, cubicFadeExpression(progress, entry.trailOutEasing));
+        result.trailOutType = TransitionType::None;
+    }
+    return result;
+}
+
 QString exportAudioFilterChainForEntry(int inputIndex,
                                        const PlaybackEntry &entry,
                                        AudioChannelMode channelMode,
@@ -83,21 +137,29 @@ QString exportAudioFilterChainForEntry(int inputIndex,
                                        double rampFactor)
 {
     const int delayMs = qMax(0, qRound(entry.timelineStart * 1000.0));
-    return buildExportAudioMixEntryFilterChain(
+    const QString clipIn = audioexport::ffmpegNumber(entry.clipIn);
+    const QString clipOut = audioexport::ffmpegNumber(entry.clipOut);
+    const double timelineLength = entry.timelineEnd - entry.timelineStart;
+    const double clipDuration = exportAudioMixEntryClipDuration(clipIn.toDouble(), clipOut.toDouble(),
+        entry.speed, reversed, rampFactor, timelineLength);
+    const auto fades = entryVolumeAndFades(entry, clipDuration);
+    QString chain = buildExportAudioMixEntryFilterChain(
         inputIndex,
-        audioexport::ffmpegNumber(entry.clipIn),
-        audioexport::ffmpegNumber(entry.clipOut),
+        clipIn,
+        clipOut,
         delayMs,
-        volumeExpressionForEntry(entry),
+        fades.volumeExpression,
         channelMode,
         reversed,
         entry.speed,
-        entry.leadInType,
+        fades.leadInType,
         entry.leadInDuration,
-        entry.trailOutType,
+        fades.trailOutType,
         entry.trailOutDuration,
         rampFactor,
-        entry.timelineEnd - entry.timelineStart);
+        timelineLength);
+    fades.adjustFadeFrameSize(chain, entry);
+    return chain;
 }
 
 // The track-FX path's clip wav (PreFx) and post-DSP (PostFx) chains of plan entry i.
@@ -119,13 +181,16 @@ QString trackFxPostChain(const audioexport::MixPlan &plan, int i)
     const bool fixedPointFades = !reversed && std::isfinite(rampFactor) && rampFactor > 0.0
         && std::abs(rampFactor - 1.0) > 1e-9
         && std::isfinite(timelineLength) && timelineLength > 0.0;
-    return buildExportAudioMixEntryPostFxFilterChain(i,
+    const double clipDuration = exportAudioMixEntryClipDuration(entry.clipIn, entry.clipOut,
+        entry.speed, reversed, rampFactor, timelineLength);
+    const auto fades = entryVolumeAndFades(entry, clipDuration);
+    QString chain = buildExportAudioMixEntryPostFxFilterChain(i,
         qMax(0, qRound(entry.timelineStart * 1000.0)),
-        volumeExpressionForEntry(entry),
-        exportAudioMixEntryClipDuration(entry.clipIn, entry.clipOut, entry.speed,
-            reversed, rampFactor, timelineLength),
-        entry.leadInType, entry.leadInDuration, entry.trailOutType, entry.trailOutDuration,
+        fades.volumeExpression, clipDuration,
+        fades.leadInType, entry.leadInDuration, fades.trailOutType, entry.trailOutDuration,
         fixedPointFades);
+    fades.adjustFadeFrameSize(chain, entry);
+    return chain;
 }
 } // namespace
 

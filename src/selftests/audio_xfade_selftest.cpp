@@ -1,4 +1,5 @@
 #include "SelftestRegistry.h"
+#include "../AudioExportMix.h"
 #include "../Timeline.h"
 #include "../UndoManager.h"
 #include "../AudioMixer.h"
@@ -169,13 +170,15 @@ QString entryFilter(const PlaybackEntry &e, int index)
         e.speed, e.leadInType, e.leadInDuration, e.trailOutType, e.trailOutDuration);
 }
 
+constexpr quint32 toneFrames = 8 * 48000;
+
 bool writeTone(const QString &path, double hz)
 {
     QFile file(path);
     if (!file.open(QIODevice::WriteOnly)) return false;
     QDataStream out(&file);
     out.setByteOrder(QDataStream::LittleEndian);
-    constexpr quint32 frames = 8 * 48000;
+    constexpr quint32 frames = toneFrames;
     out.writeRawData("RIFF", 4);
     out << quint32(36 + frames * 2);
     out.writeRawData("WAVEfmt ", 8);
@@ -186,6 +189,62 @@ bool writeTone(const QString &path, double hz)
     for (quint32 i = 0; i < frames; ++i)
         out << qint16(std::lround(8192.0 * std::sin(6.283185307179586 * hz * i / 48000.0)));
     return out.status() == QDataStream::Ok && file.flush();
+}
+
+bool smoothEaseOutExport()
+{
+    QTemporaryDir dir;
+    const QString input = dir.filePath(QStringLiteral("tone.wav"));
+    const QString output = dir.filePath(QStringLiteral("fade.pcm"));
+    // At 12 kHz every odd sample has the same absolute amplitude before fading.
+    if (!dir.isValid() || !writeTone(input, 12000.0))
+        return false;
+
+    PlaybackEntry entry;
+    entry.clipOut = entry.timelineEnd = toneFrames / 48000.0;
+    entry.leadInType = TransitionType::FadeIn;
+    entry.trailOutType = TransitionType::FadeOut;
+    entry.leadInEasing = entry.trailOutEasing = TransitionEasing::EaseOut;
+    entry.leadInDuration = entry.trailOutDuration = 0.5;
+    audioexport::MixPlan plan;
+    plan.entries = {entry};
+    for (const auto chainForEntry : {audioexport::singleChainForTest, audioexport::trackFxPostChainForTest}) {
+        const QString chain = chainForEntry(plan, 0);
+        QString error;
+        if (!audioexport::runFfmpegForAudioMix({
+                QStringLiteral("-y"), QStringLiteral("-i"), input,
+                QStringLiteral("-filter_complex"), chain, QStringLiteral("-map"), QStringLiteral("[a0]"),
+                QStringLiteral("-ac"), QStringLiteral("1"), QStringLiteral("-f"), QStringLiteral("s16le"),
+                output}, &error)) {
+            std::fprintf(stderr, "G14 %s\n", qPrintable(error));
+            return false;
+        }
+        QFile file(output);
+        if (!file.open(QIODevice::ReadOnly) || file.size() != 2 * toneFrames)
+            return false;
+        const QByteArray pcm = file.readAll();
+        if (pcm.size() != 2 * toneFrames)
+            return false;
+        const auto amplitude = [&](int frame) {
+            return std::abs(int(qFromLittleEndian<qint16>(pcm.constData() + 2 * frame)));
+        };
+        const double steady = amplitude(toneFrames / 2 + 1);
+        if (steady < 1000)
+            return false;
+        // Maximum EaseOut slope is 3. A 64-sample hold costs at most
+        // 3 * 64 / 24000 = 0.008 gain, plus PCM rounding.
+        for (int i = 1; i < 24000; i += 2) {
+            const double first = amplitude(i) / steady;
+            const double last = amplitude(toneFrames - i) / steady;
+            const double expected = applyEasing(i / 24000.0, TransitionEasing::EaseOut);
+            if (std::abs(first - expected) > 0.009 || std::abs(last - expected) > 0.009) {
+                std::fprintf(stderr, "G14 offset=%d first=%g last=%g expected=%g chain=%s\n",
+                             i, first, last, expected, qPrintable(chain));
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 // Explicit-instantiation access is confined to this test: transport is set
@@ -541,6 +600,65 @@ int runAudioXfadeSelftest()
          aa.size() == 2 && !va.isEmpty() && va[0].size() == 2
          && near(aa[1].timelineStart, 4.5)
          && near(aa[1].timelineStart, va[0][1].timelineStart), passed, failed);
+
+    // The source span is eight seconds, but the ramped clip is cut to three.
+    PlaybackEntry fadeEntry;
+    fadeEntry.clipIn = 1.0;
+    fadeEntry.clipOut = 9.0;
+    fadeEntry.timelineStart = 2.0;
+    fadeEntry.timelineEnd = 5.0;
+    fadeEntry.volume = 0.75;
+    fadeEntry.leadInType = TransitionType::FadeIn;
+    fadeEntry.leadInDuration = 0.75;
+    fadeEntry.trailOutType = TransitionType::FadeOut;
+    fadeEntry.trailOutDuration = 0.5;
+
+    bool legacyFades = true;
+    bool easedFades = true;
+    const QString fineVolume = QStringLiteral("asetnsamples=n=64:p=0,volume='");
+    for (const auto chainForEntry : {audioexport::singleChainForTest, audioexport::trackFxPostChainForTest}) {
+        audioexport::MixPlan plan;
+        plan.rampFactors = {2.0};
+        plan.entries = {fadeEntry};
+        auto &entry = plan.entries[0];
+        const QString linear = chainForEntry(plan, 0);
+        legacyFades &= !linear.contains(QStringLiteral("asetnsamples"));
+        legacyFades &= linear.endsWith(QStringLiteral("volume='0.750000':eval=frame,"
+            "afade=t=in:curve=qsin:d=0.75,afade=t=out:curve=qsin:st=2.5:d=0.5,adelay=2000:all=1[a0]"));
+
+        entry.leadInEasing = entry.trailOutEasing = TransitionEasing::EaseInOut;
+        const QString easeInOut = chainForEntry(plan, 0);
+        easedFades &= easeInOut.contains(fineVolume);
+        easedFades &= easeInOut != linear && !easeInOut.contains(QStringLiteral("afade="))
+            && easeInOut.endsWith(QStringLiteral("volume='((0.750000)*"
+                "(if(lt(clip(t/0.75,0,1),0.5),4*pow(clip(t/0.75,0,1),3),1-4*pow(1-clip(t/0.75,0,1),3))))*"
+                "(if(lt(clip((3-t)/0.5,0,1),0.5),4*pow(clip((3-t)/0.5,0,1),3),"
+                "1-4*pow(1-clip((3-t)/0.5,0,1),3)))':eval=frame,adelay=2000:all=1[a0]"));
+
+        entry.leadInType = entry.trailOutType = TransitionType::CrossDissolve;
+        legacyFades &= chainForEntry(plan, 0) == linear;
+
+        entry = fadeEntry;
+        entry.leadInEasing = TransitionEasing::EaseIn;
+        entry.trailOutEasing = TransitionEasing::EaseOut;
+        const QString easeInAndOut = chainForEntry(plan, 0);
+        easedFades &= easeInAndOut.contains(fineVolume);
+        easedFades &= easeInAndOut != easeInOut && !easeInAndOut.contains(QStringLiteral("afade="))
+            && easeInAndOut.endsWith(QStringLiteral("volume='((0.750000)*(pow(clip(t/0.75,0,1),3)))*"
+                "(1-pow(1-clip((3-t)/0.5,0,1),3))':eval=frame,adelay=2000:all=1[a0]"));
+
+        entry.leadInEasing = TransitionEasing::Linear;
+        const QString mixed = chainForEntry(plan, 0);
+        easedFades &= mixed.contains(fineVolume);
+        easedFades &= mixed.endsWith(QStringLiteral("volume='(0.750000)*(1-pow(1-clip((3-t)/0.5,0,1),3))'"
+            ":eval=frame,afade=t=in:curve=qsin:d=0.75,adelay=2000:all=1[a0]"));
+    }
+    gate(12, "both export paths preserve qsin for linear fades and overlap transitions",
+         legacyFades, passed, failed);
+    gate(13, "both export paths multiply clip gain by the selected cubic fade curves",
+         easedFades, passed, failed);
+    gate(14, "FFmpeg EaseOut PCM follows both fade edges at 48 kHz on both export paths",
+         smoothEaseOutExport(), passed, failed);
 
     std::fprintf(stderr, "summary: %d PASS, %d FAIL\n", passed, failed);
     selftests::reportTally(passed, failed, 0);

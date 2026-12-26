@@ -56,6 +56,7 @@
 #include <limits>
 #include <numeric>
 #include <utility>
+#include <QActionGroup>
 #include <QFileInfo>
 #include <QPointer>
 #include <QSignalBlocker>
@@ -380,6 +381,22 @@ double audioFadeDuration(const ClipInfo &clip, bool isLeadIn)
     return transition.type == audioFadeType(isLeadIn) ? qMax(0.0, transition.duration) : 0.0;
 }
 
+double audioFadeCurveGain(double t, TransitionEasing easing)
+{
+    return easing == TransitionEasing::Linear ? std::sqrt(t) : applyEasing(t, easing);
+}
+
+QString audioFadeCurveName(TransitionEasing easing)
+{
+    switch (easing) {
+    case TransitionEasing::EaseIn: return QStringLiteral("スローイン");
+    case TransitionEasing::EaseOut: return QStringLiteral("スローアウト");
+    case TransitionEasing::EaseInOut: return QStringLiteral("S字カーブ");
+    case TransitionEasing::Linear: return QStringLiteral("イコールパワー");
+    }
+    return {};
+}
+
 bool hasAudioFadeHandles(const TimelineTrack &track, int clipWidth)
 {
     return track.isAudioTrack() && clipWidth >= 28 && track.rowHeight() >= 28;
@@ -420,10 +437,36 @@ int paintedClipWidth(const ClipInfo &clip, double pps)
     return qMax(20, int(qMin(2000000.0, clip.effectiveDuration() * pps)));
 }
 
-std::optional<bool> audioFadeHandleAt(const TimelineTrack &track, int clipIndex, const QPoint &pos)
+std::optional<int> envelopeKeyframeAt(const TimelineTrack &track, int clipIndex, const QPoint &pos)
 {
-    if (!track.isAudioTrack() || track.isLocked() || clipIndex < 0
+    if (!track.isAudioTrack() || clipIndex < 0 || clipIndex >= track.clipCount())
+        return std::nullopt;
+    const auto &clip = track.clips().at(clipIndex);
+    const double duration = clip.effectiveDuration();
+    if (duration <= 0.0)
+        return std::nullopt;
+    const int width = paintedClipWidth(clip, track.pixelsPerSecond());
+    const int localX = pos.x() - track.clipStartX(clipIndex);
+    if (localX < 0 || localX > width)
+        return std::nullopt;
+    for (int i = 0; i < clip.volumeEnvelope.size(); ++i) {
+        const auto &point = clip.volumeEnvelope.at(i);
+        const double dx = localX - qBound(0.0, point.time / duration, 1.0) * width;
+        const double dy = pos.y() - envelopeGainToY(point.gain, track.rowHeight());
+        if (dx * dx + dy * dy <= kEnvelopeHitRadiusPx * kEnvelopeHitRadiusPx)
+            return i;
+    }
+    return std::nullopt;
+}
+
+std::optional<bool> audioFadeHandleAt(const TimelineTrack &track, int clipIndex, const QPoint &pos,
+                                      bool allowLocked = false)
+{
+    if (!track.isAudioTrack() || (track.isLocked() && !allowLocked)
+        || clipIndex < 0 || clipIndex >= track.clipCount()
         || qAbs(pos.y() - kAudioFadeHandleY) > kAudioFadeHitRadius)
+        return std::nullopt;
+    if (g_envelopeEditMode && envelopeKeyframeAt(track, clipIndex, pos))
         return std::nullopt;
     const auto &clip = track.clips().at(clipIndex);
     const int width = paintedClipWidth(clip, track.pixelsPerSecond());
@@ -438,13 +481,24 @@ std::optional<bool> audioFadeHandleAt(const TimelineTrack &track, int clipIndex,
     return std::nullopt;
 }
 
-QString audioFadeTip(bool isLeadIn, double duration, bool dragging)
+std::optional<bool> activeAudioFadeHandleAt(const TimelineTrack &track, int clipIndex, const QPoint &pos)
+{
+    const auto edge = audioFadeHandleAt(track, clipIndex, pos, /*allowLocked=*/true);
+    if (edge && audioFadeDuration(track.clips().at(clipIndex), *edge) > 0.0)
+        return edge;
+    return std::nullopt;
+}
+
+QString audioFadeTip(bool isLeadIn, double duration, TransitionEasing easing, bool dragging)
 {
     const QString name = isLeadIn ? QStringLiteral("フェードイン") : QStringLiteral("フェードアウト");
+    if (duration > 0.0) {
+        const QString value = QStringLiteral("%1: %2s（%3）")
+            .arg(name).arg(duration, 0, 'f', 2).arg(audioFadeCurveName(easing));
+        return dragging ? value : value + QStringLiteral(" ドラッグで調整 / 右クリックでカーブ変更");
+    }
     if (dragging)
-        return QStringLiteral("%1: %2s").arg(name).arg(duration, 0, 'f', 2);
-    if (duration > 0.0)
-        return QStringLiteral("%1: %2s（ドラッグで調整）").arg(name).arg(duration, 0, 'f', 2);
+        return QStringLiteral("%1: 0.00s").arg(name);
     return isLeadIn ? QStringLiteral("フェードイン: なし（右へドラッグして追加）")
                     : QStringLiteral("フェードアウト: なし（左へドラッグして追加）");
 }
@@ -498,23 +552,74 @@ void cancelAudioFadeDrag()
     resetAudioFadeDrag();
 }
 
+constexpr int kEffectPillDragThreshold = 5;
+
+struct StaticEffectPillDragState {
+    QPointer<TimelineTrack> track;
+    int clipIndex = -1;
+    QString clipUid;
+    QVector<VideoEffectType> effectTypes;
+    int fromIndex = -1;
+    QPoint pressPos;
+    bool dragging = false;
+    std::optional<QLine> indicator;
+};
+
+StaticEffectPillDragState g_effectPillDrag;
+QPointer<TimelineTrack> g_effectPillHoverTrack;
+int g_effectPillHoverClip = -1;
+
+void resetEffectPillDrag()
+{
+    const auto track = g_effectPillDrag.track;
+    const bool dragging = g_effectPillDrag.dragging;
+    g_effectPillDrag = {};
+    if (dragging)
+        QToolTip::hideText();
+    if (track) {
+        track->unsetCursor();
+        track->update();
+    }
+}
+
+void setEffectPillHover(TimelineTrack *track, int clipIndex = -1)
+{
+    if (g_effectPillHoverTrack == track && g_effectPillHoverClip == clipIndex)
+        return;
+    if (g_effectPillHoverTrack && g_effectPillHoverTrack != track)
+        g_effectPillHoverTrack->update();
+    g_effectPillHoverTrack = track;
+    g_effectPillHoverClip = clipIndex;
+    if (track)
+        track->update();
+}
+
 void setTrackLock(TimelineTrack *track, bool locked)
 {
     if (locked && g_clipVolumeDrag.track.data() == track)
         cancelClipVolumeDrag();
     if (locked && g_audioFadeDrag.track.data() == track)
         cancelAudioFadeDrag();
+    if (locked && g_effectPillDrag.track.data() == track)
+        resetEffectPillDrag();
     track->setLocked(locked);
+}
+
+QString formatVolumeDb(double gain)
+{
+    if (gain <= 0.0001)
+        return QStringLiteral("-∞ dB");
+    const double db = 20.0 * std::log10(gain);
+    if (qAbs(db) < 0.05)
+        return QStringLiteral("0.0 dB");
+    return QStringLiteral("%1%2 dB").arg(db > 0 ? QStringLiteral("+") : QString())
+        .arg(db, 0, 'f', 1);
 }
 
 QString formatVolumePercentDb(double gain)
 {
-    if (gain <= 0.0001)
-        return QStringLiteral("0% (-∞ dB)");
-    const double db = 20.0 * std::log10(gain);
-    return QStringLiteral("%1% (%2%3 dB)").arg(qRound(gain * 100))
-        .arg(db > 0 ? QStringLiteral("+") : QString())
-        .arg(db, 0, 'f', 1);
+    return QStringLiteral("%1% (%2)").arg(gain <= 0.0001 ? 0 : qRound(gain * 100))
+        .arg(formatVolumeDb(gain));
 }
 
 QString clipVolumeHoverTip(const TimelineTrack &track, int index, const QPoint &pos,
@@ -2363,6 +2468,50 @@ bool parseSplitEffectTrackName(const QString &trackName, int *effectIndex, QStri
     return true;
 }
 
+void moveEffectKeyframeTracks(KeyframeManager &keyframes, int fromIndex, int toIndex)
+{
+    if (fromIndex == toIndex)
+        return;
+
+    const auto remappedName = [fromIndex, toIndex](const QString &name) -> QString {
+        int index = -1;
+        QString param;
+        if (!parseSplitEffectTrackName(name, &index, &param)
+            || index < qMin(fromIndex, toIndex) || index > qMax(fromIndex, toIndex))
+            return {};
+        const int destination = index == fromIndex ? toIndex
+            : index + (fromIndex < toIndex ? -1 : 1);
+        return QStringLiteral("effect.%1.%2").arg(destination).arg(param);
+    };
+    QVector<QPair<QString, QString>> renames;
+    for (const auto &track : keyframes.tracks()) {
+        const QString destination = remappedName(track.propertyName());
+        if (!destination.isEmpty())
+            renames.append({track.propertyName(), destination});
+    }
+    // Vacate all affected names before writing any final names. renameTrack
+    // preserves each track's keyframes and loop-out mode.
+    for (int i = 0; i < renames.size(); ++i) {
+        QString temporary = QStringLiteral("__effect_keyframe_remap_tmp.%1").arg(i);
+        while (keyframes.hasTrack(temporary))
+            temporary.append(QLatin1Char('_'));
+        keyframes.renameTrack(renames[i].first, temporary);
+        renames[i].first = temporary;
+    }
+    for (const auto &[temporary, destination] : std::as_const(renames))
+        keyframes.renameTrack(temporary, destination);
+
+    for (auto &track : keyframes.stringTracks()) {
+        const QString destination = remappedName(track.propertyName());
+        if (destination.isEmpty())
+            continue;
+        StringKeyframeTrack renamed(destination, track.defaultValue());
+        for (const auto &point : track.keyframes())
+            renamed.addKeyframe(point.time, point.value);
+        track = std::move(renamed);
+    }
+}
+
 // Drops the tracks of the removed effect and moves the tracks of every later
 // effect down by one index, as the Effect Controls delete path does.
 void removeSplitEffectTracks(KeyframeManager &keyframes, int removedIndex)
@@ -3163,6 +3312,8 @@ void Timeline::hoverSkim(TimelineTrack *track, const QPoint &pos)
 
 void TimelineTrack::leaveEvent(QEvent *event)
 {
+    if (g_effectPillHoverTrack == this)
+        setEffectPillHover(nullptr);
     if (m_timeline && m_timeline->skimmingEnabled()) m_timeline->clearSkim();
     QWidget::leaveEvent(event);
 }
@@ -3272,6 +3423,95 @@ std::optional<EffectPill> effectPillAt(const TimelineTrack &track, int index, co
     return std::nullopt;
 }
 
+QRect quickAddEffectRect(const TimelineTrack &track, int index, const QRect &clipRect,
+                         const QVector<EffectPill> &pills)
+{
+    if (track.isAudioTrack() || track.isLocked() || clipRect.height() < 42
+        || clipRect.width() < 110
+        || g_effectPillHoverTrack.data() != &track || g_effectPillHoverClip != index)
+        return {};
+
+    const int left = pills.isEmpty() ? clipRect.left() + 8 : pills.last().rect.right() + 4;
+    const QRect button(left, qMax(clipRect.bottom() - 20, kTransBadgeYBot + 1), 18, 15);
+    return button.right() <= clipRect.right() - 7 ? button : QRect{};
+}
+
+bool hitsQuickAddEffect(const TimelineTrack &track, int index, const QPoint &pos)
+{
+    if (track.isAudioTrack() || track.isLocked() || index < 0 || index >= track.clipCount()
+        || pos.y() < track.rowHeight() - 21)
+        return false;
+    const auto &clip = track.clips().at(index);
+    const QRect rect(track.clipStartX(index), 0,
+                     paintedClipWidth(clip, track.pixelsPerSecond()), track.rowHeight());
+    return quickAddEffectRect(track, index, rect, effectPills(clip, false, rect, track.font())).contains(pos);
+}
+
+void addQuickEffectActions(QMenu &menu, bool enabled, const std::function<void(VideoEffect)> &append)
+{
+    for (const auto &effect : {VideoEffect::createBlur(), VideoEffect::createGaussianBlur(),
+                               VideoEffect::createSharpen(), VideoEffect::createGlow(),
+                               VideoEffect::createVignette(), VideoEffect::createBrightnessContrast(),
+                               VideoEffect::createHueSaturation(), VideoEffect::createSepia(),
+                               VideoEffect::createGrayscale()}) {
+        auto *action = menu.addAction(VideoEffect::typeName(effect.type));
+        action->setEnabled(enabled);
+        QObject::connect(action, &QAction::triggered, &menu, [append, effect] { append(effect); });
+    }
+}
+
+QVector<VideoEffectType> effectTypeSnapshot(const ClipInfo &clip)
+{
+    QVector<VideoEffectType> types;
+    types.reserve(clip.effects.size());
+    for (const auto &effect : clip.effects)
+        types.append(effect.type);
+    return types;
+}
+
+bool stillTargetsClip(const QPointer<TimelineTrack> &track, int index, const QString &uid)
+{
+    return track && index >= 0 && index < track->clipCount() && track->clips().at(index).uid == uid;
+}
+
+void selectEffectMenuClip(TimelineTrack &track, int index)
+{
+    if (!track.isClipSelected(index))
+        track.setSelectedClip(index);
+    else if (track.selectedClips().size() == 1 && track.selectedClip() == index)
+        emit track.selectionChanged(index, true);
+}
+
+bool effectsMatchSnapshot(const ClipInfo &clip, const QVector<VideoEffectType> &types)
+{
+    return std::equal(types.cbegin(), types.cend(), clip.effects.cbegin(), clip.effects.cend(),
+                      [](VideoEffectType type, const VideoEffect &effect) { return type == effect.type; });
+}
+
+bool effectPillDragMatches(const TimelineTrack &track)
+{
+    const auto &drag = g_effectPillDrag;
+    return drag.track.data() == &track && !track.isLocked()
+        && stillTargetsClip(drag.track, drag.clipIndex, drag.clipUid)
+        && effectsMatchSnapshot(track.clips().at(drag.clipIndex), drag.effectTypes);
+}
+
+void moveClipEffect(ClipInfo &clip, int fromIndex, int toIndex)
+{
+    clip.effects.move(fromIndex, toIndex);
+    moveEffectKeyframeTracks(clip.keyframes, fromIndex, toIndex);
+}
+
+void selectEffectPillClip(TimelineTrack &track, int index)
+{
+    // A linked audio click can select this clip without activating its video row.
+    if (track.selectedClips().size() == 1 && track.selectedClip() == index)
+        emit track.selectionChanged(index, false);
+    else
+        track.setSelectedClip(index);
+    emit track.clipClicked(index);
+}
+
 void paintWaveform(QPainter &p, const ClipInfo &clip, QRect rect, QRect visible)
 {
     if (clip.waveform.isEmpty()) return;
@@ -3333,23 +3573,32 @@ QString TimelineTrack::transitionTipAt(int index, const QPoint &pos, bool &handl
 bool TimelineTrack::event(QEvent *event)
 {
     if (event->type() == QEvent::ToolTip) {
-        if (g_audioFadeDrag.matches(this) || g_clipVolumeDrag.matches(this) || m_envelopeDragClipIdx >= 0
+        if (g_effectPillDrag.track == this || g_audioFadeDrag.matches(this) || g_clipVolumeDrag.matches(this)
+            || m_envelopeDragClipIdx >= 0
             || m_dragMode == DragMode::TransitionLeadInResize
             || m_dragMode == DragMode::TransitionTrailOutResize)
             return true;
         auto *help = static_cast<QHelpEvent *>(event);
         const int index = clipAtX(help->pos().x());
         if (index >= 0 && m_dragMode == DragMode::None) {
+            const auto &clip = m_clips.at(index);
+            if (g_envelopeEditMode) {
+                if (const auto point = envelopeKeyframeAt(*this, index, help->pos())) {
+                    QToolTip::showText(help->globalPos(), QStringLiteral("音量キーフレーム: %1")
+                        .arg(formatVolumePercentDb(clip.volumeEnvelope.at(*point).gain)), this);
+                    return true;
+                }
+            }
             bool handle = false;
-            QString tip;
+            QString tip = hitsQuickAddEffect(*this, index, help->pos()) ? tr("エフェクトを追加") : QString{};
             if (const auto edge = audioFadeHandleAt(*this, index, help->pos()))
-                tip = audioFadeTip(*edge, audioFadeDuration(m_clips.at(index), *edge), false);
+                tip = audioFadeTip(*edge, audioFadeDuration(clip, *edge),
+                                   audioFadeTransition(clip, *edge).easing, false);
             if (tip.isEmpty())
                 tip = transitionTipAt(index, help->pos(), handle);
             if (tip.isEmpty())
                 tip = clipVolumeHoverTip(*this, index, help->pos(),
                                          TRIM_HANDLE_WIDTH, RESIZE_HANDLE_HEIGHT);
-            const auto &clip = m_clips.at(index);
             if (tip.isEmpty())
                 tip = formatClipRichTooltip(clip, m_isAudioTrack,
                     m_timeline && !clip.filePath.isEmpty() && m_timeline->isPathOffline(clip.filePath));
@@ -3373,6 +3622,8 @@ void TimelineTrack::paintEvent(QPaintEvent *event)
     painter.setRenderHint(QPainter::Antialiasing);
     const QRect visibleRect = event ? event->rect() : QRect(0, 0, width(), height());
     QVector<QPair<QRect, QColor>> labelBars;
+    QRectF volumeBadge;
+    QString volumeBadgeText;
     int x = 0;
     for (int i = 0; i < m_clips.size(); ++i) {
         // Leading gap (leadInSec) before this clip, created by left-trim so the
@@ -3446,21 +3697,33 @@ void TimelineTrack::paintEvent(QPaintEvent *event)
             const int handleX = isLeadIn ? fadeHandles.leadInX : fadeHandles.trailOutX;
             if (handleX < 0 || audioFadeDuration(clip, isLeadIn) <= 0.0)
                 continue;
-            const int edgeX = isLeadIn ? x : x + clipWidth;
+            const double edgeX = isLeadIn ? x : x + clipWidth;
+            const double curveWidth = x + handleX - edgeX;
+            const double curveHeight = clipRect.bottom() - kAudioFadeHandleY;
+            const auto easing = audioFadeTransition(clip, isLeadIn).easing;
+            constexpr int segments = 16;
+            QPolygonF curve;
+            curve.reserve(segments + 1);
+            for (int step = 0; step <= segments; ++step) {
+                const double t = double(step) / segments;
+                const double gain = audioFadeCurveGain(t, easing);
+                curve << QPointF(edgeX + t * curveWidth, kAudioFadeHandleY + (1.0 - gain) * curveHeight);
+            }
+            QPolygonF attenuation = curve;
+            attenuation << QPointF(edgeX, kAudioFadeHandleY);
             painter.save();
-            painter.setRenderHint(QPainter::Antialiasing);
             painter.setPen(Qt::NoPen);
-            painter.setBrush(QColor(0, 0, 0, 75));
-            QPolygonF triangle;
-            triangle << QPointF(edgeX, kAudioFadeHandleY) << QPointF(x + handleX, kAudioFadeHandleY)
-                     << QPointF(edgeX, clipRect.bottom());
-            painter.drawPolygon(triangle);
+            painter.setBrush(QColor(0, 0, 0, 82));
+            painter.drawPolygon(attenuation);
+            painter.setPen(QPen(QColor(255, 224, 130, 210), 1.5));
+            painter.drawPolyline(curve);
             painter.restore();
         }
         const auto pills = effectPills(m_clips.at(i), m_isAudioTrack, clipRect, font());
+        const QRect quickAdd = quickAddEffectRect(*this, i, clipRect, pills);
 
         // Label with speed indicator
-        QRect textRect = clipRect.adjusted(8, 4, -8, pills.isEmpty() ? -4 : -21);
+        QRect textRect = clipRect.adjusted(8, 4, -8, pills.isEmpty() && quickAdd.isEmpty() ? -4 : -21);
         if (m_clips[i].leadIn.type != TransitionType::None || m_clips[i].trailOut.type != TransitionType::None) {
             if (textRect.height() >= 34) textRect.setTop(kTransBadgeYBot + 1);
             else {
@@ -3509,6 +3772,17 @@ void TimelineTrack::paintEvent(QPaintEvent *event)
             painter.drawRoundedRect(pill.rect, 7, 7);
             painter.setPen(pill.muted ? QColor("#c3c4cd") : QColor(Qt::white));
             painter.drawText(pill.rect, Qt::AlignCenter, pill.text);
+        }
+        if (!quickAdd.isEmpty()) {
+            painter.setBrush(QColor("#252336"));
+            painter.setPen(QColor(255, 255, 255, 100));
+            painter.drawRoundedRect(quickAdd, 7, 7);
+            painter.setPen(Qt::white);
+            painter.drawText(quickAdd, Qt::AlignCenter, QStringLiteral("＋"));
+        }
+        if (g_effectPillDrag.clipIndex == i && g_effectPillDrag.indicator && effectPillDragMatches(*this)) {
+            painter.setPen(QPen(QColor(255, 224, 130, 235), 2));
+            painter.drawLine(*g_effectPillDrag.indicator);
         }
         painter.restore();
         // Width is shared by paint, hover and both hit tests.
@@ -3568,19 +3842,37 @@ void TimelineTrack::paintEvent(QPaintEvent *event)
             const auto &env = m_clips[i].volumeEnvelope;
             const double effDur = m_clips[i].effectiveDuration();
             if (effDur > 0.0) {
+                const bool dragging = g_clipVolumeDrag.clipIndex == i && g_clipVolumeDrag.matches(this);
+                if (env.isEmpty() && !g_envelopeEditMode && (clip.volume != 1.0 || dragging)
+                    && clipWidth >= 60 && m_rowHeight >= 40) {
+                    const double unityY = clipVolumeGainToY(1.0, m_rowHeight, RESIZE_HANDLE_HEIGHT);
+                    painter.setPen(QPen(QColor(255, 255, 255, 55), 1, Qt::DashLine));
+                    painter.drawLine(QPointF(x, unityY), QPointF(x + clipWidth, unityY));
+                }
                 if (env.isEmpty()) {
                     if (g_envelopeEditMode) {
                         const double y = envelopeGainToY(m_clips[i].volume, m_rowHeight);
                         painter.setPen(QPen(QColor(255, 215, 60, 230), 2, Qt::DashLine));
                         painter.drawLine(QPointF(x, y), QPointF(x + clipWidth, y));
                     } else {
-                        const bool dragging = g_clipVolumeDrag.clipIndex == i
-                            && g_clipVolumeDrag.matches(this);
                         painter.setPen(dragging ? QPen(QColor(255, 235, 145), 2)
                                                 : QPen(QColor(245, 251, 255, 190), 1));
-                        const double lineY = clipVolumeGainToY(m_clips[i].volume, m_rowHeight,
-                                                               RESIZE_HANDLE_HEIGHT);
+                        const double lineY = clipVolumeGainToY(clip.volume, m_rowHeight, RESIZE_HANDLE_HEIGHT);
                         painter.drawLine(QPointF(x, lineY), QPointF(x + clipWidth, lineY));
+                        if (dragging) {
+                            volumeBadgeText = formatVolumeDb(clip.volume);
+                            const QFontMetrics metrics(pillFont(font()));
+                            const int badgeWidth = metrics.horizontalAdvance(volumeBadgeText) + 10;
+                            const int badgeHeight = metrics.height() + 4;
+                            const QRect viewport = visibleRegion().boundingRect();
+                            const int badgeX = qBound(viewport.left() + 2, x + 8,
+                                qMax(viewport.left() + 2, viewport.right() - badgeWidth - 2));
+                            const double nextToLine = lineY >= badgeHeight + 5
+                                ? lineY - badgeHeight - 4 : lineY + 4;
+                            const double badgeY = qBound(1.0, nextToLine,
+                                qMax(1.0, double(m_rowHeight - badgeHeight - RESIZE_HANDLE_HEIGHT)));
+                            volumeBadge = QRectF(badgeX, badgeY, badgeWidth, badgeHeight);
+                        }
                     }
                 } else if (g_envelopeEditMode) {
                     // Polyline through the envelope points, with implicit
@@ -3696,10 +3988,26 @@ void TimelineTrack::paintEvent(QPaintEvent *event)
             painter.drawLine(sx, 0, sx, m_rowHeight);
         }
     }
+    if (!volumeBadgeText.isEmpty()) {
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(QColor(18, 24, 32, 220));
+        painter.drawRoundedRect(volumeBadge, 4, 4);
+        painter.setFont(pillFont(font()));
+        painter.setPen(QColor(255, 235, 145));
+        painter.drawText(volumeBadge, Qt::AlignCenter, volumeBadgeText);
+    }
 }
 
 void TimelineTrack::mousePressEvent(QMouseEvent *event)
 {
+    if (g_effectPillDrag.track) {
+        const bool onDragTrack = g_effectPillDrag.track == this;
+        resetEffectPillDrag();
+        if (onDragTrack && event->button() == Qt::RightButton) {
+            event->accept();
+            return;
+        }
+    }
     if (g_audioFadeDrag.clipIndex >= 0) {
         const bool onDragTrack = g_audioFadeDrag.track.data() == this;
         cancelAudioFadeDrag();
@@ -3720,10 +4028,42 @@ void TimelineTrack::mousePressEvent(QMouseEvent *event)
     if (m_locked) {
         if (event->button() == Qt::RightButton) {
             const int index = clipAtX(event->pos().x());
-            if (hitsEffectPill(index, event->pos()))
+            if (activeAudioFadeHandleAt(*this, index, event->pos()) || hitsEffectPill(index, event->pos()))
                 emit clipContextMenuRequested(index, event->globalPosition().toPoint());
         }
         event->accept();
+        return;
+    }
+    const int clipIndex = clipAtX(event->pos().x());
+    const bool additive = event->modifiers() & (Qt::ShiftModifier | Qt::ControlModifier);
+    if (event->button() == Qt::LeftButton && !additive
+        && hitsQuickAddEffect(*this, clipIndex, event->pos()) && m_timeline) {
+        const auto globalPos = event->globalPosition().toPoint();
+        const QPointer<TimelineTrack> target(this);
+        const QPointer<Timeline> timeline(m_timeline);
+        const auto uid = m_clips.at(clipIndex).uid;
+        event->accept();
+        selectEffectMenuClip(*this, clipIndex);
+        if (!stillTargetsClip(target, clipIndex, uid))
+            return;
+
+        QMenu menu;
+        menu.setObjectName(QStringLiteral("QuickAddEffectMenu"));
+        addQuickEffectActions(menu, !target->isLocked(), [target, timeline, clipIndex, uid](VideoEffect effect) {
+            if (!timeline || !stillTargetsClip(target, clipIndex, uid) || target->isLocked())
+                return;
+            target->mutableClips()[clipIndex].effects.append(std::move(effect));
+            timeline->saveUndoState(QStringLiteral("Add clip effect"));
+            timeline->updateInfoLabel();
+            timeline->scheduleEmitSequenceChanged();
+            if (stillTargetsClip(target, clipIndex, uid)) {
+                target->update();
+                const int activeTrack = timeline->m_activeVideoTrackIndex;
+                if (timeline->m_videoTracks.value(activeTrack) == target && target->selectedClip() == clipIndex)
+                    emit timeline->clipSelectedOnTrack(activeTrack, clipIndex);
+            }
+        });
+        menu.exec(globalPos);
         return;
     }
     if (event->button() == Qt::LeftButton
@@ -3734,9 +4074,7 @@ void TimelineTrack::mousePressEvent(QMouseEvent *event)
         setCursor(Qt::SizeVerCursor); grabMouse();
         event->accept(); return;
     }
-    const int clipIndex = clipAtX(event->pos().x());
     if (tryHitEnvelopeKeyframe(event, clipIndex)) return;
-    const bool additive = event->modifiers() & (Qt::ShiftModifier | Qt::ControlModifier);
     if (event->button() == Qt::LeftButton && !additive) {
         if (const auto edge = audioFadeHandleAt(*this, clipIndex, event->pos())) {
             const auto &clip = m_clips.at(clipIndex);
@@ -3792,14 +4130,15 @@ void TimelineTrack::mousePressEvent(QMouseEvent *event)
         if (additive) {
             toggleClipSelection(clipIndex); emit clipClicked(clipIndex); return;
         }
-        if (hitsEffectPill(clipIndex, event->pos())) {
-            // A linked audio click can select this clip without activating its video row.
-            if (m_selectedClips.size() == 1 && selectedClip() == clipIndex)
-                emit selectionChanged(clipIndex, false);
-            else
-                setSelectedClip(clipIndex);
-            emit clipClicked(clipIndex);
-            emit clipEffectsBadgeClicked(clipIndex);
+        if (const auto pill = effectPillAt(*this, clipIndex, event->pos())) {
+            const auto &clip = m_clips.at(clipIndex);
+            if (pill->effectIndex >= 0 && clip.effects.size() >= 2) {
+                g_effectPillDrag = {this, clipIndex, clip.uid, effectTypeSnapshot(clip),
+                                    pill->effectIndex, event->pos(), false, std::nullopt};
+            } else {
+                selectEffectPillClip(*this, clipIndex);
+                emit clipEffectsBadgeClicked(clipIndex);
+            }
             event->accept();
             return;
         }
@@ -3838,69 +4177,52 @@ bool TimelineTrack::tryHitEnvelopeKeyframe(QMouseEvent *ev, int clipIndex)
         return false;
     if (clipIndex < 0 || clipIndex >= m_clips.size())
         return false;
+    const auto hit = envelopeKeyframeAt(*this, clipIndex, ev->pos());
+    if (ev->button() == Qt::RightButton) {
+        if (!hit)
+            return false;
+        mutableClips()[clipIndex].volumeEnvelope.remove(*hit);
+        update();
+        emit modified();
+        ev->accept();
+        return true;
+    }
+    if (hit) {
+        m_envelopeDragClipIdx = clipIndex;
+        m_envelopeDragPointIdx = *hit;
+        ev->accept();
+        return true;
+    }
+    if (!(ev->modifiers() & Qt::AltModifier))
+        return false;
+
     ClipInfo &clip = mutableClips()[clipIndex];
     const double effDur = clip.effectiveDuration();
     if (effDur <= 0.0) return false;
     const QPoint pos = ev->pos();
     const int clipStartXpx = clipStartX(clipIndex);
-    const int clipWidth = qMax(20, static_cast<int>(
-        qMin<double>(2000000.0, effDur * m_pixelsPerSecond)));
+    const int clipWidth = paintedClipWidth(clip, m_pixelsPerSecond);
     const double localPx = pos.x() - clipStartXpx;
     if (localPx < 0.0 || localPx > clipWidth) return false;
-    int hitPt = -1;
-    for (int k = 0; k < clip.volumeEnvelope.size(); ++k) {
-        const auto &pt = clip.volumeEnvelope[k];
-        const double frac = qBound(0.0, pt.time / effDur, 1.0);
-        const double px = frac * clipWidth;
-        const double py = envelopeGainToY(pt.gain, m_rowHeight);
-        const double dx = localPx - px;
-        const double dy = pos.y() - py;
-        if (dx * dx + dy * dy <= kEnvelopeHitRadiusPx * kEnvelopeHitRadiusPx) {
-            hitPt = k;
-            break;
-        }
-    }
-    const bool altHeld = ev->modifiers() & Qt::AltModifier;
-    if (ev->button() == Qt::RightButton) {
-        if (hitPt >= 0) {
-            clip.volumeEnvelope.remove(hitPt);
-            update();
-            emit modified();
-            ev->accept();
-            return true;
-        }
+    const bool inBadgeBand = pos.y() >= kTransBadgeYTop && pos.y() <= kTransBadgeYBot;
+    const bool clipHasTrans = clip.leadIn.type != TransitionType::None
+        || clip.trailOut.type != TransitionType::None;
+    if (inBadgeBand && clipHasTrans)
         return false;
-    }
-    if (hitPt >= 0) {
-        m_envelopeDragClipIdx = clipIndex;
-        m_envelopeDragPointIdx = hitPt;
-        ev->accept();
-        return true;
-    }
-    if (altHeld) {
-        const bool inBadgeBand = pos.y() >= kTransBadgeYTop
-                                  && pos.y() <= kTransBadgeYBot;
-        const bool clipHasTrans = clip.leadIn.type != TransitionType::None
-                                   || clip.trailOut.type != TransitionType::None;
-        if (!(inBadgeBand && clipHasTrans)) {
-            AudioGainPoint np;
-            np.time = qBound(0.0,
-                (localPx / clipWidth) * effDur, effDur);
-            np.gain = envelopeYToGain(pos.y(), m_rowHeight);
-            int insertAt = 0;
-            while (insertAt < clip.volumeEnvelope.size()
-                   && clip.volumeEnvelope[insertAt].time <= np.time)
-                ++insertAt;
-            clip.volumeEnvelope.insert(insertAt, np);
-            m_envelopeDragClipIdx = clipIndex;
-            m_envelopeDragPointIdx = insertAt;
-            update();
-            emit modified();
-            ev->accept();
-            return true;
-        }
-    }
-    return false;
+
+    AudioGainPoint np;
+    np.time = qBound(0.0, (localPx / clipWidth) * effDur, effDur);
+    np.gain = envelopeYToGain(pos.y(), m_rowHeight);
+    int insertAt = 0;
+    while (insertAt < clip.volumeEnvelope.size() && clip.volumeEnvelope[insertAt].time <= np.time)
+        ++insertAt;
+    clip.volumeEnvelope.insert(insertAt, np);
+    m_envelopeDragClipIdx = clipIndex;
+    m_envelopeDragPointIdx = insertAt;
+    update();
+    emit modified();
+    ev->accept();
+    return true;
 }
 
 bool TimelineTrack::tryHitTransitionDragHandle(QMouseEvent *ev, int clipIndex, const QRectF &clipRect)
@@ -4066,6 +4388,39 @@ void TimelineTrack::mouseMoveEvent(QMouseEvent *event)
         if (event->buttons() == Qt::NoButton) m_timeline->hoverSkim(this, event->pos());
         else if (m_timeline->skimmingEnabled()) m_timeline->clearSkim();
     }
+    if (g_effectPillDrag.track) {
+        const bool onDragTrack = g_effectPillDrag.track == this;
+        if (!effectPillDragMatches(*this) || event->buttons() != Qt::LeftButton) {
+            resetEffectPillDrag();
+        } else {
+            auto &drag = g_effectPillDrag;
+            const QPoint delta = event->pos() - drag.pressPos;
+            if (qAbs(delta.x()) >= kEffectPillDragThreshold)
+                drag.dragging = true;
+            if (drag.dragging) {
+                const auto hit = effectPillAt(*this, drag.clipIndex, event->pos());
+                if (hit && hit->effectIndex >= 0 && hit->effectIndex != drag.fromIndex) {
+                    const int x = hit->effectIndex < drag.fromIndex
+                        ? hit->rect.left() - 2 : hit->rect.right() + 2;
+                    drag.indicator = QLine(x, hit->rect.top() - 2, x, hit->rect.bottom() + 2);
+                    const auto &effect = m_clips.at(drag.clipIndex).effects.at(drag.fromIndex);
+                    QToolTip::showText(event->globalPosition().toPoint(),
+                        tr("「%1」を %2 番目に移動").arg(VideoEffect::typeName(effect.type))
+                            .arg(hit->effectIndex + 1), this);
+                    setCursor(Qt::DragMoveCursor);
+                } else {
+                    drag.indicator.reset();
+                    QToolTip::hideText();
+                    setCursor(Qt::ClosedHandCursor);
+                }
+                update();
+            }
+        }
+        if (onDragTrack) {
+            event->accept();
+            return;
+        }
+    }
     if (g_audioFadeDrag.clipIndex >= 0) {
         const bool onDragTrack = g_audioFadeDrag.track.data() == this;
         if (!g_audioFadeDrag.matches(this) || m_locked || !(event->buttons() & Qt::LeftButton)) {
@@ -4079,9 +4434,11 @@ void TimelineTrack::mouseMoveEvent(QMouseEvent *event)
             const int width = paintedClipWidth(clip, m_pixelsPerSecond);
             const int inset = isLeadIn ? offset : width - offset;
             const auto &opposite = audioFadeTransition(clip, !isLeadIn);
-            const double oppositeDuration = opposite.type != TransitionType::None ? opposite.duration : 0.0;
+            const double oppositeDuration = opposite.type != TransitionType::None
+                ? qMax(0.0, opposite.duration) : 0.0;
             const double maxFade = qMax(0.0, clip.effectiveDuration() - oppositeDuration);
-            const double originalDuration = original.type == audioFadeType(isLeadIn) ? original.duration : 0.0;
+            const double originalDuration = original.type == audioFadeType(isLeadIn)
+                ? qMax(0.0, original.duration) : 0.0;
             Transition next = original;
             double duration = originalDuration;
             if (inset != g_audioFadeDrag.startInset) {
@@ -4105,7 +4462,8 @@ void TimelineTrack::mouseMoveEvent(QMouseEvent *event)
                 (isLeadIn ? edit.leadIn : edit.trailOut) = next;
                 update();
             }
-            QToolTip::showText(event->globalPosition().toPoint(), audioFadeTip(isLeadIn, duration, true), this);
+            QToolTip::showText(event->globalPosition().toPoint(),
+                audioFadeTip(isLeadIn, duration, next.easing, true), this);
         }
         if (onDragTrack) {
             event->accept();
@@ -4376,18 +4734,31 @@ void TimelineTrack::mouseMoveEvent(QMouseEvent *event)
         }
         updateMinimumWidth(); update(); return;
     }
+    const int hover = clipAtX(event->pos().x());
+    if (!m_isAudioTrack && !m_locked && event->buttons() == Qt::NoButton)
+        setEffectPillHover(this, hover);
+    if (hitsQuickAddEffect(*this, hover, event->pos())) {
+        setCursor(Qt::PointingHandCursor);
+        return;
+    }
     // Hover near the bottom edge → vertical resize cursor hint.
     if (event->pos().y() >= m_rowHeight - RESIZE_HANDLE_HEIGHT) {
         setCursor(Qt::SizeVerCursor);
         return;
     }
 
-    int hover = clipAtX(event->pos().x());
     if (hover >= 0) {
+        if (!m_locked && g_envelopeEditMode && envelopeKeyframeAt(*this, hover, event->pos())) {
+            setCursor(Qt::PointingHandCursor);
+            QToolTip::hideText();
+            return;
+        }
         if (const auto edge = audioFadeHandleAt(*this, hover, event->pos())) {
+            const auto &clip = m_clips.at(hover);
             setCursor(Qt::SizeHorCursor);
             QToolTip::showText(event->globalPosition().toPoint(),
-                audioFadeTip(*edge, audioFadeDuration(m_clips.at(hover), *edge), false), this);
+                audioFadeTip(*edge, audioFadeDuration(clip, *edge), audioFadeTransition(clip, *edge).easing, false),
+                this);
             return;
         }
         bool handle = false;
@@ -4419,6 +4790,34 @@ void TimelineTrack::mouseMoveEvent(QMouseEvent *event)
 
 void TimelineTrack::mouseReleaseEvent(QMouseEvent *event)
 {
+    if (g_effectPillDrag.track && event && event->button() == Qt::LeftButton) {
+        const auto drag = g_effectPillDrag;
+        const bool matches = effectPillDragMatches(*this);
+        resetEffectPillDrag();
+        if (drag.track == this) {
+            const QPoint delta = event->pos() - drag.pressPos;
+            const bool wasDragging = drag.dragging || qAbs(delta.x()) >= kEffectPillDragThreshold;
+            if (matches && wasDragging) {
+                const auto hit = effectPillAt(*this, drag.clipIndex, event->pos());
+                if (hit && hit->effectIndex >= 0 && hit->effectIndex != drag.fromIndex) {
+                    moveClipEffect(mutableClips()[drag.clipIndex], drag.fromIndex, hit->effectIndex);
+                    emit interactionCompleted(QStringLiteral("Move clip effect"));
+                    if (m_timeline) {
+                        m_timeline->updateInfoLabel();
+                        m_timeline->scheduleEmitSequenceChanged();
+                    }
+                    if (stillTargetsClip(drag.track, drag.clipIndex, drag.clipUid))
+                        selectEffectPillClip(*this, drag.clipIndex);
+                }
+            } else if (matches) {
+                selectEffectPillClip(*this, drag.clipIndex);
+                if (stillTargetsClip(drag.track, drag.clipIndex, drag.clipUid))
+                    emit clipEffectsBadgeClicked(drag.clipIndex);
+            }
+            event->accept();
+            return;
+        }
+    }
     if (g_audioFadeDrag.clipIndex >= 0 && event && event->button() == Qt::LeftButton) {
         const bool onDragTrack = g_audioFadeDrag.track.data() == this;
         if (!g_audioFadeDrag.matches(this) || m_locked) {
@@ -11190,6 +11589,7 @@ bool Timeline::clipUnderPlayhead(TimelineTrack *&outTrack, int &outClipIndex) co
 void Timeline::showClipContextMenu(TimelineTrack *track, int clipIndex, const QPoint &globalPos)
 {
     if (!track || clipIndex < 0 || clipIndex >= track->clips().size()) return;
+    const QPoint pos = track->mapFromGlobal(globalPos);
 
     auto applyLabelToSelection = [&](ClipLabel label) {
         const TrackClipSnapshot snapBefore = snapshotTrackClips(this);
@@ -11234,41 +11634,99 @@ void Timeline::showClipContextMenu(TimelineTrack *track, int clipIndex, const QP
         }
     }
 
-    if (!m_audioTracks.contains(track)) {
-        const auto hit = effectPillAt(*track, clipIndex, track->mapFromGlobal(globalPos));
-        if (hit) {
-            if (track->selectedClips().size() == 1 && track->selectedClip() == clipIndex)
-                emit track->selectionChanged(clipIndex, false);
-            else
-                track->setSelectedClip(clipIndex);
-
+    if (m_audioTracks.contains(track)) {
+        const auto edge = activeAudioFadeHandleAt(*track, clipIndex, track->mapFromGlobal(globalPos));
+        if (edge) {
             const auto &clip = track->clips().at(clipIndex);
-            const QPointer<TimelineTrack> target(track);
-            const auto stillTargetsClip = [target, clipIndex, uid = clip.uid] {
-                return target && clipIndex >= 0 && clipIndex < target->clipCount()
-                    && target->clips().at(clipIndex).uid == uid;
-            };
-            const bool individual = hit->effectIndex >= 0 && hit->effectIndex < clip.effects.size();
-            // The menu's nested event loop can change which effect an index refers to.
-            QVector<VideoEffectType> effectTypes;
-            effectTypes.reserve(clip.effects.size());
-            for (const auto &effect : clip.effects)
-                effectTypes.append(effect.type);
-
-            QMenu menu;
-            menu.setObjectName(QStringLiteral("EffectPillContextMenu"));
-            const auto editEffect = [this, target, clipIndex, stillTargetsClip, effectTypes]
-                (int effectIndex, bool remove) {
-                if (!stillTargetsClip() || target->isLocked() || effectIndex < 0
-                    || effectIndex >= effectTypes.size())
+            const auto currentEasing = audioFadeTransition(clip, *edge).easing;
+            const auto editFade = [this, target = QPointer<TimelineTrack>(track), clipIndex,
+                                   uid = clip.uid, isLeadIn = *edge](std::optional<TransitionEasing> easing) {
+                if (!target || !m_audioTracks.contains(target.data()) || target->isLocked()
+                    || clipIndex >= target->clipCount())
+                    return;
+                const auto &current = target->clips().at(clipIndex);
+                if (current.uid != uid || audioFadeDuration(current, isLeadIn) <= 0.0
+                    || (easing && audioFadeTransition(current, isLeadIn).easing == *easing))
                     return;
 
-                const auto &currentEffects = target->clips().at(clipIndex).effects;
-                if (!std::equal(effectTypes.cbegin(), effectTypes.cend(),
-                                currentEffects.cbegin(), currentEffects.cend(),
-                                [](VideoEffectType type, const VideoEffect &effect) {
-                                    return type == effect.type;
-                                }))
+                auto &edited = target->mutableClips()[clipIndex];
+                auto &fade = isLeadIn ? edited.leadIn : edited.trailOut;
+                if (easing)
+                    fade.easing = *easing;
+                else
+                    fade = {TransitionType::None, 0.0};
+
+                saveUndoState(easing ? QStringLiteral("Change audio fade curve")
+                                     : QStringLiteral("Remove audio fade"));
+                updateInfoLabel();
+                scheduleEmitSequenceChanged();
+                if (target)
+                    target->update();
+            };
+            QMenu menu;
+            menu.setObjectName(QStringLiteral("AudioFadeCurveMenu"));
+            QActionGroup curves(&menu);
+            using E = TransitionEasing;
+            for (const auto easing : {E::Linear, E::EaseIn, E::EaseOut, E::EaseInOut}) {
+                QString label = audioFadeCurveName(easing);
+                if (easing == E::Linear)
+                    label += QStringLiteral(" (既定)");
+                auto *action = menu.addAction(label);
+                curves.addAction(action);
+                action->setCheckable(true);
+                action->setChecked(currentEasing == easing);
+                connect(action, &QAction::triggered, this, [editFade, easing] { editFade(easing); });
+            }
+            menu.addSeparator();
+            auto *remove = menu.addAction(QStringLiteral("フェードを削除"));
+            curves.setEnabled(!track->isLocked());
+            remove->setEnabled(!track->isLocked());
+            connect(remove, &QAction::triggered, this, [editFade] { editFade(std::nullopt); });
+            menu.exec(globalPos);
+            return;
+        }
+    } else {
+        const auto hit = effectPillAt(*track, clipIndex, pos);
+        if (hit) {
+            const QPointer<TimelineTrack> target(track);
+            const auto clipStillPresent = [target, clipIndex, uid = track->clips().at(clipIndex).uid] {
+                return stillTargetsClip(target, clipIndex, uid);
+            };
+            selectEffectMenuClip(*track, clipIndex);
+            if (!clipStillPresent())
+                return;
+
+            const auto finishEdit = [this, target, clipIndex, clipStillPresent](const QString &description) {
+                saveUndoState(description);
+                updateInfoLabel();
+                scheduleEmitSequenceChanged();
+                if (clipStillPresent()) {
+                    target->update();
+                    if (m_videoTracks.value(m_activeVideoTrackIndex) == target
+                        && target->selectedClip() == clipIndex)
+                        emit clipSelectedOnTrack(m_activeVideoTrackIndex, clipIndex);
+                }
+            };
+            const auto appendEffect = [target, clipIndex, clipStillPresent, finishEdit](VideoEffect effect) {
+                if (!clipStillPresent() || target->isLocked())
+                    return;
+                target->mutableClips()[clipIndex].effects.append(std::move(effect));
+                finishEdit(QStringLiteral("Add clip effect"));
+            };
+
+            QMenu menu;
+            const auto &clip = track->clips().at(clipIndex);
+            const bool individual = hit->effectIndex >= 0 && hit->effectIndex < clip.effects.size();
+            // The menu's nested event loop can change which effect an index refers to.
+            const auto effectTypes = effectTypeSnapshot(clip);
+
+            menu.setObjectName(QStringLiteral("EffectPillContextMenu"));
+            const auto canEditEffect = [target, clipIndex, clipStillPresent, effectTypes] {
+                return clipStillPresent() && !target->isLocked()
+                    && effectsMatchSnapshot(target->clips().at(clipIndex), effectTypes);
+            };
+            const auto editEffect = [target, clipIndex, canEditEffect, finishEdit](int effectIndex, bool remove) {
+                if (!canEditEffect())
                     return;
 
                 auto &editedClip = target->mutableClips()[clipIndex];
@@ -11279,16 +11737,8 @@ void Timeline::showClipContextMenu(TimelineTrack *track, int clipIndex, const QP
                     auto &effect = editedClip.effects[effectIndex];
                     effect.enabled = !effect.enabled;
                 }
-                saveUndoState(remove ? QStringLiteral("Remove clip effect")
-                                     : QStringLiteral("Toggle clip effect"));
-                updateInfoLabel();
-                scheduleEmitSequenceChanged();
-                if (target) {
-                    target->update();
-                    if (m_videoTracks.value(m_activeVideoTrackIndex) == target
-                        && target->selectedClip() == clipIndex)
-                        emit clipSelectedOnTrack(m_activeVideoTrackIndex, clipIndex);
-                }
+                finishEdit(remove ? QStringLiteral("Remove clip effect")
+                                  : QStringLiteral("Toggle clip effect"));
             };
             const auto addEffectActions = [&](int effectIndex, QMenu &removeMenu) {
                 const auto &effect = clip.effects.at(effectIndex);
@@ -11313,6 +11763,22 @@ void Timeline::showClipContextMenu(TimelineTrack *track, int clipIndex, const QP
             };
             if (individual) {
                 addEffectActions(hit->effectIndex, menu);
+                const int fromIndex = hit->effectIndex;
+                const auto addMoveAction = [&](const QString &label, int toIndex) {
+                    auto *action = menu.addAction(label);
+                    action->setEnabled(!track->isLocked());
+                    connect(action, &QAction::triggered, this,
+                            [target, clipIndex, canEditEffect, finishEdit, fromIndex, toIndex] {
+                        if (!canEditEffect())
+                            return;
+                        moveClipEffect(target->mutableClips()[clipIndex], fromIndex, toIndex);
+                        finishEdit(QStringLiteral("Move clip effect"));
+                    });
+                };
+                if (fromIndex > 0)
+                    addMoveAction(tr("前へ移動"), fromIndex - 1);
+                if (fromIndex + 1 < clip.effects.size())
+                    addMoveAction(tr("後ろへ移動"), fromIndex + 1);
             } else if (!clip.effects.isEmpty()) {
                 auto *removeMenu = new QMenu(tr("エフェクトを削除"), &menu);
                 removeMenu->setEnabled(!track->isLocked());
@@ -11320,10 +11786,27 @@ void Timeline::showClipContextMenu(TimelineTrack *track, int clipIndex, const QP
                     addEffectActions(i, *removeMenu);
                 menu.addMenu(removeMenu);
             }
+            auto *addMenu = menu.addMenu(tr("エフェクトを追加"));
+            addMenu->menuAction()->setEnabled(!track->isLocked());
+            addQuickEffectActions(*addMenu, !track->isLocked(), appendEffect);
             menu.addSeparator();
             auto *open = menu.addAction(tr("エフェクトコントロールを開く"));
-            connect(open, &QAction::triggered, this, [target, clipIndex, stillTargetsClip] {
-                if (stillTargetsClip())
+            connect(open, &QAction::triggered, this, [target, clipIndex, clipStillPresent] {
+                if (!clipStillPresent())
+                    return;
+                if (!target->isClipSelected(clipIndex)) {
+                    target->setSelectedClip(clipIndex);
+                } else {
+                    if (target->selectedClip() != clipIndex) {
+                        auto reordered = target->selectedClips();
+                        reordered.removeAll(clipIndex);
+                        reordered.append(clipIndex);
+                        target->restoreClipSelection(reordered);
+                    }
+                    // Publish the active target without clearing selections on other tracks.
+                    emit target->selectionChanged(clipIndex, true);
+                }
+                if (clipStillPresent())
                     emit target->clipEffectsBadgeClicked(clipIndex);
             });
             menu.exec(globalPos);

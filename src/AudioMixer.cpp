@@ -961,14 +961,8 @@ qint64 MixerIODevice::readData(char *data, qint64 maxlen) {
             gain *= trackFactor;
         }
 
-        // Edge-attached audio fade. Equal-power (sqrt) curve so A.trailOut^2
-        // + B.leadIn^2 == 1 at the midpoint of an overlap crossfade — linear
-        // ramps would sum to 0.5 there and produce a 3 dB perceived dip. The
-        // ramp uses the cursor at the start of this readData fragment — a
-        // 64 KB ring is ~340 ms, so the within-fragment error is well below
-        // audible threshold for the typical 0.5-2 s fade window. If sub-
-        // buffer accuracy ever matters we can compute the multiplier per-
-        // sample inside the copy loop below.
+        // Evaluate edge fades at the start of this readData fragment.
+        // Overlaps retain equal-power curves so the squared gains sum to unity.
         const double posSec = static_cast<double>(cursorUs) / 1e6;
         const double elapsed = posSec - e->entry.timelineStart;
         const double remaining = e->entry.timelineEnd - posSec;
@@ -981,18 +975,19 @@ qint64 MixerIODevice::readData(char *data, qint64 maxlen) {
             && e->entry.trailOutDuration > 0.0
             && remaining >= 0.0 && remaining < e->entry.trailOutDuration;
         if (leadInFade) {
-            // Overlap transitions (CrossDissolve / Wipe / Slide) fire both
-            // arms simultaneously during the timeline overlap window — A's
-            // trailOut ramps down while B's leadIn ramps up. With sqrt curves
-            // the squared sum stays at unity through the crossfade, so the
-            // perceived loudness is constant.
             const double t = qBound(0.0, elapsed / e->entry.leadInDuration, 1.0);
-            gain *= std::sqrt(t);
-            tapGain *= std::sqrt(t);
+            const auto easing = e->entry.leadInEasing;
+            const double fadeGain = e->entry.leadInType == TransitionType::FadeIn
+                && easing != TransitionEasing::Linear ? applyEasing(t, easing) : std::sqrt(t);
+            gain *= fadeGain;
+            tapGain *= fadeGain;
         } else if (trailOutFade) {
             const double t = qBound(0.0, remaining / e->entry.trailOutDuration, 1.0);
-            gain *= std::sqrt(t);
-            tapGain *= std::sqrt(t);
+            const auto easing = e->entry.trailOutEasing;
+            const double fadeGain = e->entry.trailOutType == TransitionType::FadeOut
+                && easing != TransitionEasing::Linear ? applyEasing(t, easing) : std::sqrt(t);
+            gain *= fadeGain;
+            tapGain *= fadeGain;
         }
         // A tapped entry that is silent in the mix (track mute / solo, fader
         // or bus at 0) still runs the FX below for the tap, adding only zeros
