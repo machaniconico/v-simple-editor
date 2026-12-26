@@ -6768,7 +6768,24 @@ void VideoPlayer::updateAdaptiveQuality()
     m_adaptiveQualityTier = divisor;
 }
 
-void VideoPlayer::cachePreviewComposite(const QImage &composed, bool v1StabBaked)
+bool VideoPlayer::prepareCpuCanvas(const QSize &size)
+{
+    constexpr auto format = QImage::Format_ARGB32_Premultiplied;
+    const auto reusable = [&](const QImage &image) {
+        return image.size() == size && image.format() == format && image.isDetached();
+    };
+    if (!reusable(m_canvasBase)) {
+        // Keep the last displayed buffer for the next tick, when display
+        // consumers may have released it even with caching disabled.
+        m_canvasBase.swap(m_canvasSpare);
+        if (!reusable(m_canvasBase))
+            m_canvasBase = QImage(size, format);
+    }
+    return !m_canvasBase.isNull();
+}
+
+void VideoPlayer::cachePreviewComposite(const QImage &composed, bool v1StabBaked,
+                                        QImage *recycledOut)
 {
     if (!m_adaptivePreviewEnabled || composed.isNull())
         return;
@@ -6779,7 +6796,7 @@ void VideoPlayer::cachePreviewComposite(const QImage &composed, bool v1StabBaked
     key.height       = composed.height();
     key.qualityTier  = m_adaptiveQualityTier;
     key.useProxy     = (m_proxyDivisor > 1) || (playbackProxyDivisor() > 1);
-    m_frameCache.put(key, composed, v1StabBaked);
+    m_frameCache.put(key, composed, v1StabBaked, recycledOut);
 }
 
 void VideoPlayer::handlePlaybackTick()
@@ -6977,8 +6994,8 @@ void VideoPlayer::handlePlaybackTick()
     QFuture<void> v2PrefetchFuture;
     if (prefetchV2Enabled && willComposite && !nestedSequenceActive
         && m_playbackSpeed >= 0.0) {
-        const QVector<int> prefetchIdxs = findActiveEntriesAt(m_timelinePositionUs);
-        for (int idx : prefetchIdxs) {
+        // Still at the pre-decode position with the same sequence.
+        for (int idx : activeForComposite) {
             if (idx < 0 || idx >= m_sequence.size())
                 continue;
             if (idx == m_activeEntry)
@@ -7551,153 +7568,59 @@ void VideoPlayer::handlePlaybackTick()
                         [](const DecodedLayer &L) {
                             return !L.layerStyle.isIdentity();
                         });
-        if (overlayPresent || m_projectOutputSize.isValid() || layerStylePresent) {
-            // Reuse a canvas-sized scratch buffer so we don't allocate
-            // ~8MB (1080p ARGB) every tick. Re-allocates only when the
-            // canvas size or format changes; otherwise we just refill it
-            // with black. composeMultiTrackFrame still promotes through
-            // convertToFormat, but starting with a matching format keeps
-            // that to a no-op detach.
-            if (m_canvasBase.size() != QSize(canvasW, canvasH)
-                || m_canvasBase.format() != QImage::Format_ARGB32_Premultiplied) {
-                m_canvasBase = QImage(canvasW, canvasH,
-                                      QImage::Format_ARGB32_Premultiplied);
+        const bool needsComposite = overlayPresent || m_projectOutputSize.isValid()
+                                    || layerStylePresent;
+        QImage composed;
+        bool usedCpuCanvas = false;
+        if (needsComposite) {
+            if (traceTick) {
+                m_tickTraceDecodeNs += tickTimer.nsecsElapsed() - sectionMark;
+                sectionMark = tickTimer.nsecsElapsed();
             }
-            if (m_canvasBase.isNull()) {
-                // Allocation failed (extreme — e.g. canvas not yet known).
-                // Fall back to legacy V1-only display, including the
-                // viewport restore so V1 keeps its own scale/dx/dy
-                // instead of staying on the compositor's identity reset.
-                if (m_glPreview && m_activeEntry >= 0
-                    && m_activeEntry < m_sequence.size()) {
-                    const auto &v1e = m_sequence[m_activeEntry];
-                    // V3 sprint fix — push the EDIT TARGET's transform when set
-                    // so V2/V3 drag-handles edit the right layer. Falls back to
-                    // V1 (m_activeEntry) when no explicit edit target is held.
-                    const int displayIdx = (m_editTargetEntry >= 0
-                                            && m_editTargetEntry < m_sequence.size())
-                                           ? m_editTargetEntry
-                                           : m_activeEntry;
-                    const auto &targetE = m_sequence[displayIdx];
-                    m_glPreview->setVideoSourceTransform(
-                        targetE.videoScale, targetE.videoDx, targetE.videoDy);
-                    setCompositeBakedModeForDisplay(false);
-                    (void)v1e;
-                }
-                if (traceTick)
-                    m_tickTraceDecodeNs += tickTimer.nsecsElapsed() - sectionMark;
-                QImage fallbackFrame = m_lastV1RawFrame;
-                bool fallbackBaked = false;  // US-2204: clip-local CPU FX stabilized V1
-                if (m_activeEntry >= 0 && m_activeEntry < m_sequence.size()) {
-                    const auto &entry = m_sequence[m_activeEntry];
-                    const QSize sourceSize =
-                        (m_codecCtx && m_codecCtx->width > 0 && m_codecCtx->height > 0)
-                            ? QSize(m_codecCtx->width, m_codecCtx->height)
-                            : m_lastV1RawFrame.size();
-                    const double sourceSec =
-                        static_cast<double>(
-                            entryLocalPositionUs(m_activeEntry, m_timelinePositionUs))
-                        / AV_TIME_BASE;
-                    fallbackFrame = preparePreviewClipFrame(
-                        m_lastV1RawFrame, entry, m_activeEntry, sourceSec,
-                        sourceSize, m_timelinePositionUs, &fallbackBaked);
-                }
-                displayFrame(fallbackFrame, false, m_timelinePositionUs, fallbackBaked);
-            } else {
-                if (traceTick) {
-                    m_tickTraceDecodeNs += tickTimer.nsecsElapsed() - sectionMark;
-                    sectionMark = tickTimer.nsecsElapsed();
-                }
-                m_canvasBase.fill(Qt::black);
-                // STAGE3-GPU: 既定 OFF。VEDITOR_GPU_COMPOSITE="1" の時だけ多トラック
-                // (matte-free) を GpuLayerCompositor で GPU 合成する。成功時はこの分岐
-                // 1 本で「合成 → baked mode → cache → displayFrame (1 回)」を完結し、
-                // 下の CPU 経路 (in-place / legacy) はスキップする。GPU が空を返す
-                // (GL 失敗) / flag OFF / 単一トラックなら gpuComposed は null となり、
-                // 従来 CPU 経路へそのままフォールバックする (displayFrame は依然 1 回)。
-                // m_canvasBase.size() を canvas として渡すので CPU と同じ適応縮小解像度。
-                const bool adjustmentClipPresent = !activeAdjustments.isEmpty();
-                const bool trackMattePresent = hasDecodedTrackMatte(layers);
-                const bool canTryGpuComposite =
-                    (!adjustmentClipPresent || trackMattePresent)
-                    && !hasDecodedSpecialBlend(layers);
-                const QImage gpuComposed = canTryGpuComposite
-                    ? tryGpuComposeLayers(layers, m_canvasBase.size())
-                    : QImage();
-                if (!gpuComposed.isNull()) {
-                    const QImage displayedComposite =
-                        adjustmentClipPresent && trackMattePresent
-                            ? applyPreviewAdjustmentClipsAfterMatte(
-                                  gpuComposed, activeAdjustments)
-                            : gpuComposed;
-                    if (traceTick)
-                        m_tickTraceComposeNs += tickTimer.nsecsElapsed() - sectionMark;
-                    // CPU 経路と同じ baked-mode: paintGL が m_videoSourceScale を
-                    // 二重適用しないよう viewport を identity 扱いにする。
-                    if (m_glPreview)
-                        setCompositeBakedModeForDisplay(true);
-                    cachePreviewComposite(displayedComposite, v1StabBaked);  // CPU 経路と同じキーで put
-                    displayFrame(displayedComposite, false,
-                                 m_timelinePositionUs, v1StabBaked);          // 1 tick = 最大 1 displayFrame
-                } else {
-                // Phase 1e Win #7 — in-place compose. Default ON; opt out
-                // via VEDITOR_INPLACE_COMPOSE_DISABLE=1 to fall back to the
-                // legacy composeMultiTrackFrame path that allocates a
-                // separate composed buffer through convertToFormat shallow
-                // share + QPainter detach (~8MB alloc + memcpy / 1080p
-                // tick).
+            // Try GPU at the same adaptive resolution before touching CPU buffers.
+            const QSize canvasSize(canvasW, canvasH);
+            const bool adjustmentClipPresent = !activeAdjustments.isEmpty();
+            const bool trackMattePresent = hasDecodedTrackMatte(layers);
+            const bool canTryGpuComposite =
+                (!adjustmentClipPresent || trackMattePresent)
+                && !hasDecodedSpecialBlend(layers);
+            if (canTryGpuComposite)
+                composed = tryGpuComposeLayers(layers, canvasSize);
+            if (!composed.isNull()) {
+                if (adjustmentClipPresent && trackMattePresent)
+                    composed = applyPreviewAdjustmentClipsAfterMatte(composed, activeAdjustments);
+            } else if (prepareCpuCanvas(canvasSize)) {
                 static const bool inplaceComposeEnabled =
                     qEnvironmentVariableIntValue("VEDITOR_INPLACE_COMPOSE_DISABLE") == 0;
                 if (adjustmentClipPresent) {
+                    // The adjustment compositor clears to transparent itself.
                     composePreviewFrameWithAdjustmentClips(
                         m_canvasBase, layers, activeAdjustments);
-                    if (traceTick)
-                        m_tickTraceComposeNs += tickTimer.nsecsElapsed() - sectionMark;
-                    if (m_glPreview)
-                        setCompositeBakedModeForDisplay(true);
-                    cachePreviewComposite(m_canvasBase, v1StabBaked);
-                    displayFrame(m_canvasBase, false, m_timelinePositionUs, v1StabBaked);
-                } else if (inplaceComposeEnabled) {
-                    composeMultiTrackFrameInto(m_canvasBase, layers);
-                    if (traceTick)
-                        m_tickTraceComposeNs += tickTimer.nsecsElapsed() - sectionMark;
-                    // Switch the GL viewport into baked mode so paintGL skips
-                    // applying m_videoSourceScale on top of the canvas (which
-                    // already has every layer's transform baked in). This
-                    // intentionally does NOT touch m_videoSourceScale itself
-                    // — that field is the active drag state for the OBS-style
-                    // resize handles, and clobbering it 30 times a second
-                    // (the prior behavior) made resize/move drags impossible
-                    // during multi-track playback.
-                    if (m_glPreview)
-                        setCompositeBakedModeForDisplay(true);
-                    // ADAPTIVE-1: 合成結果を (timelineRevision, playhead, size, tier)
-                    // でキャッシュ。再生は毎 tick playhead が進むのでキーは毎回変わり、
-                    // ライブ再生で hit することはない (= decode をスキップしないので
-                    // A/V sync を壊さない)。同一プレイヘッドの再描画 (リサイズ /
-                    // scrub 戻り) でのみ将来 hit する純キャッシュ。displayFrame の
-                    // 発火回数は不変 (1 tick = 最大 1 frame)。
-                    cachePreviewComposite(m_canvasBase, v1StabBaked);
-                    displayFrame(m_canvasBase, false, m_timelinePositionUs, v1StabBaked);
                 } else {
-                    // Legacy path (VEDITOR_INPLACE_COMPOSE_DISABLE=1): allocates
-                    // a separate `composed` via composeMultiTrackFrame's
-                    // convertToFormat shallow share + QPainter detach. Same
-                    // baked-mode rationale as the in-place branch above —
-                    // setCompositeBakedMode(true) keeps paintGL from applying
-                    // m_videoSourceScale on top of the already-baked canvas.
-                    const QImage composed = composeMultiTrackFrame(m_canvasBase, layers);
-                    if (traceTick)
-                        m_tickTraceComposeNs += tickTimer.nsecsElapsed() - sectionMark;
-                    if (m_glPreview)
-                        setCompositeBakedModeForDisplay(true);
-                    cachePreviewComposite(composed, v1StabBaked); // ADAPTIVE-1: 上の in-place 分岐と同旨
-                    displayFrame(composed, false, m_timelinePositionUs, v1StabBaked);
+                    m_canvasBase.fill(Qt::black);
+                    if (inplaceComposeEnabled)
+                        composeMultiTrackFrameInto(m_canvasBase, layers);
+                    else
+                        composed = composeMultiTrackFrame(m_canvasBase, layers);
                 }
-                } // STAGE3-GPU: close `else` (CPU フォールバック経路)
+                usedCpuCanvas = adjustmentClipPresent || inplaceComposeEnabled;
             }
+            if (traceTick)
+                m_tickTraceComposeNs += tickTimer.nsecsElapsed() - sectionMark;
+        }
+        if (usedCpuCanvas || !composed.isNull()) {
+            // Avoid applying the viewport transform twice. Keep the edit
+            // target's transform intact for the drag handles.
+            if (m_glPreview)
+                setCompositeBakedModeForDisplay(true);
+            const QImage &frame = usedCpuCanvas ? m_canvasBase : composed;
+            QImage recycled;
+            cachePreviewComposite(frame, v1StabBaked, usedCpuCanvas ? &recycled : nullptr);
+            if (!recycled.isNull())
+                m_canvasSpare = std::move(recycled);
+            displayFrame(frame, false, m_timelinePositionUs, v1StabBaked);
         } else {
-            // Every overlay bailed (decoder open failed, slot exhausted).
+            // No overlays survived, or CPU canvas allocation failed.
             // Fall back to the V1-only display, and restore V1's transform
             // on the GL viewport — composite branch puts it in baked mode
             // to keep the transform from being applied twice, but we're
@@ -7717,7 +7640,7 @@ void VideoPlayer::handlePlaybackTick()
                 setCompositeBakedModeForDisplay(false);
                 (void)v1e;
             }
-            if (traceTick)
+            if (traceTick && !needsComposite)
                 m_tickTraceDecodeNs += tickTimer.nsecsElapsed() - sectionMark;
             QImage fallbackFrame = m_lastV1RawFrame;
             bool fallbackBaked = false;  // US-2204: clip-local CPU FX stabilized V1

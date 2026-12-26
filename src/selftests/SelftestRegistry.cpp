@@ -1052,7 +1052,7 @@ const ArgvSelftestEntry kArgvSelftests[] = {
     { "sns-cover",        "VEDITOR_SNS_COVER_SELFTEST",          runSnsCoverSelftest,           false,
       "snsfit::coverGeom/coverInAspectCanvas pure geometry (12 gates)" },
     { "composite-frame-cache", "VEDITOR_COMPOSITE_FRAME_CACHE_SELFTEST", runCompositeFrameCacheSelftest, false,
-      "CompositeFrameCache: LRU eviction + key hashing + hit/miss accounting" },
+      "CompositeFrameCache: LRU eviction + recycling + key hashing + hit/miss accounting (12 gates)" },
     { "playback-quality-policy", "VEDITOR_PLAYBACK_QUALITY_POLICY_SELFTEST", runPlaybackQualityPolicySelftest, false,
       "PlaybackQualityPolicy: adaptive quality level selection + drop-frame heuristics" },
     { "rightclick-pause-pref", "VEDITOR_RIGHTCLICK_PAUSE_PREF_SELFTEST", runRightclickPausePrefSelftest, false,

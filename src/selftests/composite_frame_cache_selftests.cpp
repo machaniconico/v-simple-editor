@@ -3,7 +3,7 @@
 // No QApplication, no GUI dependencies.
 // Run via: --selftest=composite-frame-cache
 //
-// Gate map (10 gates):
+// Gate map (12 gates):
 //   G1  put -> tryGet hit
 //   G2  unknown key -> miss
 //   G3  LRU eviction order (oldest evicted first under small budget)
@@ -14,6 +14,8 @@
 //   G8  same-field keys are equal and hash consistently (deterministic)
 //   G9  budget=0 never stores anything
 //   G10 single oversized frame silently dropped, no crash
+//   G11 recycling preserves LRU, budget, baked flags and retained frames
+//   G12 shared or incompatible victims are never recycled
 
 #include <QDebug>
 #include <QImage>
@@ -319,6 +321,73 @@ int runCompositeFrameCacheSelftest()
         } else {
             fail("G10 oversized frame",
                  QStringLiteral("miss=%1 count=%2").arg(miss).arg(cache.stats().count));
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // G11: Promote A, evict B, and reuse B's exact storage for another frame.
+    // ------------------------------------------------------------------
+    {
+        CompositeFrameCache cache;
+        const auto a = makeKey(1, 0);
+        const auto b = makeKey(1, 33);
+        const auto c = makeKey(1, 66);
+        const QRgb original = qRgb(1, 2, 3);
+        QImage victim = makeFrame(64, 64);
+        const auto budget = 2 * victim.sizeInBytes();
+        cache.setMemoryBudgetBytes(budget);
+        cache.put(a, makeFrame(64, 64, original), true);
+        cache.put(b, victim);
+        const auto *storage = victim.constBits();
+        victim = QImage();
+
+        QImage retained, recycled, out;
+        const bool promoted = cache.tryGet(a, retained);
+        cache.put(c, makeFrame(64, 64, qRgb(4, 5, 6)), false, &recycled);
+        const bool reused = recycled.isDetached() && recycled.constBits() == storage;
+        if (reused)
+            recycled.fill(Qt::black);
+
+        bool baked = false;
+        const bool intact = promoted && retained.pixel(0, 0) == original
+            && !cache.tryGet(b, out)
+            && cache.tryGet(a, out, &baked) && baked && out.pixel(0, 0) == original
+            && cache.tryGet(c, out, &baked) && !baked && out.pixel(0, 0) == qRgb(4, 5, 6);
+        const auto stats = cache.stats();
+        if (reused && intact && stats.count == 2 && stats.bytes == budget
+            && stats.hits == 3 && stats.misses == 1) {
+            pass("G11 recycled LRU storage preserves cache and retained frames");
+        } else {
+            fail("G11 recycling", QStringLiteral("reused=%1 intact=%2 bytes=%3 count=%4 hits=%5 misses=%6")
+                 .arg(reused).arg(intact).arg(stats.bytes).arg(stats.count)
+                 .arg(stats.hits).arg(stats.misses));
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // G12: With one slot, force successive shared, wrong-size and wrong-format
+    // victims. Equal byte counts keep the eviction conditions identical.
+    // ------------------------------------------------------------------
+    {
+        CompositeFrameCache cache;
+        const QRgb original = qRgb(7, 8, 9);
+        cache.setMemoryBudgetBytes(makeFrame(64, 64).sizeInBytes());
+        cache.put(makeKey(1, 0), makeFrame(64, 64, original));
+        QImage held, recycled;
+        const bool hit = cache.tryGet(makeKey(1, 0), held);
+        cache.put(makeKey(1, 33), makeFrame(64, 64), true, &recycled);
+        const bool sharedSkipped = hit && recycled.isNull() && held.isDetached()
+                                   && held.pixel(0, 0) == original;
+        cache.put(makeKey(1, 66, 32, 128), makeFrame(32, 128), false, &recycled);
+        const bool sizeSkipped = recycled.isNull();
+        cache.put(makeKey(1, 99, 32, 128),
+                  makeFrame(32, 128).convertToFormat(QImage::Format_ARGB32_Premultiplied),
+                  false, &recycled);
+        if (sharedSkipped && sizeSkipped && recycled.isNull()) {
+            pass("G12 shared and incompatible victims skipped");
+        } else {
+            fail("G12 recycling eligibility", QStringLiteral("shared=%1 size=%2 format=%3")
+                 .arg(sharedSkipped).arg(sizeSkipped).arg(recycled.isNull()));
         }
     }
 

@@ -904,12 +904,10 @@ private:
     // dedicated field instead so multi-track ticks never paint overlays
     // on top of a previously-composited frame.
     QImage m_lastV1RawFrame;
-    // Persistent canvas-sized scratch buffer for the compositor.
-    // Re-allocated only on canvas size / format change; refilled with
-    // black every compositor tick. Avoids ~8MB ARGB allocations per tick
-    // at 1080p which under playback cadence (60fps) translated to
-    // hundreds of MB/s of allocator pressure.
+    // GUI thread only. Display/cache consumers may still share either buffer.
     QImage m_canvasBase;
+    QImage m_canvasSpare;
+    bool prepareCpuCanvas(const QSize &size);
     // Overlay index to skip during compose (-1 = none), toggled by
     // GLPreview edit-started/ended signals.
     int m_hiddenTextOverlayIndex = -1;
@@ -1016,7 +1014,8 @@ private:
     // ADAPTIVE-1: 合成済みプレビューフレームを現在の (timelineRevision, playhead,
     // size, tier) キーでキャッシュへ put する純ヘルパー。displayFrame は呼ばない。
     // m_adaptivePreviewEnabled=false 時は no-op。
-    void cachePreviewComposite(const QImage &composed, bool v1StabBaked);
+    void cachePreviewComposite(const QImage &composed, bool v1StabBaked,
+                               QImage *recycledOut = nullptr);
 
     // GUI-thread live composite settings, refreshed by the playback menu.
     bool m_gpuCompositeChecked = false;
