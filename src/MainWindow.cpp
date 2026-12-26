@@ -22233,7 +22233,7 @@ void MainWindow::hideWelcomeScreen()
 
 namespace {
 constexpr int kDockLayoutVersion = 3;
-constexpr int kWorkspaceLayoutVersion = 2;
+constexpr int kWorkspaceLayoutVersion = 3;
 }
 
 void MainWindow::saveWindowState()
@@ -22395,7 +22395,9 @@ void MainWindow::applyDefaultWorkspacePreset(const QString &name)
 {
     QList<QDockWidget *> leftTopTabs;
     QList<QDockWidget *> leftBottomTabs;
-    QList<QDockWidget *> rightTabs;
+    QList<QDockWidget *> rightTopTabs;
+    QList<QDockWidget *> rightBottomTabs;
+    int rightTopRatio = 0;
     QDockWidget *bottomDock = nullptr;
     if (name == QStringLiteral("編集")) {
         leftTopTabs = {m_mediaPoolDock, m_effectLibraryPanel};
@@ -22405,9 +22407,17 @@ void MainWindow::applyDefaultWorkspacePreset(const QString &name)
         leftBottomTabs = {m_effectControlsPanel};
     } else if (name == QStringLiteral("カラー")) {
         leftTopTabs = {m_stillGalleryDock};
-        rightTabs = {m_colorGradingPanel, findChild<QDockWidget *>(QStringLiteral("LumetriScopesDock"))};
+        leftBottomTabs = {m_effectControlsPanel};
+        rightTopTabs = {findChild<QDockWidget *>(QStringLiteral("LumetriScopesDock"),
+                                               Qt::FindDirectChildrenOnly)};
+        rightBottomTabs = {m_colorGradingPanel};
+        rightTopRatio = 40;
     } else if (name == QStringLiteral("オーディオ")) {
-        rightTabs = {m_audioBusPanel, m_loudnessDock, m_spectrumAnalyzerDock};
+        leftTopTabs = {m_mediaPoolDock};
+        leftBottomTabs = {m_effectControlsPanel};
+        rightTopTabs = {m_loudnessDock, m_spectrumAnalyzerDock, m_audioMetersDock};
+        rightBottomTabs = {m_audioBusPanel};
+        rightTopRatio = 45;
         bottomDock = m_audioMixerDock;
     } else {
         return;
@@ -22425,36 +22435,44 @@ void MainWindow::applyDefaultWorkspacePreset(const QString &name)
         addDockWidget(area, dock);
         dock->show();
     };
-    auto showTabs = [this, &showDock](Qt::DockWidgetArea area, const QList<QDockWidget *> &tabs,
-                                     QDockWidget *first = nullptr) {
-        for (auto *dock : tabs) {
-            if (!dock || dock == first)
-                continue;
+    auto tabifyGroup = [this, &showDock](Qt::DockWidgetArea area, const QList<QDockWidget *> &tabs) {
+        auto *first = tabs.first();
+        for (auto *dock : tabs.sliced(1)) {
             showDock(area, dock);
-            if (first)
-                tabifyDockWidget(first, dock);
-            else
-                first = dock;
+            tabifyDockWidget(first, dock);
         }
-        if (first)
-            first->raise();
+        first->raise();
+    };
+    auto showColumn = [this, &showDock, &tabifyGroup](Qt::DockWidgetArea area,
+                                                     QList<QDockWidget *> &topTabs,
+                                                     QList<QDockWidget *> &bottomTabs,
+                                                     int topRatio) {
+        topTabs.removeAll(nullptr);
+        bottomTabs.removeAll(nullptr);
+        auto *topFirst = topTabs.value(0);
+        auto *bottomFirst = bottomTabs.value(0);
+        showDock(area, topFirst);
+        showDock(area, bottomFirst);
+        // タブ化したドックを分割すると同じタブグループに入るため、先に上下を分ける。
+        if (topFirst && bottomFirst && topFirst != bottomFirst) {
+            splitDockWidget(topFirst, bottomFirst, Qt::Vertical);
+            if (topRatio > 0 && topRatio < 100)
+                resizeDocks({topFirst, bottomFirst}, {topRatio * 8, (100 - topRatio) * 8}, Qt::Vertical);
+        }
+        if (topFirst)
+            tabifyGroup(area, topTabs);
+        if (bottomFirst)
+            tabifyGroup(area, bottomTabs);
     };
 
     showDock(Qt::BottomDockWidgetArea, bottomDock);
-    QDockWidget *leftTopFirst = leftTopTabs.value(0);
-    QDockWidget *leftBottomFirst = leftBottomTabs.value(0);
-    if (leftTopFirst && leftBottomFirst) {
-        showDock(Qt::LeftDockWidgetArea, leftTopFirst);
-        showDock(Qt::LeftDockWidgetArea, leftBottomFirst);
-        // タブ化したドックを分割すると同じタブグループに入るため、先に上下を分ける。
-        splitDockWidget(leftTopFirst, leftBottomFirst, Qt::Vertical);
-        showTabs(Qt::LeftDockWidgetArea, leftTopTabs, leftTopFirst);
-        showTabs(Qt::LeftDockWidgetArea, leftBottomTabs, leftBottomFirst);
-    } else {
-        showTabs(Qt::LeftDockWidgetArea, leftTopTabs);
-        showTabs(Qt::LeftDockWidgetArea, leftBottomTabs);
-    }
-    showTabs(Qt::RightDockWidgetArea, rightTabs);
+    showColumn(Qt::LeftDockWidgetArea, leftTopTabs, leftBottomTabs, 55);
+    showColumn(Qt::RightDockWidgetArea, rightTopTabs, rightBottomTabs, rightTopRatio);
+
+    // Refresh Qt's active tab bars before deferred animation cleanup can
+    // try to show a tab bar removed by the preset switch (Qt 6.10).
+    if (isVisible())
+        layout()->activate();
 }
 
 void MainWindow::deleteWorkspace()

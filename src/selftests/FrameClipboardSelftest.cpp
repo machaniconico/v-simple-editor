@@ -314,7 +314,8 @@ int runFrameClipboardSelftest()
         QStringLiteral("action_copy_current_frame_to_clipboard"));
     auto *shortcutManager =
         window.findChild<shortcut::ShortcutManager *>();
-    VideoPlayer *player = window.findChild<VideoPlayer *>();
+    VideoPlayer *player = window.centralWidget()
+        ? window.centralWidget()->findChild<VideoPlayer *>() : nullptr;
     check(7, "MainWindow exposes live action, timeline, player, and shortcuts",
           timeline && action && shortcutManager && player);
     if (!timeline || !action || !shortcutManager || !player)

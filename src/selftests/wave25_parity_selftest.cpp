@@ -118,7 +118,8 @@ int runWave25ParitySelftest()
         QTest::qWait(150);
 
         Timeline *tl = win.findChild<Timeline *>();
-        VideoPlayer *vp = win.findChild<VideoPlayer *>();
+        VideoPlayer *vp = win.centralWidget()
+            ? win.centralWidget()->findChild<VideoPlayer *>() : nullptr;
         GLPreview *gl = vp ? vp->glPreview() : nullptr;
 
         auto grabPreview = [&]() -> QImage {

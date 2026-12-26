@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 
 #include <QAction>
 #include <QApplication>
@@ -24,6 +25,7 @@
 #include <QDockWidget>
 #include <QFileInfo>
 #include <QFontInfo>
+#include <QFontMetrics>
 #include <QGroupBox>
 #include <QImage>
 #include <QInputDialog>
@@ -256,6 +258,296 @@ QString checkLinkedEffectBadgeClicks()
     return {};
 }
 
+QString checkEffectPillContextMenu()
+{
+    Timeline timeline;
+    auto *track = timeline.videoTracks().first();
+    track->setRowHeight(72);
+    track->setPixelsPerSecond(80);
+
+    VideoEffect blur;
+    blur.type = VideoEffectType::Blur;
+    blur.enabled = true;
+    VideoEffect sharpen;
+    sharpen.type = VideoEffectType::Sharpen;
+    sharpen.enabled = true;
+    ClipInfo clip;
+    clip.duration = clip.outPoint = 8.0;
+    clip.effects = {blur, sharpen};
+    const QString blurTrackName = QStringLiteral("effect.0.radius");
+    const QString sharpenTrackName = QStringLiteral("effect.1.amount");
+    const QString shiftedTrackName = QStringLiteral("effect.0.amount");
+    KeyframeTrack blurTrack(blurTrackName, 0.0);
+    blurTrack.addKeyframe(1.0, 6.0);
+    clip.keyframes.addTrack(blurTrack);
+    KeyframeTrack sharpenTrack(sharpenTrackName, 0.0);
+    sharpenTrack.addKeyframe(1.0, 3.0);
+    clip.keyframes.addTrack(sharpenTrack);
+    track->setClips({clip});
+    timeline.saveUndoState(QStringLiteral("Effect pill fixture"));
+
+    const QString openText = QStringLiteral("エフェクトコントロールを開く");
+    QSignalSpy opened(&timeline, &Timeline::clipEffectsBadgeClicked);
+    QSignalSpy refreshed(&timeline, &Timeline::clipSelectedOnTrack);
+    enum class PillAction { Toggle, Remove, Open };
+    const auto rightClickPill = [&](int effectIndex, PillAction requestedAction, bool locked,
+                                    const std::function<void()> &beforeTrigger = {}) {
+        const auto &effects = track->clips().first().effects;
+        const QString name = VideoEffect::typeName(effects.at(effectIndex).type);
+        const QString toggleText = QStringLiteral("「%1」を無効にする").arg(name);
+        const QString deleteText = QStringLiteral("「%1」を削除").arg(name);
+        QString failure = QStringLiteral("right-click did not open an effect pill menu");
+        QObject driver;
+        QTimer::singleShot(0, &driver, [&] {
+            auto *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget());
+            if (!menu)
+                return;
+            const auto closeMenu = qScopeGuard([menu] { menu->close(); });
+            if (menu->objectName() != QStringLiteral("EffectPillContextMenu"))
+                return;
+
+            QAction *toggle = nullptr;
+            QAction *remove = nullptr;
+            QAction *open = nullptr;
+            for (auto *action : menu->actions()) {
+                if (action->text() == toggleText) toggle = action;
+                if (action->text() == deleteText) remove = action;
+                if (action->text() == openText) open = action;
+            }
+            if (!toggle || !remove || !open || menu->actions().size() != 4) {
+                failure = QStringLiteral("effect pill menu did not target %1").arg(name);
+                return;
+            }
+            if (toggle->isEnabled() == locked || remove->isEnabled() == locked || !open->isEnabled()) {
+                failure = QStringLiteral("effect pill menu has incorrect lock state");
+                return;
+            }
+            if (track->selectedClip() != 0 || timeline.activeVideoTrackIndex() != 0) {
+                failure = QStringLiteral("effect pill menu did not select its clip");
+                return;
+            }
+            if (beforeTrigger)
+                beforeTrigger();
+            refreshed.clear();
+            QAction *chosen = requestedAction == PillAction::Toggle ? toggle
+                : requestedAction == PillAction::Remove ? remove : open;
+            chosen->trigger();
+            failure.clear();
+        });
+
+        QFont font = track->font();
+        font.setPixelSize(11);
+        font.setBold(true);
+        const QFontMetrics metrics(font);
+        int x = track->clipStartX(0) + 8 + 5;
+        for (int i = 0; i < effectIndex; ++i)
+            x += metrics.horizontalAdvance(VideoEffect::typeName(effects.at(i).type)) + 12 + 3;
+        const QPoint pos(x, track->rowHeight() - 14);
+        QMouseEvent press(QEvent::MouseButtonPress, pos, track->mapToGlobal(pos),
+                          Qt::RightButton, Qt::RightButton, Qt::NoModifier);
+        QApplication::sendEvent(track, &press);
+        return failure;
+    };
+    const auto effectsMatch = [&](bool secondPresent, bool secondEnabled) {
+        if (track->clipCount() != 1)
+            return false;
+        const auto &effects = track->clips().first().effects;
+        return effects.size() == (secondPresent ? 2 : 1)
+            && effects.first().type == blur.type && effects.first().enabled
+            && (!secondPresent || (effects.at(1).type == sharpen.type
+                                   && effects.at(1).enabled == secondEnabled));
+    };
+
+    if (const QString failure = rightClickPill(1, PillAction::Toggle, false); !failure.isEmpty())
+        return failure;
+    if (!effectsMatch(true, false) || refreshed.isEmpty() || !opened.isEmpty())
+        return QStringLiteral("toggle did not disable only Sharpen and refresh Effect Controls");
+    timeline.undo();
+    if (!effectsMatch(true, true))
+        return QStringLiteral("undo did not re-enable Sharpen");
+
+    if (const QString failure = rightClickPill(1, PillAction::Remove, false); !failure.isEmpty())
+        return failure;
+    if (!effectsMatch(false, false) || refreshed.isEmpty() || !opened.isEmpty())
+        return QStringLiteral("delete did not remove only Sharpen and refresh Effect Controls");
+    timeline.undo();
+    if (!effectsMatch(true, true))
+        return QStringLiteral("undo did not restore Sharpen");
+
+    if (const QString failure = rightClickPill(0, PillAction::Remove, false); !failure.isEmpty())
+        return failure;
+    if (track->clipCount() != 1)
+        return QStringLiteral("deleting the Blur pill changed the clip count");
+    {
+        const auto &edited = track->clips().first();
+        if (edited.effects.size() != 1 || edited.effects.first().type != sharpen.type
+            || edited.keyframes.hasTrack(blurTrackName) || edited.keyframes.hasTrack(sharpenTrackName)
+            || edited.keyframes.valueAt(shiftedTrackName, 1.0) != 3.0)
+            return QStringLiteral("deleting the Blur pill did not remove its keyframes and remap Sharpen's");
+    }
+    timeline.undo();
+    if (!effectsMatch(true, true))
+        return QStringLiteral("undo did not restore both effects after deleting Blur");
+    {
+        const auto &restored = track->clips().first().keyframes;
+        if (restored.valueAt(blurTrackName, 1.0) != 6.0
+            || restored.valueAt(sharpenTrackName, 1.0) != 3.0
+            || restored.hasTrack(shiftedTrackName))
+            return QStringLiteral("undo did not restore both original effect keyframe tracks");
+    }
+
+    track->setLocked(true);
+    if (const QString failure = rightClickPill(1, PillAction::Open, true); !failure.isEmpty())
+        return failure;
+    if (!effectsMatch(true, true) || opened.size() != 1 || opened.first().first().toInt() != 0)
+        return QStringLiteral("locked pill menu did not open Effect Controls for the selected clip");
+
+    track->setLocked(false);
+    VideoEffect mosaic;
+    mosaic.type = VideoEffectType::Mosaic;
+    ClipInfo staleMenuClip;
+    staleMenuClip.duration = staleMenuClip.outPoint = clip.duration;
+    staleMenuClip.effects = {blur, sharpen, mosaic};
+    track->setClips({staleMenuClip});
+    const auto removeBlurWhileMenuIsOpen = [&] { auto updated = track->clips(); updated[0].effects.removeAt(0); track->setClips(updated); };
+    if (const QString failure = rightClickPill(1, PillAction::Remove, false, removeBlurWhileMenuIsOpen);
+        !failure.isEmpty())
+        return failure;
+    if (track->clipCount() != 1)
+        return QStringLiteral("stale Sharpen menu changed the clip count");
+    const auto &remaining = track->clips().first().effects;
+    if (remaining.size() != 2 || remaining.at(0).type != sharpen.type || !remaining.at(0).enabled
+        || remaining.at(1).type != mosaic.type || !remaining.at(1).enabled)
+        return QStringLiteral("stale Sharpen delete action changed the remaining effects");
+    return {};
+}
+
+QString checkAudioFadeHandles()
+{
+    Timeline timeline;
+    auto &track = *timeline.audioTracks().first();
+    track.setRowHeight(72);
+    track.setPixelsPerSecond(80);
+    ClipInfo clip{};
+    clip.duration = 4.0;
+    track.setClips({clip});
+    timeline.saveUndoState(QStringLiteral("Audio fade fixture"));
+
+    QSignalSpy modified(&track, &TimelineTrack::modified);
+    QSignalSpy completed(&track, &TimelineTrack::interactionCompleted);
+    const auto sendMouse = [&](QEvent::Type type, const QPoint &pos, Qt::MouseButton button,
+                               Qt::MouseButtons buttons) {
+        QMouseEvent event(type, pos, track.mapToGlobal(pos), button, buttons, Qt::NoModifier);
+        QApplication::sendEvent(&track, &event);
+    };
+    const auto press = [&](const QPoint &pos) {
+        sendMouse(QEvent::MouseButtonPress, pos, Qt::LeftButton, Qt::LeftButton);
+    };
+    const auto move = [&](const QPoint &pos) {
+        sendMouse(QEvent::MouseMove, pos, Qt::NoButton, Qt::LeftButton);
+    };
+    const auto release = [&](const QPoint &pos) {
+        sendMouse(QEvent::MouseButtonRelease, pos, Qt::LeftButton, Qt::NoButton);
+    };
+    const auto current = [&]() -> const ClipInfo & { return track.clips().at(0); };
+    const auto committed = [&](int count, const QString &label) {
+        return modified.size() == count && completed.size() == count
+            && completed.last().first().toString() == label;
+    };
+    using T = TransitionType;
+    const QString fadeInLabel = QStringLiteral("Adjust audio fade in");
+    const QString fadeOutLabel = QStringLiteral("Adjust audio fade out");
+    const QPoint left(track.clipStartX(0), 6);
+    const QPoint right = left + QPoint(320, 0);
+    const QPoint fadeIn = left + QPoint(40, 0);
+    const QPoint fadeOut = right - QPoint(40, 0);
+
+    press(left + QPoint(6, 0));
+    move(fadeIn);
+    const bool liveFadeIn = current().leadIn.type == T::FadeIn && current().leadIn.duration > 0.0
+        && modified.isEmpty() && completed.isEmpty();
+    release(fadeIn);
+    if (!liveFadeIn || track.selectedClip() != 0 || !committed(1, fadeInLabel))
+        return QStringLiteral("audio fade-in handle did not select, preview and commit the fade");
+
+    const QPoint activeIn = left + QPoint(qRound(current().leadIn.duration * track.pixelsPerSecond()), 0);
+    press(activeIn);
+    move(left);
+    release(left);
+    if (current().leadIn.type != T::None || current().leadIn.duration != 0.0 || !committed(2, fadeInLabel))
+        return QStringLiteral("audio fade-in handle did not clear the fade at the clip edge");
+
+    press(right - QPoint(6, 0));
+    move(fadeOut);
+    release(fadeOut);
+    const double originalOut = current().trailOut.duration;
+    if (current().trailOut.type != T::FadeOut || originalOut <= 0.0 || !committed(3, fadeOutLabel))
+        return QStringLiteral("audio fade-out handle did not create and commit the fade");
+
+    const QPoint activeOut = right - QPoint(qRound(originalOut * track.pixelsPerSecond()), 0);
+    press(activeOut);
+    move(left - QPoint(80, 0));
+    const bool extendedOut = current().trailOut.duration > originalOut
+        && current().trailOut.duration <= current().effectiveDuration();
+    sendMouse(QEvent::MouseButtonPress, left, Qt::RightButton, Qt::LeftButton | Qt::RightButton);
+    const bool restoredOnPress = current().trailOut.type == T::FadeOut
+        && current().trailOut.duration == originalOut;
+    sendMouse(QEvent::MouseButtonRelease, left, Qt::RightButton, Qt::LeftButton);
+    release(left);
+    if (!extendedOut || !restoredOnPress || !committed(3, fadeOutLabel))
+        return QStringLiteral("right click did not roll back the live audio fade-out adjustment");
+
+    press(activeOut);
+    move(right);
+    const bool clearedOut = current().trailOut.type == T::None;
+    sendMouse(QEvent::MouseMove, right, Qt::NoButton, Qt::NoButton);
+    release(right);
+    if (!clearedOut || current().trailOut.type != T::FadeOut
+        || current().trailOut.duration != originalOut || !committed(3, fadeOutLabel))
+        return QStringLiteral("losing the left button did not roll back the live audio fade-out adjustment");
+
+    timeline.undo();
+    if (current().trailOut.type != T::None)
+        return QStringLiteral("undo did not remove the committed audio fade-out");
+    timeline.redo();
+    if (current().trailOut.type != T::FadeOut || current().trailOut.duration != originalOut)
+        return QStringLiteral("redo did not restore the committed audio fade-out");
+
+    track.setPixelsPerSecond(80);
+    press(left + QPoint(6, 0));
+    move(right + QPoint(80, 0));
+    const double available = current().effectiveDuration() - originalOut;
+    const bool clampedIn = current().leadIn.type == T::FadeIn
+        && qFuzzyCompare(current().leadIn.duration, available);
+    timeline.setTrackLocked(TrackKind::Audio, 0, true);
+    release(right);
+    if (!clampedIn || current().leadIn.type != T::None || !committed(3, fadeOutLabel))
+        return QStringLiteral("audio fade-in overlapped fade-out or failed to roll back on track lock");
+
+    timeline.setTrackLocked(TrackKind::Audio, 0, false);
+    clip.leadIn.type = T::CrossDissolve;
+    track.setClips({clip});
+    press(left + QPoint(6, 0));
+    move(fadeIn);
+    release(fadeIn);
+    if (current().leadIn.type != T::CrossDissolve || current().leadIn.duration != clip.leadIn.duration
+        || !committed(3, fadeOutLabel))
+        return QStringLiteral("audio fade handle replaced a cross dissolve");
+
+    clip.leadIn = {};
+    clip.trailOut = {T::CrossDissolve, 1.0};
+    track.setClips({clip});
+    const QPoint pastRight = right + QPoint(80, 0);
+    press(left + QPoint(6, 0));
+    move(pastRight);
+    release(pastRight);
+    if (current().leadIn.type != T::FadeIn || current().leadIn.duration != 3.0
+        || current().trailOut.type != T::CrossDissolve || current().trailOut.duration != 1.0
+        || !committed(4, fadeInLabel))
+        return QStringLiteral("audio fade-in did not clamp to 3.0s before the trailing cross dissolve");
+    return {};
+}
+
 QString checkTimelineVisualBadgesAndWaveform()
 {
     using T = TransitionType;
@@ -399,6 +691,11 @@ QString checkTimelineVisualBadgesAndWaveform()
             || !modified.isEmpty() || !completed.isEmpty())
             return QStringLiteral("B3: right click did not roll back the live volume adjustment");
     }
+
+    if (const QString fadeFailure = checkAudioFadeHandles(); !fadeFailure.isEmpty())
+        return fadeFailure;
+    if (const QString menuFailure = checkEffectPillContextMenu(); !menuFailure.isEmpty())
+        return menuFailure;
 
     track.setClips({clip});
     for (double pps : {20., 5.}) {
@@ -680,7 +977,7 @@ QString checkWindowGates(QString &guideFailure)
     if (!failure.isEmpty())
         return failure;
 
-    if (settings.value(workspaceVersionKey).toInt() != 2 || settings.contains(layoutVersionKey))
+    if (settings.value(workspaceVersionKey).toInt() != 3 || settings.contains(layoutVersionKey))
         return QStringLiteral("empty workspace migration did not independently version workspaces");
 
     settings.setValue(layoutVersionKey, 2);
@@ -708,8 +1005,51 @@ QString checkWindowGates(QString &guideFailure)
     }
 
     const QString editPreset = QStringLiteral("編集");
+    const QString colorPreset = QStringLiteral("カラー");
     {
-        const QString colorPreset = QStringLiteral("カラー");
+        const QString customName = QStringLiteral("カスタム配置");
+        const QStringList presetNames{editPreset, QStringLiteral("エフェクト"), colorPreset,
+                                      QStringLiteral("オーディオ")};
+        QMainWindow geometryFixture;
+        const QByteArray customGeometry = geometryFixture.saveGeometry();
+        workspace::WorkspaceManager workspaces;
+        for (const auto &name : presetNames)
+            workspaces.addOrUpdate(name, rightDockState, {});
+        workspaces.addOrUpdate(customName, rightDockState, customGeometry);
+        workspaces.setCurrent(colorPreset);
+        settings.setValue(workspaceVersionKey, 2);
+        settings.setValue(workspacesKey,
+            QString::fromUtf8(QJsonDocument(workspaces.toJson()).toJson(QJsonDocument::Compact)));
+        settings.sync();
+        if (settings.status() != QSettings::NoError)
+            return QStringLiteral("could not save the version 2 workspace fixture");
+
+        MainWindow migratedWindow;
+        auto *scopes = migratedWindow.findChild<QDockWidget *>(QStringLiteral("LumetriScopesDock"));
+        auto *grading = migratedWindow.findChild<QDockWidget *>(QStringLiteral("ColorGradingPanel"));
+        for (auto *dock : {scopes, grading}) {
+            if (!dock || dock->isHidden() || migratedWindow.dockWidgetArea(dock) != Qt::RightDockWidgetArea)
+                return QStringLiteral("version 2 migration did not apply the selected color preset");
+        }
+
+        settings.sync();
+        const auto savedWorkspaces = QJsonDocument::fromJson(settings.value(workspacesKey).toString().toUtf8());
+        workspaces.fromJson(savedWorkspaces.object());
+        if (settings.status() != QSettings::NoError || settings.value(workspaceVersionKey).toInt() != 3
+            || workspaces.currentName() != colorPreset) {
+            return QStringLiteral("version 2 migration did not save version 3 and keep the selected preset");
+        }
+        for (const auto &name : presetNames) {
+            const auto *preset = workspaces.get(name);
+            if (!preset || !preset->windowState.isEmpty())
+                return QStringLiteral("version 2 migration did not clear the stale layout for %1").arg(name);
+        }
+        const auto *custom = workspaces.get(customName);
+        if (!custom || custom->windowState != rightDockState || custom->geometry != customGeometry)
+            return QStringLiteral("version 2 migration changed the custom workspace");
+    }
+
+    {
         workspace::WorkspaceManager workspaces;
         workspaces.ensureDefaults();
         workspaces.addOrUpdate(colorPreset, rightDockState, QByteArray());
@@ -758,7 +1098,7 @@ QString checkWindowGates(QString &guideFailure)
         const auto *savedPreset = workspaces.get(editPreset);
         if (settings.status() != QSettings::NoError || !savedPreset || !savedPreset->windowState.isEmpty())
             return QStringLiteral("legacy editing workspace windowState was not cleared in settings");
-        if (settings.value(workspaceVersionKey).toInt() != 2 || settings.contains(layoutVersionKey))
+        if (settings.value(workspaceVersionKey).toInt() != 3 || settings.contains(layoutVersionKey))
             return QStringLiteral("legacy workspace migration did not independently version workspaces");
 
         migratedWindow.addDockWidget(Qt::RightDockWidgetArea, dock);
@@ -786,7 +1126,7 @@ QString checkWindowGates(QString &guideFailure)
     }
 
     settings.sync();
-    if (settings.status() != QSettings::NoError || settings.value(workspaceVersionKey).toInt() != 2
+    if (settings.status() != QSettings::NoError || settings.value(workspaceVersionKey).toInt() != 3
         || settings.contains(layoutVersionKey) || settings.contains(windowStateKey))
         return QStringLiteral("saving the editing workspace did not keep layout versions independent");
 
@@ -846,26 +1186,38 @@ QString checkMainWindow(MainWindow &window)
         QString name;
         QStringList leftTopTabs;
         QStringList leftBottomTabs;
-        QStringList rightTabs;
+        QStringList rightTopTabs;
+        QStringList rightBottomTabs;
         QString bottomDock;
     };
     const WorkspacePreset presets[]{
         {QStringLiteral("カラー"),
-         {QStringLiteral("stillGalleryDock")}, {},
-         {QStringLiteral("ColorGradingPanel"), QStringLiteral("LumetriScopesDock")}, {}},
-        {QStringLiteral("オーディオ"), {}, {},
-         {QStringLiteral("AudioBusPanel"), QStringLiteral("LoudnessPanelDock"), QStringLiteral("spectrumAnalyzerDock")},
+         {QStringLiteral("stillGalleryDock")}, {QStringLiteral("EffectControlsDock")},
+         {QStringLiteral("LumetriScopesDock")}, {QStringLiteral("ColorGradingPanel")}, {}},
+        {QStringLiteral("オーディオ"),
+         {QStringLiteral("MediaPoolDock")}, {QStringLiteral("EffectControlsDock")},
+         {QStringLiteral("LoudnessPanelDock"), QStringLiteral("spectrumAnalyzerDock"), QStringLiteral("AudioMetersDock")},
+         {QStringLiteral("AudioBusPanel")},
          QStringLiteral("AudioMixerDock")},
         {QStringLiteral("エフェクト"),
          {QStringLiteral("EffectLibraryDock"), QStringLiteral("MediaPoolDock")},
          {QStringLiteral("EffectControlsDock")},
-         {}, {}},
+         {}, {}, {}},
         {QStringLiteral("編集"),
          {QStringLiteral("MediaPoolDock"), QStringLiteral("EffectLibraryDock")},
          {QStringLiteral("EffectControlsDock")},
-         {}, {}}
+         {}, {}, {}}
     };
     const auto docks = window.findChildren<QDockWidget *>(QString(), Qt::FindDirectChildrenOnly);
+    const bool wasAnimated = window.isAnimated();
+    const auto restoreWindow = qScopeGuard([&window, wasAnimated] {
+        window.hide();
+        window.setAnimated(wasAnimated);
+    });
+    // Measure the docks in a visible layout with animations disabled.
+    window.setAnimated(false);
+    window.show();
+    QCoreApplication::processEvents();
     for (const auto &preset : presets) {
         const auto actions = workspaceBar->actions();
         const auto match = std::find_if(actions.cbegin(), actions.cend(), [&preset](const QAction *action) {
@@ -878,6 +1230,8 @@ QString checkMainWindow(MainWindow &window)
             return QStringLiteral("workspace button is missing for %1").arg(preset.name);
 
         button->click();
+        // Exercise Qt's deferred dock animation cleanup before the next layout request.
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
         bool workspaceChecked = false;
         for (const auto *action : workspaceBar->actions()) {
             const bool expected = action->text() == preset.name;
@@ -888,27 +1242,18 @@ QString checkMainWindow(MainWindow &window)
         if (!workspaceChecked)
             return QStringLiteral("workspace selection is missing for %1").arg(preset.name);
 
-        QList<QDockWidget *> leftTopDocks;
-        QList<QDockWidget *> leftBottomDocks;
-        QList<QDockWidget *> rightDocks;
         int openDocks = 0;
         for (auto *dock : docks) {
             const QString name = dock->objectName();
             Qt::DockWidgetArea expected = Qt::NoDockWidgetArea;
-            if (preset.leftTopTabs.contains(name)) {
+            if (preset.leftTopTabs.contains(name) || preset.leftBottomTabs.contains(name))
                 expected = Qt::LeftDockWidgetArea;
-                leftTopDocks.append(dock);
-            } else if (preset.leftBottomTabs.contains(name)) {
-                expected = Qt::LeftDockWidgetArea;
-                leftBottomDocks.append(dock);
-            } else if (preset.rightTabs.contains(name)) {
+            else if (preset.rightTopTabs.contains(name) || preset.rightBottomTabs.contains(name))
                 expected = Qt::RightDockWidgetArea;
-                rightDocks.append(dock);
-            } else if (!preset.bottomDock.isEmpty() && name == preset.bottomDock) {
+            else if (!preset.bottomDock.isEmpty() && name == preset.bottomDock)
                 expected = Qt::BottomDockWidgetArea;
-            }
 
-            // Explicit visibility works with a hidden window and inactive dock tabs.
+            // Inactive dock tabs are still explicitly open.
             if (dock->isHidden() != (expected == Qt::NoDockWidgetArea)
                 || (expected != Qt::NoDockWidgetArea
                     && (dock->isFloating() || window.dockWidgetArea(dock) != expected))) {
@@ -918,25 +1263,44 @@ QString checkMainWindow(MainWindow &window)
                 ++openDocks;
         }
         if (openDocks != preset.leftTopTabs.size() + preset.leftBottomTabs.size()
-                            + preset.rightTabs.size() + !preset.bottomDock.isEmpty())
+                            + preset.rightTopTabs.size() + preset.rightBottomTabs.size()
+                            + !preset.bottomDock.isEmpty())
             return QStringLiteral("expected docks are missing for %1").arg(preset.name);
-        for (const auto &group : {leftTopDocks, leftBottomDocks, rightDocks}) {
-            if (group.size() < 2)
-                continue;
-            const auto tabs = window.tabifiedDockWidgets(group.first());
-            for (auto *dock : group.sliced(1)) {
-                if (!tabs.contains(dock))
-                    return QStringLiteral("%1 has an ungrouped dock %2").arg(preset.name, dock->objectName());
-            }
-        }
-        if (!leftTopDocks.isEmpty() && !leftBottomDocks.isEmpty()) {
-            auto *topFirst = window.findChild<QDockWidget *>(preset.leftTopTabs.first());
+
+        const auto checkSplit = [&window, &preset](const QStringList &topNames,
+                                                   const QString &bottomName) -> QString {
+            if (topNames.isEmpty())
+                return QStringLiteral("%1 has no upper dock specified for %2").arg(preset.name, bottomName);
+            auto *topFirst = window.findChild<QDockWidget *>(topNames.first(), Qt::FindDirectChildrenOnly);
+            auto *bottom = window.findChild<QDockWidget *>(bottomName, Qt::FindDirectChildrenOnly);
+            if (!topFirst || !bottom)
+                return QStringLiteral("%1 is missing split dock %2")
+                    .arg(preset.name, topFirst ? bottomName : topNames.first());
             const auto topTabs = window.tabifiedDockWidgets(topFirst);
-            for (auto *dock : leftBottomDocks) {
-                if (topTabs.contains(dock))
-                    return QStringLiteral("%1 has a bottom dock tabified with the top docks: %2")
-                        .arg(preset.name, dock->objectName());
+            if (topTabs.contains(bottom))
+                return QStringLiteral("%1 has %2 tabified with the upper docks").arg(preset.name, bottomName);
+            for (const auto &name : topNames) {
+                auto *top = window.findChild<QDockWidget *>(name, Qt::FindDirectChildrenOnly);
+                if (!top)
+                    return QStringLiteral("%1 is missing upper dock %2").arg(preset.name, name);
+                if (top != topFirst && !topTabs.contains(top))
+                    return QStringLiteral("%1 has an ungrouped dock %2").arg(preset.name, name);
+                // Qt moves inactive tabs out of view, so check each dock while it is active.
+                top->raise();
+                QCoreApplication::processEvents();
+                if (top->y() < 0 || top->y() >= bottom->y())
+                    return QStringLiteral("%1 does not place %2 above %3").arg(preset.name, name, bottomName);
             }
+            topFirst->raise();
+            return {};
+        };
+        const QString leftFailure = checkSplit(preset.leftTopTabs, preset.leftBottomTabs.first());
+        if (!leftFailure.isEmpty())
+            return leftFailure;
+        if (!preset.rightTopTabs.isEmpty()) {
+            const QString rightFailure = checkSplit(preset.rightTopTabs, preset.rightBottomTabs.first());
+            if (!rightFailure.isEmpty())
+                return rightFailure;
         }
     }
 
@@ -944,8 +1308,6 @@ QString checkMainWindow(MainWindow &window)
     auto *effectLibrary = window.findChild<QDockWidget *>(QStringLiteral("EffectLibraryDock"));
     if (!mediaPool || !effectLibrary)
         return QStringLiteral("missing editing tabs for the dock visibility check");
-    window.show();
-    QCoreApplication::processEvents();
     effectLibrary->raise();
     QCoreApplication::processEvents();
     const bool mediaPoolOpen = !mediaPool->isHidden();
@@ -1086,7 +1448,7 @@ int runUiUxSelftest()
         const QString failure = checkWindowGates(guideFailure);
         if (!failure.isEmpty())
             qCritical().noquote() << "[ui-ux] G6" << failure;
-        check(6, "shared edit actions, Undo menu tooltip, workspace layouts, dock tabs and dock layout migration",
+        check(6, "shared edit actions, Undo menu tooltip, split workspace layouts, dock tabs and layout migrations",
               failure.isEmpty());
     } else {
         ++skipped;
@@ -1113,7 +1475,8 @@ int runUiUxSelftest()
     const QString badgeFailure = checkTimelineVisualBadgesAndWaveform();
     if (!badgeFailure.isEmpty())
         qCritical().noquote() << "[ui-ux] G9" << badgeFailure;
-    check(9, "timeline badges, transitions, waveform and clip volume", badgeFailure.isEmpty());
+    check(9, "timeline badges, effect pill menu, transitions, waveform, clip volume and audio fades",
+          badgeFailure.isEmpty());
 
     qInfo().noquote() << QStringLiteral("[ui-ux] summary: %1 PASS, %2 FAIL, %3 SKIP")
                             .arg(passed).arg(failed).arg(skipped);
