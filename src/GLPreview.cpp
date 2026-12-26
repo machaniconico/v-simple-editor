@@ -1983,8 +1983,11 @@ void GLPreview::displayFrame(const QImage &frame)
 
 void GLPreview::setDisplayAspectRatio(double aspectRatio)
 {
-    m_displayAspectRatio = (aspectRatio > 0.0) ? aspectRatio : 0.0;
-    update();
+    const double normalized = (aspectRatio > 0.0) ? aspectRatio : 0.0;
+    if (normalized == m_displayAspectRatio || qFuzzyCompare(normalized, m_displayAspectRatio))
+        return;
+    m_displayAspectRatio = normalized;
+    requestAspectOrKeysUpdate();
 }
 
 void GLPreview::setColorCorrection(const ColorCorrection &cc)
@@ -4227,6 +4230,17 @@ void GLPreview::setRotation3D(float xDeg, float yDeg, float zDeg, float perspect
 // frame-decode order which is monotonic). Empty vector disables the stage.
 void GLPreview::setStabilizerKeyframes(const QVector<StabilizerKeyframe> &kfs)
 {
+    if (kfs.size() == m_stabKeyframes.size()) {
+        if (kfs.isEmpty() || kfs.constData() == m_stabKeyframes.constData())
+            return;
+        if (std::equal(kfs.cbegin(), kfs.cend(), m_stabKeyframes.cbegin(),
+                       [](const StabilizerKeyframe &a, const StabilizerKeyframe &b) {
+                           return a.timeUs == b.timeUs && a.dx == b.dx && a.dy == b.dy
+                               && a.theta == b.theta && a.scale == b.scale;
+                       }))
+            return;
+    }
+
     m_stabKeyframes = kfs;
     if (m_stabKeyframes.isEmpty()) {
         m_stabEnabled = false;
@@ -4234,7 +4248,7 @@ void GLPreview::setStabilizerKeyframes(const QVector<StabilizerKeyframe> &kfs)
         m_stabMatrix[3] = 0.0f; m_stabMatrix[4] = 1.0f; m_stabMatrix[5] = 0.0f;
         m_stabMatrix[6] = 0.0f; m_stabMatrix[7] = 0.0f; m_stabMatrix[8] = 1.0f;
     }
-    update();
+    requestAspectOrKeysUpdate();
 }
 
 // US-INT-4: per-frame source-time hook. stabwarp::sampleAt picks the active

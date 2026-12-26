@@ -41,10 +41,22 @@ public:
     static bool pasteTrackDefaultForTest(const ClipInfo &clip, const QString &property,
                                          double &value);
 
+    struct CurveStateForTest {
+        quint64 setCurvesCount;
+        quint64 paintCount;
+        double localSeconds;
+        int selectedCurve;
+        int selectedKey;
+    };
+    CurveStateForTest curveStateForTest() const;
+
 public slots:
     void setSelectedClip(int trackIdx, int clipIdx);
     void setPlayheadSeconds(double seconds);
     void refreshFromTimeline();
+
+protected:
+    void showEvent(QShowEvent *event) override;
 
 private:
     friend class GraphEditorCurveView;
@@ -53,6 +65,7 @@ private:
     static QVector<KeyframePoint> s_keyframeClipboard;
     static QString s_clipboardSourceProperty;
 
+    double localPlayheadSeconds() const;
     void rebuildForSelection();
     void showEmptyState(const QString &message);
     void syncLoopOutControl();

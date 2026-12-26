@@ -56,6 +56,7 @@ public:
     QImage projectedUploadFrameForTest(bool is3DLayer, const Layer3DTransform &layer3D,
                                        double rotation2D = 0.0) const;
     void setDisplayAspectRatio(double aspectRatio);
+    quint64 aspectOrKeysUpdateCountForTest() const { return m_aspectOrKeysUpdateCountForTest; }
     void setColorCorrection(const ColorCorrection &cc);
     // Test-only seam for selftests that verify VideoPlayer -> GLPreview wiring.
     ColorCorrection colorCorrectionForTest() const { return m_cc; }
@@ -409,6 +410,12 @@ private:
     bool m_effectsEnabled = true;
     bool m_needsUpload = false;
     double m_displayAspectRatio = 0.0;
+    quint64 m_aspectOrKeysUpdateCountForTest = 0;
+    void requestAspectOrKeysUpdate()
+    {
+        ++m_aspectOrKeysUpdateCountForTest;
+        update();
+    }
 
     // Text tool drag state — press/move/release in widget-pixel coordinates.
     // m_textToolHasRect stays true after a successful drag so the marquee

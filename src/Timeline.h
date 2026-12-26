@@ -2242,6 +2242,7 @@ signals:
 
 private:
     int m_playheadX = 0;
+    bool m_positionUpdatedDuringEmit = false;
     bool m_dragging = false;
 };
 
