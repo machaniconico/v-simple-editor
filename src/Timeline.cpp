@@ -71,6 +71,7 @@
 #include <QJsonDocument>
 #include <QJsonValue>
 #include <QUuid>
+#include <QMainWindow>
 #include <QMessageBox>
 #include <QMutexLocker>
 #include <QInputDialog>
@@ -10915,8 +10916,11 @@ void Timeline::showClipContextMenu(TimelineTrack *track, int clipIndex, const QP
     if (QSettings("VSimpleEditor", "Preferences")
             .value(rcpause::pauseOnRightClickKey(),
                    rcpause::kDefaultPauseOnRightClick).toBool()) {
-        if (QWidget *topLevel = window()) {
-            if (auto *player = topLevel->findChild<VideoPlayer *>())
+        QWidget *topLevel = window();
+        auto *mainWindow = qobject_cast<QMainWindow *>(topLevel);
+        QWidget *playerParent = mainWindow ? mainWindow->centralWidget() : topLevel;
+        if (playerParent) {
+            if (auto *player = playerParent->findChild<VideoPlayer *>())
                 player->pause();
         }
     }
