@@ -875,6 +875,33 @@ QString checkMainWindow(MainWindow &window)
     if (!mediaPoolOpen)
         return QStringLiteral("activating the Effect Library tab closed the Media Pool dock");
 
+    {
+        auto *history = window.findChild<QDockWidget *>(QStringLiteral("HistoryDockWidget"));
+        auto *audioMeters = window.findChild<QDockWidget *>(QStringLiteral("AudioMetersDock"));
+        if (!history || !audioMeters)
+            return QStringLiteral("missing docks for the manual tabification check");
+
+        const auto hideDocks = qScopeGuard([&window, history, audioMeters] {
+            history->hide();
+            audioMeters->hide();
+            window.hide();
+        });
+        history->show();
+        audioMeters->show();
+        window.tabifyDockWidget(history, audioMeters);
+        if (!window.tabifiedDockWidgets(history).contains(audioMeters))
+            return QStringLiteral("could not tabify History and Audio Meters");
+
+        window.show();
+        QCoreApplication::processEvents();
+        for (auto *dock : {history, audioMeters}) {
+            dock->raise();
+            QCoreApplication::processEvents();
+            if (history->isHidden() || audioMeters->isHidden())
+                return QStringLiteral("raising %1 closed a manually tabified dock").arg(dock->objectName());
+        }
+    }
+
     // The timeline context menu bypasses MainWindow's Copy action.
     auto *timeline = window.findChild<Timeline *>();
     if (!timeline || timeline->videoTracks().isEmpty() || !pasteAction)
@@ -981,7 +1008,7 @@ int runUiUxSelftest()
         const QString failure = checkWindowGates(guideFailure);
         if (!failure.isEmpty())
             qCritical().noquote() << "[ui-ux] G6" << failure;
-        check(6, "shared edit actions, Undo menu tooltip, workspace layouts and dock layout migration",
+        check(6, "shared edit actions, Undo menu tooltip, workspace layouts, dock tabs and dock layout migration",
               failure.isEmpty());
     } else {
         ++skipped;
