@@ -56,12 +56,14 @@
 #include <numeric>
 #include <utility>
 #include <QFileInfo>
+#include <QPointer>
 #include <QSignalBlocker>
 #include <QScopedValueRollback>
 #include <QScopeGuard>
 #include <QRubberBand>
 #include <QSet>
 #include <QThread>
+#include <QToolTip>
 #include <QtMath>
 #include <QDir>
 #include <QFont>
@@ -274,8 +276,7 @@ inline int transBadgeWidth(const ClipInfo &clip, double durSec, double pps, int 
 
 // Volume-envelope (rubber-band) overlay state. Process-wide because the
 // MainWindow menu toggle flips every audio row at once. Default OFF — the
-// envelope is only drawn / hit-tested when the user opts in, so existing
-// audio clip interaction (drag, trim, transition badge) is unchanged.
+// automation points are only drawn and hit-tested when the user opts in.
 bool g_envelopeEditMode = false;
 constexpr int kEnvelopePointRadiusPx = 5;
 constexpr double kEnvelopeHitRadiusPx = 5.0; // mouse hit radius for points
@@ -290,6 +291,109 @@ inline double envelopeGainToY(double gain, int rowHeight) {
 }
 inline double envelopeYToGain(double y, int rowHeight) {
     return envgeom::yToGain(y, rowHeight);
+}
+
+constexpr int kClipVolumeTop = 6;
+constexpr int kClipVolumeHitRadius = 4;
+
+int clipVolumeYSpan(int rowHeight, int resizeHandleHeight)
+{
+    return rowHeight - resizeHandleHeight - kClipVolumeHitRadius - kClipVolumeTop;
+}
+
+double clipVolumeGainToY(double gain, int rowHeight, int resizeHandleHeight)
+{
+    return kClipVolumeTop + envelopeGainToY(gain, clipVolumeYSpan(rowHeight, resizeHandleHeight));
+}
+
+double clipVolumeYToGain(double y, int rowHeight, int resizeHandleHeight)
+{
+    return envelopeYToGain(y - kClipVolumeTop, clipVolumeYSpan(rowHeight, resizeHandleHeight));
+}
+
+struct StaticVolumeDragState {
+    QPointer<TimelineTrack> track;
+    int clipIndex = -1;
+    double originalVolume = 1.0;
+    QString clipUid;
+    double dragOffsetY = 0.0;
+    int startY = 0;
+    std::function<void(int, double)> restoreVolume;
+
+    bool matches(const TimelineTrack *row) const
+    {
+        return track.data() == row && clipIndex >= 0 && clipIndex < row->clipCount()
+            && row->clips().at(clipIndex).uid == clipUid;
+    }
+};
+StaticVolumeDragState g_clipVolumeDrag;
+
+void resetClipVolumeDrag()
+{
+    if (auto *track = g_clipVolumeDrag.track.data()) {
+        track->unsetCursor();
+        track->update();
+    }
+    g_clipVolumeDrag = {};
+    QToolTip::hideText();
+}
+
+void cancelClipVolumeDrag()
+{
+    if (auto *track = g_clipVolumeDrag.track.data()) {
+        int index = g_clipVolumeDrag.clipIndex;
+        if (!g_clipVolumeDrag.matches(track)) {
+            const auto &clips = track->clips();
+            const auto clip = std::find_if(clips.cbegin(), clips.cend(), [](const ClipInfo &clip) {
+                return clip.uid == g_clipVolumeDrag.clipUid;
+            });
+            index = clip == clips.cend() ? -1 : int(clip - clips.cbegin());
+        }
+        if (index >= 0 && track->clips().at(index).volume != g_clipVolumeDrag.originalVolume) {
+            if (g_clipVolumeDrag.restoreVolume)
+                g_clipVolumeDrag.restoreVolume(index, g_clipVolumeDrag.originalVolume);
+        }
+    }
+    resetClipVolumeDrag();
+}
+
+void setTrackLock(TimelineTrack *track, bool locked)
+{
+    if (locked && g_clipVolumeDrag.track.data() == track)
+        cancelClipVolumeDrag();
+    track->setLocked(locked);
+}
+
+QString formatVolumePercentDb(double gain)
+{
+    if (gain <= 0.0001)
+        return QStringLiteral("0% (-∞ dB)");
+    const double db = 20.0 * std::log10(gain);
+    return QStringLiteral("%1% (%2%3 dB)").arg(qRound(gain * 100))
+        .arg(db > 0 ? QStringLiteral("+") : QString())
+        .arg(db, 0, 'f', 1);
+}
+
+QString clipVolumeHoverTip(const TimelineTrack &track, int index, const QPoint &pos,
+                           int trimHandleWidth, int resizeHandleHeight)
+{
+    if (!track.isAudioTrack() || track.isLocked() || g_envelopeEditMode
+        || index < 0 || index >= track.clipCount()
+        || pos.y() < 0 || pos.y() >= track.rowHeight() - resizeHandleHeight)
+        return {};
+
+    const auto &clip = track.clips().at(index);
+    const double duration = clip.effectiveDuration();
+    const double lineY = clipVolumeGainToY(clip.volume, track.rowHeight(), resizeHandleHeight);
+    if (!clip.volumeEnvelope.isEmpty() || duration <= 0.0
+        || qAbs(pos.y() - lineY) > kClipVolumeHitRadius)
+        return {};
+
+    const int localX = pos.x() - track.clipStartX(index);
+    const int width = qMax(20, int(qMin(2000000.0, duration * track.pixelsPerSecond())));
+    if (localX <= trimHandleWidth || localX >= width - trimHandleWidth)
+        return {};
+    return QStringLiteral("音量: %1（上下ドラッグで調整）").arg(formatVolumePercentDb(clip.volume));
 }
 
 int adjustmentLayerTrackIndex(const Timeline *timeline, const TimelineTrack *track)
@@ -1536,7 +1640,6 @@ private:
 #include <optional>
 #include <functional>
 #include <cmath>
-#include <QPointer>
 #include <QPushButton>
 #include <QScrollBar>
 #include <QWheelEvent>
@@ -1556,7 +1659,6 @@ private:
 #include <QMenu>
 #include <QSettings>
 #include <QAction>
-#include <QToolTip>
 #include <QHelpEvent>
 #include <QHash>
 #include <QProgressDialog>
@@ -3076,11 +3178,18 @@ QString TimelineTrack::transitionTipAt(int index, const QPoint &pos, bool &handl
 bool TimelineTrack::event(QEvent *event)
 {
     if (event->type() == QEvent::ToolTip) {
+        if (g_clipVolumeDrag.matches(this) || m_envelopeDragClipIdx >= 0
+            || m_dragMode == DragMode::TransitionLeadInResize
+            || m_dragMode == DragMode::TransitionTrailOutResize)
+            return true;
         auto *help = static_cast<QHelpEvent *>(event);
         const int index = clipAtX(help->pos().x());
         if (index >= 0 && m_dragMode == DragMode::None) {
             bool handle = false;
             QString tip = transitionTipAt(index, help->pos(), handle);
+            if (tip.isEmpty())
+                tip = clipVolumeHoverTip(*this, index, help->pos(),
+                                         TRIM_HANDLE_WIDTH, RESIZE_HANDLE_HEIGHT);
             const auto &clip = m_clips.at(index);
             if (tip.isEmpty())
                 tip = formatClipRichTooltip(clip, m_isAudioTrack,
@@ -3274,21 +3383,26 @@ void TimelineTrack::paintEvent(QPaintEvent *event)
                                  /*handleOnRight*/ false);
         }
 
-        // Volume-envelope (rubber band) overlay. Drawn on top of the
-        // waveform so the line is always legible. Active only on audio
-        // rows when the user has flipped the global edit-mode toggle.
-        if (m_isAudioTrack && g_envelopeEditMode) {
+        // Draw static gain over the waveform and show automation in edit mode.
+        if (m_isAudioTrack) {
             const auto &env = m_clips[i].volumeEnvelope;
             const double effDur = m_clips[i].effectiveDuration();
             if (effDur > 0.0) {
                 if (env.isEmpty()) {
-                    // No automation yet — show a dashed reference line at
-                    // the static volume so the user can see where a click
-                    // would land.
-                    const double y = envelopeGainToY(m_clips[i].volume, m_rowHeight);
-                    painter.setPen(QPen(QColor(255, 215, 60, 230), 2, Qt::DashLine));
-                    painter.drawLine(QPointF(x, y), QPointF(x + clipWidth, y));
-                } else {
+                    if (g_envelopeEditMode) {
+                        const double y = envelopeGainToY(m_clips[i].volume, m_rowHeight);
+                        painter.setPen(QPen(QColor(255, 215, 60, 230), 2, Qt::DashLine));
+                        painter.drawLine(QPointF(x, y), QPointF(x + clipWidth, y));
+                    } else {
+                        const bool dragging = g_clipVolumeDrag.clipIndex == i
+                            && g_clipVolumeDrag.matches(this);
+                        painter.setPen(dragging ? QPen(QColor(255, 235, 145), 2)
+                                                : QPen(QColor(245, 251, 255, 190), 1));
+                        const double lineY = clipVolumeGainToY(m_clips[i].volume, m_rowHeight,
+                                                               RESIZE_HANDLE_HEIGHT);
+                        painter.drawLine(QPointF(x, lineY), QPointF(x + clipWidth, lineY));
+                    }
+                } else if (g_envelopeEditMode) {
                     // Polyline through the envelope points, with implicit
                     // endpoints clamped to the first / last gain so the line
                     // spans the whole clip even when only interior points
@@ -3388,6 +3502,14 @@ void TimelineTrack::paintEvent(QPaintEvent *event)
 
 void TimelineTrack::mousePressEvent(QMouseEvent *event)
 {
+    if (g_clipVolumeDrag.clipIndex >= 0) {
+        const bool onDragTrack = g_clipVolumeDrag.track.data() == this;
+        cancelClipVolumeDrag();
+        if (onDragTrack && event->button() == Qt::RightButton) {
+            event->accept();
+            return;
+        }
+    }
     if (m_timeline && m_timeline->skimmingEnabled()) m_timeline->clearSkim();
     if (m_locked) { event->accept(); return; }
     if (event->button() == Qt::LeftButton
@@ -3451,6 +3573,21 @@ void TimelineTrack::mousePressEvent(QMouseEvent *event)
         emit clipClicked(clipIndex);
         if (tryHitTransitionBadge(event, clipIndex)) return;
         if (tryHitTrimEdge(event, clipIndex, clipRect)) return;
+        if (!clipVolumeHoverTip(*this, clipIndex, event->pos(),
+                                TRIM_HANDLE_WIDTH, RESIZE_HANDLE_HEIGHT).isEmpty()) {
+            const auto &clip = m_clips.at(clipIndex);
+            const int startY = event->pos().y();
+            const double lineY = clipVolumeGainToY(clip.volume, m_rowHeight, RESIZE_HANDLE_HEIGHT);
+            g_clipVolumeDrag = {this, clipIndex, clip.volume, clip.uid, lineY - startY, startY,
+                [this](int idx, double vol) {
+                    if (idx >= 0 && idx < m_clips.size())
+                        mutableClips()[idx].volume = vol;
+                }};
+            setCursor(Qt::SizeVerCursor);
+            update();
+            event->accept();
+            return;
+        }
         handleBodyClick(event, clipIndex);
     } else if (event->button() == Qt::LeftButton && !additive) {
         setSelectedClip(-1); emit emptyAreaClicked();
@@ -3687,6 +3824,26 @@ void TimelineTrack::mouseMoveEvent(QMouseEvent *event)
         if (event->buttons() == Qt::NoButton) m_timeline->hoverSkim(this, event->pos());
         else if (m_timeline->skimmingEnabled()) m_timeline->clearSkim();
     }
+    if (g_clipVolumeDrag.clipIndex >= 0) {
+        const bool onDragTrack = g_clipVolumeDrag.track.data() == this;
+        if (!g_clipVolumeDrag.matches(this) || m_locked || !(event->buttons() & Qt::LeftButton)) {
+            cancelClipVolumeDrag();
+        } else {
+            const int y = event->pos().y();
+            const double gain = y == g_clipVolumeDrag.startY ? g_clipVolumeDrag.originalVolume
+                : clipVolumeYToGain(y + g_clipVolumeDrag.dragOffsetY, m_rowHeight, RESIZE_HANDLE_HEIGHT);
+            if (m_clips.at(g_clipVolumeDrag.clipIndex).volume != gain) {
+                mutableClips()[g_clipVolumeDrag.clipIndex].volume = gain;
+                update();
+            }
+            QToolTip::showText(event->globalPosition().toPoint(),
+                QStringLiteral("音量: %1").arg(formatVolumePercentDb(gain)), this);
+        }
+        if (onDragTrack) {
+            event->accept();
+            return;
+        }
+    }
     if (m_marqueeCandidate) {
         const QPoint end = event->globalPosition().toPoint();
         if ((end - m_marqueeStartGlobal).manhattanLength() >= 4)
@@ -3735,9 +3892,11 @@ void TimelineTrack::mouseMoveEvent(QMouseEvent *event)
                 if (nextTime < effDur) nextTime -= 0.001; // 1 ms before next
                 clip.volumeEnvelope[m_envelopeDragPointIdx].time =
                     qBound(prevTime, newTime, nextTime);
-                clip.volumeEnvelope[m_envelopeDragPointIdx].gain =
-                    envelopeYToGain(event->pos().y(), m_rowHeight);
+                const double gain = envelopeYToGain(event->pos().y(), m_rowHeight);
+                clip.volumeEnvelope[m_envelopeDragPointIdx].gain = gain;
                 update();
+                QToolTip::showText(event->globalPosition().toPoint(),
+                    QStringLiteral("音量キーフレーム: %1").arg(formatVolumePercentDb(gain)), this);
             }
         }
         event->accept();
@@ -3859,22 +4018,24 @@ void TimelineTrack::mouseMoveEvent(QMouseEvent *event)
             m_dragMode = DragMode::None;
             m_dragClipIndex = -1;
             setCursor(Qt::ArrowCursor);
+            QToolTip::hideText();
             return;
         }
         ClipInfo &clip = mutableClips()[m_dragClipIndex];
         const double maxDur = qMax(0.1, clip.effectiveDuration());
         const int dx = event->pos().x() - m_dragStartX;
         const double deltaSec = static_cast<double>(dx) / m_pixelsPerSecond;
-        if (m_dragMode == DragMode::TransitionLeadInResize) {
-            // Drag right grows leadIn, drag left shrinks it.
-            clip.leadIn.duration =
-                qBound(0.1, m_dragOriginalTransitionDuration + deltaSec, maxDur);
-        } else {
-            // trailOut handle is on the badge's left edge — drag left grows
-            // it (deltaSec negative), drag right shrinks it.
-            clip.trailOut.duration =
-                qBound(0.1, m_dragOriginalTransitionDuration - deltaSec, maxDur);
-        }
+        const bool leadIn = m_dragMode == DragMode::TransitionLeadInResize;
+        Transition &transition = leadIn ? clip.leadIn : clip.trailOut;
+        // Each handle grows inward from its end of the clip.
+        transition.duration = qBound(0.1,
+            m_dragOriginalTransitionDuration + (leadIn ? deltaSec : -deltaSec), maxDur);
+        const QString fullLabel = transitionDisplayLabel(transition.type, transition.duration,
+            std::numeric_limits<int>::max(), fontMetrics());
+        // The full badge label ends with a space and its rounded duration.
+        const QString name = fullLabel.section(QLatin1Char(' '), 0, -2);
+        QToolTip::showText(event->globalPosition().toPoint(),
+            QStringLiteral("%1: %2s").arg(name).arg(transition.duration, 0, 'f', 2), this);
         setCursor(Qt::SizeHorCursor);
         update();
         return;
@@ -3946,6 +4107,13 @@ void TimelineTrack::mouseMoveEvent(QMouseEvent *event)
             setCursor(Qt::PointingHandCursor);
             return;
         }
+        const QString volumeTip = clipVolumeHoverTip(*this, hover, event->pos(),
+                                                     TRIM_HANDLE_WIDTH, RESIZE_HANDLE_HEIGHT);
+        if (!volumeTip.isEmpty()) {
+            setCursor(Qt::SizeVerCursor);
+            QToolTip::showText(event->globalPosition().toPoint(), volumeTip, this);
+            return;
+        }
     }
     if (hover >= 0 && m_selectedClips.contains(hover)) {
         int cx = clipStartX(hover);
@@ -3957,6 +4125,24 @@ void TimelineTrack::mouseMoveEvent(QMouseEvent *event)
 
 void TimelineTrack::mouseReleaseEvent(QMouseEvent *event)
 {
+    if (g_clipVolumeDrag.clipIndex >= 0 && event && event->button() == Qt::LeftButton) {
+        const bool onDragTrack = g_clipVolumeDrag.track.data() == this;
+        if (!g_clipVolumeDrag.matches(this) || m_locked) {
+            cancelClipVolumeDrag();
+        } else {
+            const bool changed = !qFuzzyCompare(m_clips.at(g_clipVolumeDrag.clipIndex).volume,
+                                                g_clipVolumeDrag.originalVolume);
+            resetClipVolumeDrag();
+            if (changed) {
+                emit modified();
+                emit interactionCompleted(QStringLiteral("Adjust clip volume"));
+            }
+        }
+        if (onDragTrack) {
+            event->accept();
+            return;
+        }
+    }
     if (m_marqueeCandidate && event && event->button() == Qt::LeftButton) {
         m_marqueeCandidate = false;
         if (m_marqueeActive) {
@@ -3993,6 +4179,7 @@ void TimelineTrack::mouseReleaseEvent(QMouseEvent *event)
         }
         m_envelopeDragClipIdx = -1;
         m_envelopeDragPointIdx = -1;
+        QToolTip::hideText();
         update();
         emit modified();
         emit interactionCompleted(QStringLiteral("Move volume keyframe"));
@@ -4030,6 +4217,7 @@ void TimelineTrack::mouseReleaseEvent(QMouseEvent *event)
     if ((m_dragMode == DragMode::TransitionLeadInResize
          || m_dragMode == DragMode::TransitionTrailOutResize)
         && m_dragClipIndex >= 0 && m_dragClipIndex < m_clips.size()) {
+        QToolTip::hideText();
         const ClipInfo &clip = m_clips[m_dragClipIndex];
         const double newDur = (m_dragMode == DragMode::TransitionLeadInResize)
             ? clip.leadIn.duration
@@ -5171,7 +5359,7 @@ QWidget *Timeline::createTrackHeader(TimelineTrack *track, const QString &name, 
     connect(lockBtn, &QPushButton::toggled, this, [this, trackPtr, lockBtnPtr](bool checked) {
         if (!trackPtr) return;
         qInfo() << "Timeline: lock toggled =" << checked << "track=" << trackPtr.data();
-        trackPtr->setLocked(checked);
+        setTrackLock(trackPtr.data(), checked);
         emit trackFlagsChanged();
         saveUndoState(QStringLiteral("トラックをロック"));
         if (lockBtnPtr) {
@@ -18085,7 +18273,7 @@ bool Timeline::setTrackLocked(TrackKind kind, int trackIndex, bool locked)
     if (!track)
         return false;
     const bool changed = track->isLocked() != locked;
-    track->setLocked(locked);
+    setTrackLock(track, locked);
     syncTrackHeaderFlags(track);
     if (changed)
         saveUndoState(QStringLiteral("トラックをロック"));
@@ -18175,7 +18363,7 @@ void Timeline::applyTrackFlagsFromJson(const QJsonObject &flags)
                 || track->isMuted() != muted || track->isHidden() != hidden || soloChanged;
             track->customName = item.value(QStringLiteral("name")).toString();
             track->color = QColor(item.value(QStringLiteral("color")).toString());
-            track->setLocked(locked);
+            setTrackLock(track, locked);
             track->setMuted(muted);
             track->setSolo(solo);
             track->setHidden(hidden);

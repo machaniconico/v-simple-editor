@@ -4418,6 +4418,31 @@ void MainWindow::setupUI()
     connect(m_welcomeWidget, &WelcomeWidget::newProjectClicked, this, &MainWindow::newProject);
     connect(m_welcomeWidget, &WelcomeWidget::openFileClicked, this, &MainWindow::openFile);
     connect(m_welcomeWidget, &WelcomeWidget::openProjectClicked, this, &MainWindow::openProject);
+    auto *guideButton = new QPushButton(QStringLiteral("  機能ガイド / クイックスタート  "), m_welcomeWidget);
+    guideButton->setObjectName(QStringLiteral("welcomeFeatureGuideButton"));
+    guideButton->setFixedSize(240, 36);
+    guideButton->setToolTip(QStringLiteral("素材の読み込みから動画の書き出しまでの基本手順を確認できます。"));
+    guideButton->setStyleSheet(QStringLiteral(
+        "QPushButton { background: transparent; color: palette(window-text); "
+        "border: 1px solid palette(mid); border-radius: 6px; font-size: 14px; }"
+        "QPushButton:hover, QPushButton:pressed { background: palette(button); }"
+        "QPushButton:focus { border-color: palette(highlight); }"));
+
+    QLayout *welcomeButtonLayout = m_welcomeWidget->layout();
+    for (auto *layout : m_welcomeWidget->findChildren<QVBoxLayout *>()) {
+        int buttonCount = 0;
+        for (int i = 0; i < layout->count(); ++i) {
+            if (qobject_cast<QPushButton *>(layout->itemAt(i)->widget()))
+                ++buttonCount;
+        }
+        if (buttonCount >= 2) {
+            welcomeButtonLayout = layout;
+            break;
+        }
+    }
+    welcomeButtonLayout->addWidget(guideButton);
+    welcomeButtonLayout->setAlignment(guideButton, Qt::AlignHCenter);
+    connect(guideButton, &QPushButton::clicked, this, &MainWindow::showFeatureGuide);
 
     // Adobe-style tool property layout: wrap the player in a horizontal
     // splitter whose right-hand child is a QStackedWidget hosting per-tool
@@ -7672,14 +7697,25 @@ void MainWindow::setupMenuBar()
     connect(m_sourceMonitorDock, &SourceMonitorDock::overwriteRequested,
             this, &MainWindow::onSourceOverwriteRequested);
 
+    // タブが背面に回ってもドックは開いたまま。表示中のタブではなく
+    // Qt の「ドックを開く」アクションとチェック状態を同期する。
+    auto bindDockToggle = [](QAction *action, QDockWidget *dock) {
+        if (!dock) {
+            action->setEnabled(false);
+            return;
+        }
+        auto *toggle = dock->toggleViewAction();
+        action->setCheckable(true);
+        action->setChecked(toggle->isChecked());
+        QObject::connect(action, &QAction::triggered, dock, &QDockWidget::setVisible);
+        QObject::connect(toggle, &QAction::toggled, action, &QAction::setChecked);
+    };
+
     m_sequenceListDock = new SequenceListDock(m_timeline, this);
     addDockWidget(Qt::LeftDockWidgetArea, m_sequenceListDock);
     m_sequenceListDock->hide();
     auto *sequenceListAction = viewMenu->addAction(QStringLiteral("シーケンス一覧"));
-    sequenceListAction->setCheckable(true);
-    sequenceListAction->setChecked(false);
-    connect(sequenceListAction, &QAction::toggled, m_sequenceListDock, &QDockWidget::setVisible);
-    connect(m_sequenceListDock, &QDockWidget::visibilityChanged, sequenceListAction, &QAction::setChecked);
+    bindDockToggle(sequenceListAction, m_sequenceListDock);
 
     // STILLS-WIPE: 保存済みフレームのギャラリー。比較合成は VideoPlayer の
     // display-local 経路だけで行い、Timeline / renderFrameAt は変更しない。
@@ -7773,19 +7809,6 @@ void MainWindow::setupMenuBar()
     streamMenu->addSeparator();
 
     auto *loudnessPanelAction = streamMenu->addAction("ラウドネスパネル");
-    // タブが背面に回ってもドックは開いたまま。表示中のタブではなく
-    // Qt の「ドックを開く」アクションとチェック状態を同期する。
-    auto bindDockToggle = [](QAction *action, QDockWidget *dock) {
-        if (!dock) {
-            action->setEnabled(false);
-            return;
-        }
-        auto *toggle = dock->toggleViewAction();
-        action->setCheckable(true);
-        action->setChecked(toggle->isChecked());
-        QObject::connect(action, &QAction::triggered, dock, &QDockWidget::setVisible);
-        QObject::connect(toggle, &QAction::toggled, action, &QAction::setChecked);
-    };
     bindDockToggle(markerPanelAction, m_markerPanelDock);
     bindDockToggle(loudnessPanelAction, m_loudnessDock);
 
@@ -8758,16 +8781,12 @@ void MainWindow::setupMenuBar()
         QStringLiteral("既存のシェーダー、パーティクル、プラグイン、AE系エフェクト、プリセットを検索して適用します。")});
 
     auto *graphEditorAction = viewMenu->addAction(QStringLiteral("Graph Editor"));
-    graphEditorAction->setCheckable(true);
-    connect(graphEditorAction, &QAction::toggled, graphEditorPanel, &QDockWidget::setVisible);
-    connect(graphEditorPanel, &QDockWidget::visibilityChanged, graphEditorAction, &QAction::setChecked);
+    bindDockToggle(graphEditorAction, graphEditorPanel);
     m_menuHelpEntries.append({graphEditorAction,
         QStringLiteral("選択中クリップのキーフレームトラックと値カーブを表示し、選択トラックのループ出力を編集します。")});
 
     m_vfxControlsAction = viewMenu->addAction(QStringLiteral("VFX コントロール"));
-    m_vfxControlsAction->setCheckable(true);
-    connect(m_vfxControlsAction, &QAction::toggled, m_vfxControlsDock, &QDockWidget::setVisible);
-    connect(m_vfxControlsDock, &QDockWidget::visibilityChanged, m_vfxControlsAction, &QAction::setChecked);
+    bindDockToggle(m_vfxControlsAction, m_vfxControlsDock);
     m_menuHelpEntries.append({m_vfxControlsAction,
         QStringLiteral("グロー（光らせる）やにじみなどの特殊効果を調整するパネルを出し入れします。")});
 
@@ -8991,9 +9010,7 @@ void MainWindow::setupMenuBar()
     });
 
     auto *maskPathAction = viewMenu->addAction(QStringLiteral("マスクパス編集"));
-    maskPathAction->setCheckable(true);
-    connect(maskPathAction, &QAction::toggled, maskPathDock, &QDockWidget::setVisible);
-    connect(maskPathDock, &QDockWidget::visibilityChanged, maskPathAction, &QAction::setChecked);
+    bindDockToggle(maskPathAction, maskPathDock);
     m_menuHelpEntries.append({maskPathAction,
         QStringLiteral("選択中クリップのマスク一覧を表示し、プレビュー上で頂点とベジェハンドルを編集します。")});
 
@@ -9088,10 +9105,7 @@ void MainWindow::setupMenuBar()
     addDockWidget(Qt::RightDockWidgetArea, m_audioMetersDock);
     m_audioMetersDock->setVisible(false);
     auto *audioMetersAction = viewMenu->addAction("Audio Meters");
-    audioMetersAction->setCheckable(true);
-    audioMetersAction->setChecked(false);
-    connect(audioMetersAction, &QAction::toggled, m_audioMetersDock, &QDockWidget::setVisible);
-    connect(m_audioMetersDock, &QDockWidget::visibilityChanged, audioMetersAction, &QAction::setChecked);
+    bindDockToggle(audioMetersAction, m_audioMetersDock);
     m_menuHelpEntries.append({audioMetersAction,
         QStringLiteral("音の大きさをメーターで表示するパネルを出し入れします。音割れしていないか確認できます。")});
 
@@ -9100,10 +9114,7 @@ void MainWindow::setupMenuBar()
     addDockWidget(Qt::RightDockWidgetArea, m_historyDock);
     m_historyDock->setVisible(true);
     auto *historyAction = viewMenu->addAction("History");
-    historyAction->setCheckable(true);
-    historyAction->setChecked(true);
-    connect(historyAction, &QAction::toggled, m_historyDock, &QDockWidget::setVisible);
-    connect(m_historyDock, &QDockWidget::visibilityChanged, historyAction, &QAction::setChecked);
+    bindDockToggle(historyAction, m_historyDock);
     m_menuHelpEntries.append({historyAction,
         QStringLiteral("これまでの操作の履歴を一覧で表示するパネルを出し入れします。前の状態まで一気に戻れます。")});
 

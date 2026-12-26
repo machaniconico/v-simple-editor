@@ -57,6 +57,7 @@ int runWave81GpuSettingsToggleSelftest()
     };
 
     int passed = 0;
+    int skipped = 0;
 
     // G1: Default is false when env & QSettings are unset
     qunsetenv("VEDITOR_GPU_SHADER_PIPE");
@@ -223,7 +224,7 @@ int runWave81GpuSettingsToggleSelftest()
         if (ok)
             ++passed;
     };
-    auto *player = win.findChild<VideoPlayer *>();
+    auto *player = win.centralWidget() ? win.centralWidget()->findChild<VideoPlayer *>() : nullptr;
     auto *gpuComposite = win.findChild<QAction *>(QStringLiteral("action_gpu_composite"));
     auto *hdrComposite = win.findChild<QAction *>(QStringLiteral("action_hdr16_live_composite"));
     check(9, "both playback actions are checkable and default OFF",
@@ -338,37 +339,44 @@ int runWave81GpuSettingsToggleSelftest()
             tick();
             const QImage v1Frame = player->m_lastV1RawFrame;
             const QImage v2Frame = overlayFrame();
-            QVector<GpuLayerInput> inputs(2);
-            inputs[0].image = v2Frame;
-            inputs[0].colorMeta = v2.colorMeta;
-            inputs[0].desc.sourceTrack = 1;
-            inputs[0].desc.srcSize = v2Frame.size();
-            inputs[0].desc.opacity = v2.opacity;
-            inputs[1].image = v1Frame;
-            inputs[1].colorMeta = v1.colorMeta;
-            inputs[1].desc.srcSize = v1Frame.size();
-            inputs[1].desc.opacity = v1.opacity;
-            const QSize canvas = player->m_lastSourceFrame.size();
-            QImage hdrExpected;
-            QImage idtExpected;
-            QImage standardExpected;
-            if (player->m_gpuCompositor && player->m_gpuCompositor->isAvailable()) {
-                hdrExpected = hdrcomposite::to8bit(
+            GpuLayerCompositor probe;
+            const bool gpuPlatformAvailable = probe.isAvailable();
+            const bool formatsOk = v1Frame.format() == QImage::Format_RGBA64
+                && v2Frame.format() == QImage::Format_RGBA64;
+            if (!formatsOk) {
+                check(14, "live V1 and V2 frames use RGBA64 formats", false);
+            } else if (!gpuPlatformAvailable) {
+                ++skipped;
+                qInfo() << "[wave81] 14 SKIP GPU compositor unavailable (offscreen/no OpenGL); verified V1/V2 RGBA64 formats";
+            } else if (!player->m_gpuCompositor || !player->m_gpuCompositor->isAvailable()) {
+                check(14, "player GPU compositor is available on a GPU-capable platform", false);
+            } else {
+                QVector<GpuLayerInput> inputs(2);
+                inputs[0].image = v2Frame;
+                inputs[0].colorMeta = v2.colorMeta;
+                inputs[0].desc.sourceTrack = 1;
+                inputs[0].desc.srcSize = v2Frame.size();
+                inputs[0].desc.opacity = v2.opacity;
+                inputs[1].image = v1Frame;
+                inputs[1].colorMeta = v1.colorMeta;
+                inputs[1].desc.srcSize = v1Frame.size();
+                inputs[1].desc.opacity = v1.opacity;
+                const QSize canvas = player->m_lastSourceFrame.size();
+                const QImage hdrExpected = hdrcomposite::to8bit(
                     player->m_gpuCompositor->composite16(inputs, canvas));
-                idtExpected = hdrcomposite::to8bit(
+                const QImage idtExpected = hdrcomposite::to8bit(
                     player->m_gpuCompositor->composite16Idt(inputs, canvas));
-                standardExpected = player->m_gpuCompositor->composite(inputs, canvas);
+                const QImage standardExpected = player->m_gpuCompositor->composite(inputs, canvas);
+                const bool matchedHdr16 = !hdrExpected.isNull() && !standardExpected.isNull()
+                    && !idtExpected.isNull() && hdrExpected != idtExpected
+                    && hdrExpected != standardExpected && player->m_lastSourceFrame == hdrExpected;
+                if (!matchedHdr16)
+                    qWarning() << "[wave81] HDR16 matches live/IDT/8-bit:"
+                               << (hdrExpected == player->m_lastSourceFrame)
+                               << (hdrExpected == idtExpected) << (hdrExpected == standardExpected);
+                check(14, "live V1 and V2 RGBA64 frames match GPU HDR16 compositing with IDT off",
+                      matchedHdr16);
             }
-            const bool matchedHdr16 = !hdrExpected.isNull() && !standardExpected.isNull()
-                && !idtExpected.isNull() && hdrExpected != idtExpected
-                && hdrExpected != standardExpected && player->m_lastSourceFrame == hdrExpected;
-            if (!matchedHdr16)
-                qWarning() << "[wave81] HDR16 matches live/IDT/8-bit:"
-                           << (hdrExpected == player->m_lastSourceFrame)
-                           << (hdrExpected == idtExpected) << (hdrExpected == standardExpected);
-            check(14, "live V1 and V2 RGBA64 frames match GPU HDR16 compositing with IDT off",
-                  v1Frame.format() == QImage::Format_RGBA64
-                  && v2Frame.format() == QImage::Format_RGBA64 && matchedHdr16);
 
             player->m_playing = true;
             const auto beforeDisableUs = player->m_timelinePositionUs;
@@ -465,7 +473,14 @@ int runWave81GpuSettingsToggleSelftest()
 
     constexpr int gates = 20;
     restoreState();
-    qInfo() << "=== Wave 81 Summary:" << passed << "/" << gates << "gates PASS ===";
-    selftests::reportTally(passed, gates - passed, 0);
-    return (passed == gates) ? 0 : 1;
+    const int failed = gates - passed - skipped;
+    {
+        auto summary = qInfo().noquote();
+        summary << "=== Wave 81 Summary:" << passed << "/" << gates << "gates PASS";
+        if (skipped > 0)
+            summary << QStringLiteral("(%1 SKIP)").arg(skipped);
+        summary << "===";
+    }
+    selftests::reportTally(passed, failed, skipped);
+    return (failed == 0) ? 0 : 1;
 }
