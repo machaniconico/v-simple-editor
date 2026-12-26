@@ -41,12 +41,12 @@ src/Text3DExtrusionDialog.cpp:438-440	result->setTimeOffsetSec(timeOffset.toDoub
 src/Text3DLayer.cpp:382	kPreviewProxyLongEdge) / static_cast<double>(longDim)
 src/Text3DLayer.cpp:390	if (threshold <= 0 || !layer.extrudeEnabled())
 src/Text3DLayer.cpp:394	std::max(frameSize.width(), frameSize.height()) > threshold
-src/Timeline.cpp:2109	bool splitClipByConsumedSource(
-src/Timeline.cpp:2148	piece.timeRemapCurve = timeremap::TimeRemapCurve{};
-src/Timeline.cpp:2157	clip.timeRemapCurve.sliced(fromSec, toSec, mn)
-src/Timeline.cpp:2305-2308	secondHalf.timeRemapCurve = timeremap::TimeRemapCurve{};
-src/Timeline.cpp:2315	secondHalf.leadIn = Transition{};
-src/Timeline.cpp:2388	secondHalf.dynamicTimeOffsetSec += cutLocalSec;
+src/Timeline.cpp:2252	bool splitClipByConsumedSource(
+src/Timeline.cpp:2291	piece.timeRemapCurve = timeremap::TimeRemapCurve{};
+src/Timeline.cpp:2300	clip.timeRemapCurve.sliced(fromSec, toSec, mn)
+src/Timeline.cpp:2448-2451	secondHalf.timeRemapCurve = timeremap::TimeRemapCurve{};
+src/Timeline.cpp:2458	secondHalf.leadIn = Transition{};
+src/Timeline.cpp:2531	secondHalf.dynamicTimeOffsetSec += cutLocalSec;
 src/TimelineFrameRenderer.cpp:2366	bool timelineBrushWantsSpecialPath(
 src/TimelineFrameRenderer.cpp:2872-2875	hit.decodable = clipgeom::isNullObjectFilePath(
 src/TimelineFrameRenderer.cpp:4031	V1 base painted last
