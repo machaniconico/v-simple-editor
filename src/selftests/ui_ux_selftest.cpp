@@ -11,6 +11,7 @@
 #include "../TimelineClipBadges.h"
 #include "../libavcore/AudioExtract.h"
 #include "../VideoPlayer.h"
+#include "../WorkspaceManager.h"
 
 #include <algorithm>
 #include <cmath>
@@ -20,12 +21,16 @@
 #include <QCheckBox>
 #include <QColor>
 #include <QDebug>
+#include <QDockWidget>
 #include <QFileInfo>
 #include <QFontInfo>
 #include <QGroupBox>
 #include <QImage>
+#include <QInputDialog>
+#include <QJsonDocument>
 #include <QLabel>
 #include <QListWidget>
+#include <QMainWindow>
 #include <QMenu>
 #include <QMenuBar>
 #include <QMouseEvent>
@@ -47,6 +52,7 @@
 #include <QTemporaryDir>
 #include <QTest>
 #include <QTextBrowser>
+#include <QTimer>
 #include <QToolBar>
 #include <QToolButton>
 #include <QVBoxLayout>
@@ -504,7 +510,34 @@ QString checkWindowGates(QString &guideFailure)
         return QStringLiteral("could not isolate workspace settings");
 #endif
 
-    settings.setValue(QStringLiteral("workspaces"), QString());
+    const QString dockName = QStringLiteral("EffectLibraryDock");
+    const QString windowStateKey = QStringLiteral("windowState");
+    const QString layoutVersionKey = QStringLiteral("dockLayoutVersion");
+    const QString workspaceVersionKey = QStringLiteral("workspaceLayoutVersion");
+    const QString workspacesKey = QStringLiteral("workspaces");
+    const QStringList hiddenDockNames{QStringLiteral("markerPanelDock"), QStringLiteral("SourceMonitorDock")};
+    const auto clearDockFixture = qScopeGuard([&] {
+        settings.remove(windowStateKey);
+        settings.remove(layoutVersionKey);
+        settings.remove(workspaceVersionKey);
+        settings.remove(workspacesKey);
+        settings.sync();
+    });
+    QByteArray rightDockState;
+    {
+        QMainWindow fixture;
+        for (const auto &name : QStringList{dockName} + hiddenDockNames) {
+            auto *dock = new QDockWidget(&fixture);
+            dock->setObjectName(name);
+            fixture.addDockWidget(Qt::RightDockWidgetArea, dock);
+            dock->show();
+        }
+        rightDockState = fixture.saveState();
+    }
+    settings.setValue(windowStateKey, rightDockState);
+    settings.remove(layoutVersionKey);
+    settings.remove(workspaceVersionKey);
+    settings.setValue(workspacesKey, QString());
     settings.sync();
     if (settings.status() != QSettings::NoError)
         return QStringLiteral("could not initialize workspace settings");
@@ -526,10 +559,159 @@ QString checkWindowGates(QString &guideFailure)
         preferences.sync();
     });
     preferences.remove(guideKey);
-    MainWindow window;
-    const QString failure = checkMainWindow(window);
-    guideFailure = checkBeginnerGuides(window, preferences);
-    return failure;
+
+    const auto checkMigratedDocks = [&](MainWindow &window) -> QString {
+        auto *mediaPool = window.findChild<QDockWidget *>(QStringLiteral("MediaPoolDock"));
+        auto *effectLibrary = window.findChild<QDockWidget *>(dockName);
+        auto *effectControls = window.findChild<QDockWidget *>(QStringLiteral("EffectControlsDock"));
+        for (auto *dock : {mediaPool, effectLibrary, effectControls}) {
+            if (!dock)
+                return QStringLiteral("expected all three editing docks");
+            if (dock->isHidden() || window.dockWidgetArea(dock) != Qt::LeftDockWidgetArea)
+                return QStringLiteral("expected %1 to be open on the left").arg(dock->objectName());
+        }
+        const auto topTabs = window.tabifiedDockWidgets(mediaPool);
+        if (!topTabs.contains(effectLibrary) || topTabs.contains(effectControls))
+            return QStringLiteral("expected Media Pool and Effect Library tabified above Effect Controls");
+        for (auto *dock : window.findChildren<QDockWidget *>(QString(), Qt::FindDirectChildrenOnly)) {
+            if (window.dockWidgetArea(dock) == Qt::RightDockWidgetArea && !dock->isHidden())
+                return QStringLiteral("expected right dock %1 to be hidden").arg(dock->objectName());
+        }
+        for (const auto &name : hiddenDockNames + QStringList{QStringLiteral("HistoryDockWidget")}) {
+            auto *dock = window.findChild<QDockWidget *>(name);
+            if (!dock || !dock->isHidden())
+                return QStringLiteral("expected %1 to be hidden").arg(name);
+        }
+        return {};
+    };
+
+    QString failure;
+    {
+        MainWindow window;
+        const QString migrationFailure = checkMigratedDocks(window);
+        failure = checkMainWindow(window);
+        guideFailure = checkBeginnerGuides(window, preferences);
+        if (!migrationFailure.isEmpty())
+            return QStringLiteral("unversioned windowState migration: %1").arg(migrationFailure);
+    }
+    if (!failure.isEmpty())
+        return failure;
+
+    if (settings.value(workspaceVersionKey).toInt() != 2 || settings.contains(layoutVersionKey))
+        return QStringLiteral("empty workspace migration did not independently version workspaces");
+
+    settings.setValue(layoutVersionKey, 2);
+    settings.sync();
+    if (settings.status() != QSettings::NoError)
+        return QStringLiteral("could not set version 2 on the dock layout fixture");
+
+    {
+        MainWindow migratedWindow;
+        const QString migrationFailure = checkMigratedDocks(migratedWindow);
+        if (!migrationFailure.isEmpty())
+            return QStringLiteral("version 2 windowState migration: %1").arg(migrationFailure);
+    }
+
+    settings.setValue(layoutVersionKey, 3);
+    settings.sync();
+    if (settings.status() != QSettings::NoError)
+        return QStringLiteral("could not version the dock layout fixture");
+
+    {
+        MainWindow restoredWindow;
+        auto *dock = restoredWindow.findChild<QDockWidget *>(dockName);
+        if (!dock || restoredWindow.dockWidgetArea(dock) != Qt::RightDockWidgetArea)
+            return QStringLiteral("version 3 windowState did not restore EffectLibraryDock to the right");
+    }
+
+    const QString editPreset = QStringLiteral("編集");
+    {
+        const QString colorPreset = QStringLiteral("カラー");
+        workspace::WorkspaceManager workspaces;
+        workspaces.ensureDefaults();
+        workspaces.addOrUpdate(colorPreset, rightDockState, QByteArray());
+        workspaces.setCurrent(colorPreset);
+        settings.remove(layoutVersionKey);
+        settings.remove(workspaceVersionKey);
+        settings.setValue(workspacesKey,
+            QString::fromUtf8(QJsonDocument(workspaces.toJson()).toJson(QJsonDocument::Compact)));
+        settings.sync();
+        if (settings.status() != QSettings::NoError)
+            return QStringLiteral("could not save the legacy color workspace fixture");
+
+        MainWindow migratedWindow;
+        const QString migrationFailure = checkMigratedDocks(migratedWindow);
+        if (!migrationFailure.isEmpty())
+            return QStringLiteral("legacy color workspace migration: %1").arg(migrationFailure);
+
+        settings.sync();
+        const auto savedWorkspaces = QJsonDocument::fromJson(settings.value(workspacesKey).toString().toUtf8());
+        workspaces.fromJson(savedWorkspaces.object());
+        if (settings.status() != QSettings::NoError || workspaces.currentName() != editPreset)
+            return QStringLiteral("legacy color workspace migration did not save editing as current");
+    }
+
+    workspace::WorkspaceManager workspaces;
+    workspaces.addOrUpdate(editPreset, rightDockState, QByteArray());
+    workspaces.setCurrent(editPreset);
+    settings.remove(windowStateKey);
+    settings.remove(layoutVersionKey);
+    settings.remove(workspaceVersionKey);
+    settings.setValue(workspacesKey,
+        QString::fromUtf8(QJsonDocument(workspaces.toJson()).toJson(QJsonDocument::Compact)));
+    settings.sync();
+    if (settings.status() != QSettings::NoError)
+        return QStringLiteral("could not save the legacy workspace fixture");
+
+    {
+        MainWindow migratedWindow;
+        auto *dock = migratedWindow.findChild<QDockWidget *>(dockName);
+        if (!dock || dock->isHidden() || migratedWindow.dockWidgetArea(dock) != Qt::LeftDockWidgetArea)
+            return QStringLiteral("legacy workspace did not apply the default editing dock layout");
+
+        settings.sync();
+        const auto savedWorkspaces = QJsonDocument::fromJson(settings.value(workspacesKey).toString().toUtf8());
+        workspaces.fromJson(savedWorkspaces.object());
+        const auto *savedPreset = workspaces.get(editPreset);
+        if (settings.status() != QSettings::NoError || !savedPreset || !savedPreset->windowState.isEmpty())
+            return QStringLiteral("legacy editing workspace windowState was not cleared in settings");
+        if (settings.value(workspaceVersionKey).toInt() != 2 || settings.contains(layoutVersionKey))
+            return QStringLiteral("legacy workspace migration did not independently version workspaces");
+
+        migratedWindow.addDockWidget(Qt::RightDockWidgetArea, dock);
+        QAction *saveAction = nullptr;
+        for (auto *action : migratedWindow.menuBar()->findChildren<QAction *>()) {
+            if (action->text() == QStringLiteral("現在のレイアウトを保存...")) {
+                saveAction = action;
+                break;
+            }
+        }
+        if (!saveAction)
+            return QStringLiteral("save workspace action is missing");
+
+        QTimer acceptSave;
+        QObject::connect(&acceptSave, &QTimer::timeout, &migratedWindow, [&] {
+            if (auto *dialog = qobject_cast<QInputDialog *>(QApplication::activeModalWidget())) {
+                acceptSave.stop();
+                dialog->setTextValue(editPreset);
+                dialog->accept();
+            }
+        });
+        acceptSave.start(10);
+        saveAction->trigger();
+        // Destroy directly so closeEvent cannot save the top-level dock layout.
+    }
+
+    settings.sync();
+    if (settings.status() != QSettings::NoError || settings.value(workspaceVersionKey).toInt() != 2
+        || settings.contains(layoutVersionKey) || settings.contains(windowStateKey))
+        return QStringLiteral("saving the editing workspace did not keep layout versions independent");
+
+    MainWindow restartedWindow;
+    auto *dock = restartedWindow.findChild<QDockWidget *>(dockName);
+    if (!dock || restartedWindow.dockWidgetArea(dock) != Qt::RightDockWidgetArea)
+        return QStringLiteral("editing workspace saved after migration was lost without closeEvent");
+    return {};
 }
 
 QString checkMainWindow(MainWindow &window)
@@ -570,25 +752,34 @@ QString checkMainWindow(MainWindow &window)
     const auto *workspaceBar = toolbar->findChild<QToolBar *>(QString(), Qt::FindDirectChildrenOnly);
     if (!workspaceBar || workspaceBar->windowTitle() != QStringLiteral("ワークスペース"))
         return QStringLiteral("workspace switcher is missing");
+    const auto workspaceActions = workspaceBar->actions();
+    if (std::none_of(workspaceActions.cbegin(), workspaceActions.cend(), [](const QAction *action) {
+            return action->text() == QStringLiteral("編集") && action->isChecked();
+        })) {
+        return QStringLiteral("editing workspace is not selected at startup");
+    }
 
     struct WorkspacePreset {
         QString name;
-        QStringList leftTabs;
+        QStringList leftTopTabs;
+        QStringList leftBottomTabs;
         QStringList rightTabs;
         QString bottomDock;
     };
     const WorkspacePreset presets[]{
         {QStringLiteral("カラー"),
-         {QStringLiteral("stillGalleryDock")},
+         {QStringLiteral("stillGalleryDock")}, {},
          {QStringLiteral("ColorGradingPanel"), QStringLiteral("LumetriScopesDock")}, {}},
-        {QStringLiteral("オーディオ"), {},
+        {QStringLiteral("オーディオ"), {}, {},
          {QStringLiteral("AudioBusPanel"), QStringLiteral("LoudnessPanelDock"), QStringLiteral("spectrumAnalyzerDock")},
          QStringLiteral("AudioMixerDock")},
         {QStringLiteral("エフェクト"),
-         {QStringLiteral("EffectControlsDock"), QStringLiteral("EffectLibraryDock"), QStringLiteral("MediaPoolDock")},
+         {QStringLiteral("EffectLibraryDock"), QStringLiteral("MediaPoolDock")},
+         {QStringLiteral("EffectControlsDock")},
          {}, {}},
         {QStringLiteral("編集"),
-         {QStringLiteral("MediaPoolDock"), QStringLiteral("EffectLibraryDock"), QStringLiteral("EffectControlsDock")},
+         {QStringLiteral("MediaPoolDock"), QStringLiteral("EffectLibraryDock")},
+         {QStringLiteral("EffectControlsDock")},
          {}, {}}
     };
     const auto docks = window.findChildren<QDockWidget *>(QString(), Qt::FindDirectChildrenOnly);
@@ -614,15 +805,19 @@ QString checkMainWindow(MainWindow &window)
         if (!workspaceChecked)
             return QStringLiteral("workspace selection is missing for %1").arg(preset.name);
 
-        QList<QDockWidget *> leftDocks;
+        QList<QDockWidget *> leftTopDocks;
+        QList<QDockWidget *> leftBottomDocks;
         QList<QDockWidget *> rightDocks;
         int openDocks = 0;
         for (auto *dock : docks) {
             const QString name = dock->objectName();
             Qt::DockWidgetArea expected = Qt::NoDockWidgetArea;
-            if (preset.leftTabs.contains(name)) {
+            if (preset.leftTopTabs.contains(name)) {
                 expected = Qt::LeftDockWidgetArea;
-                leftDocks.append(dock);
+                leftTopDocks.append(dock);
+            } else if (preset.leftBottomTabs.contains(name)) {
+                expected = Qt::LeftDockWidgetArea;
+                leftBottomDocks.append(dock);
             } else if (preset.rightTabs.contains(name)) {
                 expected = Qt::RightDockWidgetArea;
                 rightDocks.append(dock);
@@ -639,9 +834,10 @@ QString checkMainWindow(MainWindow &window)
             if (!dock->isHidden())
                 ++openDocks;
         }
-        if (openDocks != preset.leftTabs.size() + preset.rightTabs.size() + !preset.bottomDock.isEmpty())
+        if (openDocks != preset.leftTopTabs.size() + preset.leftBottomTabs.size()
+                            + preset.rightTabs.size() + !preset.bottomDock.isEmpty())
             return QStringLiteral("expected docks are missing for %1").arg(preset.name);
-        for (const auto &group : {leftDocks, rightDocks}) {
+        for (const auto &group : {leftTopDocks, leftBottomDocks, rightDocks}) {
             if (group.size() < 2)
                 continue;
             const auto tabs = window.tabifiedDockWidgets(group.first());
@@ -650,7 +846,29 @@ QString checkMainWindow(MainWindow &window)
                     return QStringLiteral("%1 has an ungrouped dock %2").arg(preset.name, dock->objectName());
             }
         }
+        if (!leftTopDocks.isEmpty() && !leftBottomDocks.isEmpty()) {
+            auto *topFirst = window.findChild<QDockWidget *>(preset.leftTopTabs.first());
+            const auto topTabs = window.tabifiedDockWidgets(topFirst);
+            for (auto *dock : leftBottomDocks) {
+                if (topTabs.contains(dock))
+                    return QStringLiteral("%1 has a bottom dock tabified with the top docks: %2")
+                        .arg(preset.name, dock->objectName());
+            }
+        }
     }
+
+    auto *mediaPool = window.findChild<QDockWidget *>(QStringLiteral("MediaPoolDock"));
+    auto *effectLibrary = window.findChild<QDockWidget *>(QStringLiteral("EffectLibraryDock"));
+    if (!mediaPool || !effectLibrary)
+        return QStringLiteral("missing editing tabs for the dock visibility check");
+    window.show();
+    QCoreApplication::processEvents();
+    effectLibrary->raise();
+    QCoreApplication::processEvents();
+    const bool mediaPoolOpen = !mediaPool->isHidden();
+    window.hide();
+    if (!mediaPoolOpen)
+        return QStringLiteral("activating the Effect Library tab closed the Media Pool dock");
 
     // The timeline context menu bypasses MainWindow's Copy action.
     auto *timeline = window.findChild<Timeline *>();
@@ -758,7 +976,8 @@ int runUiUxSelftest()
         const QString failure = checkWindowGates(guideFailure);
         if (!failure.isEmpty())
             qCritical().noquote() << "[ui-ux] G6" << failure;
-        check(6, "shared edit actions, Undo menu tooltip and default workspace layouts", failure.isEmpty());
+        check(6, "shared edit actions, Undo menu tooltip, workspace layouts and dock layout migration",
+              failure.isEmpty());
     } else {
         ++skipped;
         qInfo() << "[ui-ux] SKIP G6 no usable OpenGL context for MainWindow";

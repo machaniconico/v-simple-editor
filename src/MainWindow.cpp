@@ -6557,20 +6557,6 @@ void MainWindow::setupMenuBar()
     // 後で生成されるため、トグル時に runtime で m_markerPanelDock を参照する。
     markersMenu->addSeparator();
     auto *markerPanelAction = markersMenu->addAction("マーカー パネル");
-    markerPanelAction->setCheckable(true);
-    connect(markerPanelAction, &QAction::toggled, this,
-            [this](bool on) {
-                if (m_markerPanelDock)
-                    m_markerPanelDock->setVisible(on);
-            });
-    // ドック生成後に初期チェック状態と双方向同期を結線する。
-    QMetaObject::invokeMethod(this, [this, markerPanelAction]() {
-        if (!m_markerPanelDock)
-            return;
-        markerPanelAction->setChecked(m_markerPanelDock->isVisible());
-        connect(m_markerPanelDock, &QDockWidget::visibilityChanged,
-                markerPanelAction, &QAction::setChecked);
-    }, Qt::QueuedConnection);
     m_menuHelpEntries.append({markerPanelAction,
         QStringLiteral("タイムライン上のマーカーを表形式で一覧表示するパネルを出し入れします。行をダブルクリックでその時刻へジャンプ、ノートの編集や削除ができます。")});
 
@@ -7657,9 +7643,10 @@ void MainWindow::setupMenuBar()
     });
     m_mediaPoolDock->refresh();
 
-    // MK-2: マーカー パネル ドック (右側)。Timeline のマーカーを表で常時表示する。
+    // MK-2: マーカー パネル ドック (右側)。Timeline のマーカーを表で表示する。
     m_markerPanelDock = new MarkerPanelDock(this);
     addDockWidget(Qt::RightDockWidgetArea, m_markerPanelDock);
+    m_markerPanelDock->setVisible(false);
     connect(m_markerPanelDock, &MarkerPanelDock::jumpToMarker,
             this, &MainWindow::onMarkerPanelJump);
     connect(m_markerPanelDock, &MarkerPanelDock::markerNoteEdited,
@@ -7679,6 +7666,7 @@ void MainWindow::setupMenuBar()
     // 挿入/上書きボタンで 3 点編集する。
     m_sourceMonitorDock = new SourceMonitorDock(this);
     addDockWidget(Qt::RightDockWidgetArea, m_sourceMonitorDock);
+    m_sourceMonitorDock->setVisible(false);
     connect(m_sourceMonitorDock, &SourceMonitorDock::insertRequested,
             this, &MainWindow::onSourceInsertRequested);
     connect(m_sourceMonitorDock, &SourceMonitorDock::overwriteRequested,
@@ -7798,6 +7786,7 @@ void MainWindow::setupMenuBar()
         QObject::connect(action, &QAction::triggered, dock, &QDockWidget::setVisible);
         QObject::connect(toggle, &QAction::toggled, action, &QAction::setChecked);
     };
+    bindDockToggle(markerPanelAction, m_markerPanelDock);
     bindDockToggle(loudnessPanelAction, m_loudnessDock);
 
     // コンポジション メニュー (After Effects風)
@@ -9125,10 +9114,7 @@ void MainWindow::setupMenuBar()
         thumbsAction->setChecked(m_mediaPoolDock->thumbnailsEnabled());
         connect(thumbsAction, &QAction::toggled, m_mediaPoolDock, &MediaPoolDock::setThumbnailsEnabled);
         auto *mediaPoolAction = viewMenu->addAction("メディアプール");
-        mediaPoolAction->setCheckable(true);
-        mediaPoolAction->setChecked(m_mediaPoolDock->isVisible());
-        connect(mediaPoolAction, &QAction::toggled, m_mediaPoolDock, &QDockWidget::setVisible);
-        connect(m_mediaPoolDock, &QDockWidget::visibilityChanged, mediaPoolAction, &QAction::setChecked);
+        bindDockToggle(mediaPoolAction, m_mediaPoolDock);
         m_menuHelpEntries.append({mediaPoolAction,
             QStringLiteral("取り込んだ動画・音声・画像をビン（フォルダ）で整理するパネルを出し入れします。素材をダブルクリックでタイムラインへ追加できます。")});
     }
@@ -9136,10 +9122,7 @@ void MainWindow::setupMenuBar()
     // SM-5: ソースモニター ドックの表示トグル
     if (m_sourceMonitorDock) {
         auto *sourceMonitorAction = viewMenu->addAction("ソースモニター");
-        sourceMonitorAction->setCheckable(true);
-        sourceMonitorAction->setChecked(m_sourceMonitorDock->isVisible());
-        connect(sourceMonitorAction, &QAction::toggled, m_sourceMonitorDock, &QDockWidget::setVisible);
-        connect(m_sourceMonitorDock, &QDockWidget::visibilityChanged, sourceMonitorAction, &QAction::setChecked);
+        bindDockToggle(sourceMonitorAction, m_sourceMonitorDock);
         m_menuHelpEntries.append({sourceMonitorAction,
             QStringLiteral("素材を再生しながらマークイン/マークアウトで使う範囲を決め、再生ヘッド位置へ挿入/上書きするパネルを出し入れします。")});
     }
@@ -22237,11 +22220,17 @@ void MainWindow::hideWelcomeScreen()
     m_hasContent = true;
 }
 
+namespace {
+constexpr int kDockLayoutVersion = 3;
+constexpr int kWorkspaceLayoutVersion = 2;
+}
+
 void MainWindow::saveWindowState()
 {
     QSettings settings("VSimpleEditor", "WindowState");
     settings.setValue("geometry", saveGeometry());
     settings.setValue("windowState", saveState());
+    settings.setValue("dockLayoutVersion", kDockLayoutVersion);
     if (m_mainSplitter)
         settings.setValue("splitterState", m_mainSplitter->saveState());
     settings.setValue("theme", (int)ThemeManager::instance().currentTheme());
@@ -22257,11 +22246,12 @@ void MainWindow::restoreWindowState()
         if (!geometry.isEmpty())
             restoreGeometry(geometry);
     }
-    if (settings.contains("windowState")) {
-        const QByteArray windowState = settings.value("windowState").toByteArray();
-        if (!windowState.isEmpty())
-            restoreState(windowState);
-    }
+    const int savedLayoutVersion = settings.value("dockLayoutVersion", 1).toInt();
+    const QByteArray windowState = settings.value("windowState").toByteArray();
+    const bool restoredWindowState = savedLayoutVersion >= kDockLayoutVersion && !windowState.isEmpty()
+        && restoreState(windowState);
+    if (!restoredWindowState)
+        applyDefaultWorkspacePreset(QStringLiteral("編集"));
     // カラーグレーディングパネルは常に非表示で起動
     if (m_colorGradingPanel)
         m_colorGradingPanel->close();
@@ -22274,7 +22264,7 @@ void MainWindow::restoreWindowState()
         if (m_player)
             updatePlaybackSpeedIndicator(m_player->playbackSpeed());
     }
-    if (m_historyDock) {
+    if (restoredWindowState && m_historyDock) {
         QSettings uiSettings("VSimpleEditor", "UI");
         m_historyDock->setVisible(uiSettings.value("historyDockVisible", true).toBool());
     }
@@ -22335,8 +22325,10 @@ void MainWindow::rebuildWorkspaceMenu()
     connect(resetAct, &QAction::triggered, this, [this]() {
         m_workspaces.clear();
         m_workspaces.ensureDefaults();
+        m_workspaces.setCurrent(QStringLiteral("編集"));
         saveWorkspacesToSettings();
         rebuildWorkspaceMenu();
+        applyDefaultWorkspacePreset(QStringLiteral("編集"));
         statusBar()->showMessage(QStringLiteral("ワークスペースを既定にリセットしました"), 3000);
     });
 }
@@ -22390,15 +22382,18 @@ void MainWindow::switchWorkspace(const QString &name)
 
 void MainWindow::applyDefaultWorkspacePreset(const QString &name)
 {
-    QList<QDockWidget *> leftTabs;
+    QList<QDockWidget *> leftTopTabs;
+    QList<QDockWidget *> leftBottomTabs;
     QList<QDockWidget *> rightTabs;
     QDockWidget *bottomDock = nullptr;
     if (name == QStringLiteral("編集")) {
-        leftTabs = {m_mediaPoolDock, m_effectLibraryPanel, m_effectControlsPanel};
+        leftTopTabs = {m_mediaPoolDock, m_effectLibraryPanel};
+        leftBottomTabs = {m_effectControlsPanel};
     } else if (name == QStringLiteral("エフェクト")) {
-        leftTabs = {m_effectControlsPanel, m_effectLibraryPanel, m_mediaPoolDock};
+        leftTopTabs = {m_effectLibraryPanel, m_mediaPoolDock};
+        leftBottomTabs = {m_effectControlsPanel};
     } else if (name == QStringLiteral("カラー")) {
-        leftTabs = {m_stillGalleryDock};
+        leftTopTabs = {m_stillGalleryDock};
         rightTabs = {m_colorGradingPanel, findChild<QDockWidget *>(QStringLiteral("LumetriScopesDock"))};
     } else if (name == QStringLiteral("オーディオ")) {
         rightTabs = {m_audioBusPanel, m_loudnessDock, m_spectrumAnalyzerDock};
@@ -22419,10 +22414,10 @@ void MainWindow::applyDefaultWorkspacePreset(const QString &name)
         addDockWidget(area, dock);
         dock->show();
     };
-    auto showTabs = [this, &showDock](Qt::DockWidgetArea area, const QList<QDockWidget *> &tabs) {
-        QDockWidget *first = nullptr;
+    auto showTabs = [this, &showDock](Qt::DockWidgetArea area, const QList<QDockWidget *> &tabs,
+                                     QDockWidget *first = nullptr) {
         for (auto *dock : tabs) {
-            if (!dock)
+            if (!dock || dock == first)
                 continue;
             showDock(area, dock);
             if (first)
@@ -22435,7 +22430,19 @@ void MainWindow::applyDefaultWorkspacePreset(const QString &name)
     };
 
     showDock(Qt::BottomDockWidgetArea, bottomDock);
-    showTabs(Qt::LeftDockWidgetArea, leftTabs);
+    QDockWidget *leftTopFirst = leftTopTabs.value(0);
+    QDockWidget *leftBottomFirst = leftBottomTabs.value(0);
+    if (leftTopFirst && leftBottomFirst) {
+        showDock(Qt::LeftDockWidgetArea, leftTopFirst);
+        showDock(Qt::LeftDockWidgetArea, leftBottomFirst);
+        // タブ化したドックを分割すると同じタブグループに入るため、先に上下を分ける。
+        splitDockWidget(leftTopFirst, leftBottomFirst, Qt::Vertical);
+        showTabs(Qt::LeftDockWidgetArea, leftTopTabs, leftTopFirst);
+        showTabs(Qt::LeftDockWidgetArea, leftBottomTabs, leftBottomFirst);
+    } else {
+        showTabs(Qt::LeftDockWidgetArea, leftTopTabs);
+        showTabs(Qt::LeftDockWidgetArea, leftBottomTabs);
+    }
     showTabs(Qt::RightDockWidgetArea, rightTabs);
 }
 
@@ -22471,6 +22478,7 @@ void MainWindow::saveWorkspacesToSettings()
     const QJsonDocument doc(m_workspaces.toJson());
     settings.setValue("workspaces",
         QString::fromUtf8(doc.toJson(QJsonDocument::Compact)));
+    settings.setValue("workspaceLayoutVersion", kWorkspaceLayoutVersion);
 }
 
 void MainWindow::loadWorkspacesFromSettings()
@@ -22483,13 +22491,43 @@ void MainWindow::loadWorkspacesFromSettings()
     if (m_workspaces.count() == 0)
         m_workspaces.ensureDefaults();
 
+    const QString editPreset = QStringLiteral("編集");
+    const QStringList presetNames{editPreset, QStringLiteral("エフェクト"),
+                                  QStringLiteral("カラー"), QStringLiteral("オーディオ")};
+    const QString last = m_workspaces.currentName();
+    const bool useEditingLayout = settings.value("dockLayoutVersion", 1).toInt() < kDockLayoutVersion
+        && (last.isEmpty() || presetNames.contains(last));
+    const bool migrateWorkspaces = settings.value("workspaceLayoutVersion", 1).toInt()
+        < kWorkspaceLayoutVersion;
+    if (last.isEmpty() || useEditingLayout)
+        m_workspaces.setCurrent(editPreset);
+
+    if (migrateWorkspaces) {
+        for (const QString &name : presetNames) {
+            const workspace::Workspace *w = m_workspaces.get(name);
+            if (w && !w->windowState.isEmpty()) {
+                const QByteArray geometry = w->geometry;
+                m_workspaces.addOrUpdate(name, QByteArray(), geometry);
+            }
+        }
+    }
+    if (migrateWorkspaces || (useEditingLayout && last != editPreset)) {
+        // closeEvent を経ずに終了しても、移行後に保存したプリセットを再度消さない。
+        saveWorkspacesToSettings();
+    }
+
     rebuildWorkspaceMenu();
 
-    // 最後に使ったワークスペースに blob があれば、そのレイアウトへ切り替える。
-    const QString last = m_workspaces.currentName();
+    // ドック移行で適用した編集配置を、以前選択していた別の既定プリセットで上書きしない。
+    // 移行後にユーザーが保存した編集ワークスペースは、ウィンドウ状態の保存前でも復元する。
+    if (useEditingLayout && last != editPreset)
+        return;
+
+    // 移行対象の既定プリセットは geometry が空でも適用する。
+    const bool restoreDefaultPreset = migrateWorkspaces && !useEditingLayout && presetNames.contains(last);
     if (!last.isEmpty()) {
         const workspace::Workspace *w = m_workspaces.get(last);
-        if (w && (!w->windowState.isEmpty() || !w->geometry.isEmpty())) {
+        if (w && (restoreDefaultPreset || !w->windowState.isEmpty() || !w->geometry.isEmpty())) {
             const QVariant previous = property("suppressToolGuideOnce");
             setProperty("suppressToolGuideOnce", true);
             const auto restoreGuide = qScopeGuard([this, previous] {

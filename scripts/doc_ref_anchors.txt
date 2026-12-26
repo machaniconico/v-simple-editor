@@ -19,15 +19,15 @@ src/GLPreview.cpp:1259	if (m_brushAnimation && !cameraBaked && !specialComposite
 src/GLPreview.cpp:159	clipanim::layer3DAt(clip, clipLocalSeconds)
 src/GLPreview.cpp:2267	m_projectCameraFrame = tlrender::renderFrameAt(
 src/GLPreview.cpp:3016	!m_solvePointOverlay.isEmpty()
-src/MainWindow.cpp:13738	400% = max
-src/MainWindow.cpp:17404	MainWindow::createNullAtSolvePoint(int index)
-src/MainWindow.cpp:18321-18324	applied.poses.cbegin(), applied.poses.cend()
-src/MainWindow.cpp:18342-18350	3D カメラ解析を適用できませんでした
-src/MainWindow.cpp:10043	preview/text3dProxyThreshold
-src/MainWindow.cpp:10447	active.layer.zOrder = trackIdx;
-src/MainWindow.cpp:10448	active.layer.layer3D = clipanim::layer3DAt(
-src/MainWindow.cpp:10490	activeLayers[a].layer.zOrder < activeLayers[b].layer.zOrder
-src/MainWindow.cpp:10537-10544	if (!hasTrackMatteLayer)
+src/MainWindow.cpp:13721	400% = max
+src/MainWindow.cpp:17387	MainWindow::createNullAtSolvePoint(int index)
+src/MainWindow.cpp:18304-18307	applied.poses.cbegin(), applied.poses.cend()
+src/MainWindow.cpp:18325-18333	3D カメラ解析を適用できませんでした
+src/MainWindow.cpp:10026	preview/text3dProxyThreshold
+src/MainWindow.cpp:10430	active.layer.zOrder = trackIdx;
+src/MainWindow.cpp:10431	active.layer.layer3D = clipanim::layer3DAt(
+src/MainWindow.cpp:10473	activeLayers[a].layer.zOrder < activeLayers[b].layer.zOrder
+src/MainWindow.cpp:10520-10527	if (!hasTrackMatteLayer)
 src/PlanarTrackerDialog.cpp:920	m_cameraFovWarning->setText(
 src/ProjectFile.cpp:1725	clip.dynamicTimeOffsetSec != 0.0
 src/RenderInPlace.cpp:27-29	The brush (brushData, brush_progress) is drawn
