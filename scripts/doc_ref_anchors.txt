@@ -2,10 +2,10 @@
 # The key is the resolved reference (a basename is enough when it is unique); the literal must appear in the range (+- --slack).
 # A literal shorter than 6 chars or on more than 3 lines of the target is a WEAK_ANCHOR; one no reference uses is an UNUSED_ANCHOR.
 README.md:881	ブラシを持つクリップの RenderInPlace
-src/AudioExportMix.cpp:298	audioexport::sortedDedupedEnvelope(
-src/AudioExportMix.cpp:310	audio::clampClipGain(point.gain)
-src/AudioExportMix.cpp:324	audioexport::mergeDuckingEnvelope(
-src/AudioExportMix.cpp:480-488	const auto trackAudible = [&](int track)
+src/AudioExportMix.cpp:363	audioexport::sortedDedupedEnvelope(
+src/AudioExportMix.cpp:375	audio::clampClipGain(point.gain)
+src/AudioExportMix.cpp:389	audioexport::mergeDuckingEnvelope(
+src/AudioExportMix.cpp:551-559	const auto trackAudible = [&](int track)
 src/AudioExportMix.cpp:52	audio::clampClipGain(entry.volume)
 src/AudioMixer.cpp:935	double gain = audio::clampClipGain(clipGain);
 src/AudioMixerDock.cpp:198-203	m_timeline->toggleMuteTrack(i);
@@ -41,12 +41,12 @@ src/Text3DExtrusionDialog.cpp:438-440	result->setTimeOffsetSec(timeOffset.toDoub
 src/Text3DLayer.cpp:382	kPreviewProxyLongEdge) / static_cast<double>(longDim)
 src/Text3DLayer.cpp:390	if (threshold <= 0 || !layer.extrudeEnabled())
 src/Text3DLayer.cpp:394	std::max(frameSize.width(), frameSize.height()) > threshold
-src/Timeline.cpp:2252	bool splitClipByConsumedSource(
-src/Timeline.cpp:2291	piece.timeRemapCurve = timeremap::TimeRemapCurve{};
-src/Timeline.cpp:2300	clip.timeRemapCurve.sliced(fromSec, toSec, mn)
-src/Timeline.cpp:2448-2451	secondHalf.timeRemapCurve = timeremap::TimeRemapCurve{};
-src/Timeline.cpp:2458	secondHalf.leadIn = Transition{};
-src/Timeline.cpp:2531	secondHalf.dynamicTimeOffsetSec += cutLocalSec;
+src/Timeline.cpp:2357	bool splitClipByConsumedSource(
+src/Timeline.cpp:2396	piece.timeRemapCurve = timeremap::TimeRemapCurve{};
+src/Timeline.cpp:2405	clip.timeRemapCurve.sliced(fromSec, toSec, mn)
+src/Timeline.cpp:2597-2600	secondHalf.timeRemapCurve = timeremap::TimeRemapCurve{};
+src/Timeline.cpp:2607	secondHalf.leadIn = Transition{};
+src/Timeline.cpp:2680	secondHalf.dynamicTimeOffsetSec += cutLocalSec;
 src/TimelineFrameRenderer.cpp:2366	bool timelineBrushWantsSpecialPath(
 src/TimelineFrameRenderer.cpp:2872-2875	hit.decodable = clipgeom::isNullObjectFilePath(
 src/TimelineFrameRenderer.cpp:4031	V1 base painted last
