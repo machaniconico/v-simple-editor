@@ -28,6 +28,7 @@
 #include "SafeZone.h"      // SAFE-ZONE: SNS セーフゾーンオーバーレイ (プレビュー表示専用)
 #include "OnionSkin.h"     // ONION-SKIN: 前後フレーム半透明オーバーレイ (プレビュー表示専用)
 #include "StillCompare.h"  // STILLS-WIPE: 保存スチル比較 (プレビュー表示専用)
+#include "playback/PlaybackDeadlineScheduler.h"
 #include "playback/CompositeFrameCache.h"     // ADAPTIVE-1: 合成フレーム LRU キャッシュ
 #include "playback/PlaybackQualityPolicy.h"   // ADAPTIVE-1: 再生品質ヒステリシスポリシー
 #include "playback/GpuLayerCompositor.h"      // STAGE3-GPU: マルチトラック GPU 合成 (既定 OFF)
@@ -475,9 +476,11 @@ private:
     bool refreshPreviewClipCpuComposite(bool settingsChanged = false);
     void setupUI();
     void resetDecoder();
-    void scheduleNextFrame();
+    void restartPlaybackDeadline();
+    void scheduleNextFrame(bool walking = false);
+    bool timelineDrivenEntry() const;
     void performPendingSeek();
-    void updatePositionUi();
+    void updatePositionUi(double previousPeriodNs = 0, double incomingPtsDeltaNs = 0);
     bool pushActiveClipColorCorrectionToGlPreview();
     // Like updatePositionUi() but does NOT reproject m_timelinePositionUs
     // from m_currentPositionUs. Used by stepForward/Backward when they need
@@ -492,7 +495,7 @@ private:
     bool seekInternal(int64_t positionUs, bool displayFrame, bool precise,
                       bool decodeWithoutDisplay = false,
                       SeekDisplayMode mode = SeekDisplayMode::Default);
-    bool decodeNextFrame(bool displayFrame);
+    bool decodeNextFrame(bool displayFrame, bool *decoderEof = nullptr);
     bool presentDecodedFrame(AVFrame *frame, bool displayFrame);
     // US-2400: where the nested-sequence SSOT shows the frame and the decoder is
     // only the clock, decodes (without displaying) the decoder up to the
@@ -511,7 +514,8 @@ private:
     QImage frameToImage(const AVFrame *frame);
     AVFrame *ensureSwFrame(AVFrame *frame);
     static enum AVPixelFormat getHwFormatCallback(AVCodecContext *ctx, const enum AVPixelFormat *pixFmts);
-    int64_t streamFrameDurationUs() const;
+    AVRational streamFrameRate() const;
+    void updateStreamFrameRate();
     int64_t streamTimestampForPosition(int64_t positionUs) const;
     int64_t positionFromStreamTimestamp(int64_t timestamp) const;
     int sliderPositionForUs(int64_t positionUs) const;
@@ -562,12 +566,6 @@ private:
     bool tryPromotePoolDecoderTo(int newEntryIdx);
     void applySequenceSliderRange();
     int sliderTimelinePosition(int64_t timelineUs) const;
-    // A/V drift correction: pace video against the AudioMixer master clock
-    // file as the active video entry, treat the audio clock as master and
-    // skip-decode extra video frames if the video PTS has fallen behind.
-    // No-op for J-cut/L-cut (audio file != video file) and for reverse
-    // playback. Returns the number of extra frames actually skip-decoded.
-    int correctVideoDriftAgainstAudioClock();
 
     // ---- Per-clip decoder pool ----------------------------------------------
     // The legacy single decoder (m_formatCtx/m_codecCtx/m_frame/...) owns
@@ -769,9 +767,15 @@ private:
     int64_t m_frameDurationUs = 0;
     double m_displayAspectRatio = 0.0;
     bool m_loggedCullState = false;
-    QElapsedTimer m_tickWallStart;
-    // Phase 1e Win #12 — Fix J: per-call play() debounce. scheduleNextFrame's
-    // !advanced safety-net (VideoPlayer.cpp:2911-2923) calls pause() +
+    playback::PlaybackDeadlineScheduler m_deadline;
+    uint64_t m_timerToken = 0;
+    double m_ptsPeriodNs = 0;
+    double m_lastRawFrameDurationNs = 0;
+    int64_t m_lastFrameTimestamp = AV_NOPTS_VALUE;
+    int64_t m_lastDecodedFramePtsUs = AV_NOPTS_VALUE;
+    bool m_stillImage = false;
+    // Phase 1e Win #12 — Fix J: per-call play() debounce. The playback
+    // tick's !advanced safety-net calls pause() +
     // m_mixer->stop() the moment a tick can't decode/advance, which can fire
     // on the very first tick after play() during a cold-open. The UI sees
     // m_playing flip false→true→false and the user's single click can land

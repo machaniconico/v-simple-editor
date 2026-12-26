@@ -228,6 +228,7 @@ int runSequenceSettingsSelftest();
 int runBladeMcpRippleSelftest();
 int runSpeedRampAudioSelftest();
 int runSsotDecodeCacheSelftest();
+int runPlaybackDeadlineSelftest();
 int runRampPlaybackSyncSelftest();
 int runStreamingAuthHarnessSelftest();
 int runWave46CarryoverSelftest();
@@ -1091,6 +1092,8 @@ const ArgvSelftestEntry kArgvSelftests[] = {
       "Wave 37 Variable Speed-Ramp Audio Export & Preview Parity: 4-point Catmull-Rom cubic resampling, click/pitch timing on accel/decel ramps, source exhaustion cosine taper, MixPlan routing, end-to-end FFmpeg WAV export, timelineToSourceUs parity (8 gates)" },
     { "ssot-decode-cache", "VEDITOR_SSOT_DECODE_CACHE_SELFTEST", runSsotDecodeCacheSelftest, true,
       "Wave 38 A7 SSOT Decode Acceleration: persistent FFmpeg decoder session pool, sequential forward seek avoidance, reverse GOP AVFrame buffer, byte-budgeted LRU frame/interval cache, EOF/flush parity, file-change invalidation, thread-safety & renderFrameAt throughput (8 gates)" },
+    { "playback-deadline", "VEDITOR_PLAYBACK_DEADLINE_SELFTEST", runPlaybackDeadlineSelftest, false,
+      "Preview deadlines: 24h rational CFR, ramps, VFR, timer rounding, lifecycle and stalls" },
     { "ramp-playback-sync", "VEDITOR_RAMP_PLAYBACK_SYNC_SELFTEST", runRampPlaybackSyncSelftest, true,
       "Wave 40 Speed-Ramp Real-Time Playback Pacing & A/V Clamp SSOT: clampedTimelineToSourceUs/clampedSourceToTimelineUs [0.1,10.0] parity across ClipInfo/AudioExportMix/VideoPlayer, effectiveClipSourceSpeedAt, and real-time 1.5x/0.5x wall-clock pacing (7 gates)" },
     { "streaming-auth-harness", "VEDITOR_STREAMING_AUTH_HARNESS_SELFTEST", runStreamingAuthHarnessSelftest, true,
