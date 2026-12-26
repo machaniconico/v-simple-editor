@@ -224,7 +224,7 @@ int runWave81GpuSettingsToggleSelftest()
         if (ok)
             ++passed;
     };
-    auto *player = win.findChild<VideoPlayer *>();
+    auto *player = win.centralWidget() ? win.centralWidget()->findChild<VideoPlayer *>() : nullptr;
     auto *gpuComposite = win.findChild<QAction *>(QStringLiteral("action_gpu_composite"));
     auto *hdrComposite = win.findChild<QAction *>(QStringLiteral("action_hdr16_live_composite"));
     check(9, "both playback actions are checkable and default OFF",
