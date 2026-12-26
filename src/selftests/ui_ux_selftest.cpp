@@ -317,11 +317,89 @@ QString checkTimelineVisualBadgesAndWaveform()
     const QImage processed = track.grab().toImage();
     ClipInfo plain{};
     plain.duration = 4;
+    plain.volume = 1.0;
     plain.displayName = clip.displayName;
     track.setClips({plain});
     const QImage original = track.grab().toImage();
     if (processed.isNull() || original.isNull() || original == processed)
         return QStringLiteral("processed and plain clip images missing or identical");
+
+    {
+        const bool envelopeEditMode = TimelineTrack::envelopeEditMode();
+        TimelineTrack::setEnvelopeEditMode(false);
+        const auto restoreMode = qScopeGuard([envelopeEditMode] {
+            TimelineTrack::setEnvelopeEditMode(envelopeEditMode);
+        });
+        QSignalSpy modified(&track, &TimelineTrack::modified);
+        QSignalSpy completed(&track, &TimelineTrack::interactionCompleted);
+        QSignalSpy clipMoved(&track, &TimelineTrack::linkedDragStarted);
+        const int x = track.clipStartX(0) + 100;
+        const auto sendMouse = [&](QEvent::Type type, const QPoint &pos, Qt::MouseButton button,
+                                   Qt::MouseButtons buttons) {
+            QMouseEvent event(type, pos, track.mapToGlobal(pos), button, buttons, Qt::NoModifier);
+            QApplication::sendEvent(&track, &event);
+        };
+        constexpr int lineTopY = 6;
+        constexpr int resizeHandleHeight = 6;
+        constexpr int lineClearance = 4;
+        const int zeroY = track.rowHeight() - resizeHandleHeight - lineClearance;
+        const QPoint unity(x, (lineTopY + zeroY) / 2);
+        const QPoint raised = unity - QPoint(0, 6);
+        sendMouse(QEvent::MouseButtonPress, unity, Qt::LeftButton, Qt::LeftButton);
+        sendMouse(QEvent::MouseMove, raised, Qt::NoButton, Qt::LeftButton);
+        const double raisedGain = track.clips().at(0).volume;
+        const bool committedDuringMove = !modified.isEmpty();
+        sendMouse(QEvent::MouseButtonRelease, raised, Qt::LeftButton, Qt::NoButton);
+        if (!(raisedGain > 1.0 && raisedGain <= 2.0) || committedDuringMove)
+            return QStringLiteral("clip volume did not rise live before modification was committed");
+        if (track.selectedClip() != 0 || !clipMoved.isEmpty()
+            || modified.size() != 1 || completed.size() != 1
+            || completed.first().first().toString() != QStringLiteral("Adjust clip volume"))
+            return QStringLiteral("upward volume drag did not select and commit the gain change");
+
+        const QPoint bottom(x, track.rowHeight() - 1);
+        sendMouse(QEvent::MouseButtonPress, raised, Qt::LeftButton, Qt::LeftButton);
+        sendMouse(QEvent::MouseMove, bottom, Qt::NoButton, Qt::LeftButton);
+        sendMouse(QEvent::MouseButtonRelease, bottom, Qt::LeftButton, Qt::NoButton);
+        const auto &quietClip = track.clips().at(0);
+        if (quietClip.volume != 0.0
+            || !quietClip.volumeEnvelope.isEmpty() || modified.size() != 2 || completed.size() != 2)
+            return QStringLiteral("B1: downward volume drag did not commit zero gain");
+
+        const QPoint zero(x, zeroY);
+        const QPoint unmuted = zero - QPoint(0, 8);
+        sendMouse(QEvent::MouseButtonPress, zero, Qt::LeftButton, Qt::LeftButton);
+        sendMouse(QEvent::MouseMove, unmuted, Qt::NoButton, Qt::LeftButton);
+        sendMouse(QEvent::MouseButtonRelease, unmuted, Qt::LeftButton, Qt::NoButton);
+        if (track.clips().at(0).volume <= 0.0 || !clipMoved.isEmpty()
+            || modified.size() != 3 || completed.size() != 3)
+            return QStringLiteral("B1: could not grab the zero gain line and raise the volume");
+
+        track.setClips({plain});
+        modified.clear();
+        completed.clear();
+        const QPoint offsetPress = unity + QPoint(0, 3);
+        const QPoint horizontal = offsetPress + QPoint(50, 0);
+        sendMouse(QEvent::MouseButtonPress, offsetPress, Qt::LeftButton, Qt::LeftButton);
+        sendMouse(QEvent::MouseMove, horizontal, Qt::NoButton, Qt::LeftButton);
+        const double horizontalGain = track.clips().at(0).volume;
+        sendMouse(QEvent::MouseButtonRelease, horizontal, Qt::LeftButton, Qt::NoButton);
+        if (horizontalGain != 1.0 || track.clips().at(0).volume != 1.0 || !clipMoved.isEmpty()
+            || !modified.isEmpty() || !completed.isEmpty())
+            return QStringLiteral("B2: horizontal drag from a 3 px offset changed the clip");
+
+        sendMouse(QEvent::MouseButtonPress, unity, Qt::LeftButton, Qt::LeftButton);
+        sendMouse(QEvent::MouseMove, raised, Qt::NoButton, Qt::LeftButton);
+        const double gainBeforeCancel = track.clips().at(0).volume;
+        sendMouse(QEvent::MouseButtonPress, raised, Qt::RightButton, Qt::LeftButton | Qt::RightButton);
+        const double gainAfterCancel = track.clips().at(0).volume;
+        sendMouse(QEvent::MouseButtonRelease, raised, Qt::RightButton, Qt::LeftButton);
+        sendMouse(QEvent::MouseButtonRelease, raised, Qt::LeftButton, Qt::NoButton);
+        if (gainBeforeCancel <= 1.0 || gainAfterCancel != 1.0 || track.clips().at(0).volume != 1.0
+            || !modified.isEmpty() || !completed.isEmpty())
+            return QStringLiteral("B3: right click did not roll back the live volume adjustment");
+    }
+
     track.setClips({clip});
     for (double pps : {20., 5.}) {
         track.setPixelsPerSecond(pps);
@@ -1035,7 +1113,7 @@ int runUiUxSelftest()
     const QString badgeFailure = checkTimelineVisualBadgesAndWaveform();
     if (!badgeFailure.isEmpty())
         qCritical().noquote() << "[ui-ux] G9" << badgeFailure;
-    check(9, "timeline badges, transitions and trimmed waveform", badgeFailure.isEmpty());
+    check(9, "timeline badges, transitions, waveform and clip volume", badgeFailure.isEmpty());
 
     qInfo().noquote() << QStringLiteral("[ui-ux] summary: %1 PASS, %2 FAIL, %3 SKIP")
                             .arg(passed).arg(failed).arg(skipped);
