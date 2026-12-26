@@ -387,7 +387,8 @@ QString checkFeatureGuidePages()
     const QStringList titles{"クイックスタート", "ツール・パネル一覧", "ワークスペース"};
     const QList<QStringList> terms{
         {"素材", "カット", "テキスト", "エフェクト", "書き出", "Ctrl+E"},
-        {"左パネル", "素材", "エフェクトコントロール", "右パネル", "カラー", "オーディオ", "Ctrl+C"},
+        {"左パネル", "左上", "左下", "素材", "エフェクトコントロール",
+         "右パネル", "カラー", "オーディオ", "Ctrl+C"},
         {"編集", "エフェクト", "カラー", "オーディオ"}
     };
     for (int i = 0; i < tabs->count(); ++i) {
@@ -405,6 +406,10 @@ QString checkFeatureGuidePages()
 
 QString checkBeginnerGuides(MainWindow &window, QSettings &preferences)
 {
+    const auto *guideButton = window.findChild<QPushButton *>(QStringLiteral("welcomeFeatureGuideButton"));
+    if (!guideButton || !guideButton->isEnabled() || !guideButton->text().contains(QStringLiteral("機能ガイド")))
+        return QStringLiteral("missing or disabled welcome feature guide button");
+
     auto *toolbar = window.findChild<QToolBar *>("MainToolBar");
     auto *popup = window.findChild<ToolGuidePopup *>("ToolGuidePopup", Qt::FindDirectChildrenOnly);
     if (!toolbar || !popup || popup->isWindow() || popup->focusPolicy() != Qt::NoFocus)

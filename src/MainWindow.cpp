@@ -4418,6 +4418,31 @@ void MainWindow::setupUI()
     connect(m_welcomeWidget, &WelcomeWidget::newProjectClicked, this, &MainWindow::newProject);
     connect(m_welcomeWidget, &WelcomeWidget::openFileClicked, this, &MainWindow::openFile);
     connect(m_welcomeWidget, &WelcomeWidget::openProjectClicked, this, &MainWindow::openProject);
+    auto *guideButton = new QPushButton(QStringLiteral("  機能ガイド / クイックスタート  "), m_welcomeWidget);
+    guideButton->setObjectName(QStringLiteral("welcomeFeatureGuideButton"));
+    guideButton->setFixedSize(240, 36);
+    guideButton->setToolTip(QStringLiteral("素材の読み込みから動画の書き出しまでの基本手順を確認できます。"));
+    guideButton->setStyleSheet(QStringLiteral(
+        "QPushButton { background: transparent; color: palette(window-text); "
+        "border: 1px solid palette(mid); border-radius: 6px; font-size: 14px; }"
+        "QPushButton:hover, QPushButton:pressed { background: palette(button); }"
+        "QPushButton:focus { border-color: palette(highlight); }"));
+
+    QLayout *welcomeButtonLayout = m_welcomeWidget->layout();
+    for (auto *layout : m_welcomeWidget->findChildren<QVBoxLayout *>()) {
+        int buttonCount = 0;
+        for (int i = 0; i < layout->count(); ++i) {
+            if (qobject_cast<QPushButton *>(layout->itemAt(i)->widget()))
+                ++buttonCount;
+        }
+        if (buttonCount >= 2) {
+            welcomeButtonLayout = layout;
+            break;
+        }
+    }
+    welcomeButtonLayout->addWidget(guideButton);
+    welcomeButtonLayout->setAlignment(guideButton, Qt::AlignHCenter);
+    connect(guideButton, &QPushButton::clicked, this, &MainWindow::showFeatureGuide);
 
     // Adobe-style tool property layout: wrap the player in a horizontal
     // splitter whose right-hand child is a QStackedWidget hosting per-tool
