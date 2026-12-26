@@ -611,6 +611,78 @@ QString checkAudioFadeHandles()
         if (track.cursor().shape() == Qt::SizeHorCursor)
             return QStringLiteral("envelope keyframe hover showed a horizontal resize cursor");
     }
+
+    TimelineTrack::setEnvelopeEditMode(false);
+    clip.volumeEnvelope.clear();
+    clip.leadIn = {T::FadeIn, 0.5};
+    track.setClips({clip});
+    timeline.saveUndoState(QStringLiteral("Audio fade curve fixture"));
+
+    const auto rightClickFade = [&](const QString &actionText, bool locked) {
+        QString failure = QStringLiteral("right-click did not open the audio fade curve menu");
+        QObject driver;
+        QTimer::singleShot(0, &driver, [&] {
+            auto *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget());
+            if (!menu)
+                return;
+            const auto closeMenu = qScopeGuard([menu] { menu->close(); });
+            if (menu->objectName() != QStringLiteral("AudioFadeCurveMenu"))
+                return;
+
+            QAction *chosen = nullptr;
+            int curveCount = 0;
+            int actionCount = 0;
+            for (auto *action : menu->actions()) {
+                if (action->isSeparator())
+                    continue;
+                ++actionCount;
+                if (action->isEnabled() == locked) {
+                    failure = QStringLiteral("audio fade action has incorrect lock state: %1").arg(action->text());
+                    return;
+                }
+                if (action->isCheckable()) {
+                    ++curveCount;
+                    const bool isDefault = action->text() == QStringLiteral("イコールパワー (既定)");
+                    if (action->isChecked() != isDefault) {
+                        failure = QStringLiteral("audio fade menu did not check the default curve");
+                        return;
+                    }
+                }
+                if (action->text() == actionText)
+                    chosen = action;
+            }
+            if (curveCount != 4 || actionCount != 5 || (!locked && !chosen)) {
+                failure = QStringLiteral("audio fade curve menu has incorrect actions");
+                return;
+            }
+            if (chosen)
+                chosen->trigger();
+            failure.clear();
+        });
+        const QPoint pos(track.clipStartX(0) + qRound(clip.leadIn.duration * track.pixelsPerSecond()), 6);
+        sendMouse(QEvent::MouseButtonPress, pos, Qt::RightButton, Qt::RightButton);
+        sendMouse(QEvent::MouseButtonRelease, pos, Qt::RightButton, Qt::NoButton);
+        return failure;
+    };
+
+    if (const QString failure = rightClickFade(QStringLiteral("S字カーブ"), false); !failure.isEmpty())
+        return failure;
+    if (current().leadIn.easing != TransitionEasing::EaseInOut)
+        return QStringLiteral("audio fade menu did not apply the S-curve");
+    timeline.undo();
+    if (current().leadIn.easing != TransitionEasing::Linear || current().leadIn.type != T::FadeIn
+        || current().leadIn.duration != clip.leadIn.duration)
+        return QStringLiteral("undo did not restore the original audio fade curve");
+
+    timeline.setTrackLocked(TrackKind::Audio, 0, true);
+    if (const QString failure = rightClickFade({}, true); !failure.isEmpty())
+        return failure;
+    timeline.setTrackLocked(TrackKind::Audio, 0, false);
+
+    if (const QString failure = rightClickFade(QStringLiteral("フェードを削除"), false); !failure.isEmpty())
+        return failure;
+    if (current().leadIn.type != T::None || current().leadIn.duration != 0.0)
+        return QStringLiteral("audio fade menu did not remove the fade");
     return {};
 }
 

@@ -1522,7 +1522,7 @@ const ArgvSelftestEntry kArgvSelftests[] = {
     { "audio-trackfx", "VEDITOR_AUDIO_TRACKFX_SELFTEST", runAudioTrackFxSelftest, true,
       "Track DSP parity, headroom, overlap ordering, panel IDs and master EQ playback/export, open-dock reseed (39 gates)" },
     { "audio-xfade",       "VEDITOR_AUDIO_XFADE_SELFTEST",         runAudioXfadeSelftest,       true,
-      "Audio constant-power crossfade/fade API and export afade=qsin contract (11 gates); QApplication required for Timeline undo/mirror checks" },
+      "Audio constant-power crossfade/fade API and export afade=qsin contract (14 gates); QApplication required for Timeline undo/mirror checks" },
     { "oauth-mock-e2e",   "VEDITOR_OAUTH_MOCK_SELFTEST",        runOAuthMockE2eSelftest,       true,
       "OAuth + Upload pipeline を localhost mock HTTP server で exercise する 10 gate e2e selftest" },
     { "oauth-refresh-e2e", "VEDITOR_OAUTH_REFRESH_E2E_SELFTEST", runOAuthRefreshE2eSelftest,    true,
