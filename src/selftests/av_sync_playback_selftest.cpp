@@ -623,10 +623,17 @@ int runAvSyncPlaybackSelftest()
                         CHECK_SYNC(delta <= 0);
                     else
                         CHECK_SYNC(delta < 0);
+                    const auto afterTick = Scheduler::nowNs();
                     if (skipped) {
                         CHECK_SYNC(positionUpdates == 1);
                         CHECK_SYNC(timer.deadlineNs() >= now + 40 * ms);
                         CHECK_SYNC(timer.deadlineNs() <= player.m_lastPresentedMonoNs + 40 * ms);
+                    } else if (delta == 0 && afterTick > before + 3 * 40 * ms) {
+                        // Synchronous boundary preroll / disk open on Windows can exceed
+                        // arm()'s 2 * period overrun threshold and rebase deadline to now.
+                        const auto dl = timer.deadlineNs();
+                        CHECK_SYNC(dl == before + 40 * ms
+                                   || (dl >= before + 3 * 40 * ms && dl <= afterTick));
                     } else {
                         CHECK_SYNC(timer.deadlineNs() == before + 40 * ms + delta);
                     }

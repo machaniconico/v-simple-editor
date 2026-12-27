@@ -1664,7 +1664,9 @@ int runStabilizerExportSelftest()
                 player.m_timelinePositionUs = us(tEcho);
                 for (const QSize outSize : {QSize(), QSize(kSize, kSize)}) {
                     player.m_projectOutputSize = outSize;
-                    player.displaySeekFrameConformed(keyed.prepared, us(tEcho));
+                    player.displaySeekFrameConformed(keyed.prepared, us(tEcho),
+                                                     VideoPlayer::SeekDisplayMode::Default,
+                                                     VideoPlayer::DisplayPurpose::Seek);
                     const bool off = !view->stabEnabledForTest();
                     sd << " seek(" << (outSize.isValid() ? "set" : "auto") << ") glKeysOff=" << off;
                     seekOk = seekOk && off;
