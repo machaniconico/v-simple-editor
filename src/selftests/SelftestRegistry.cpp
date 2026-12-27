@@ -232,6 +232,8 @@ int runAvSyncPlaybackSelftest();
 int runAudioAudibleClockSelftest();
 int runPlaybackDeadlineSelftest();
 int runPlaybackStatsSelftest();
+int runAudioPrerollPolicySelftest();
+int runAudioPrerollSelftest();
 int runPlaybackPerfPolicySelftest();
 int runPlaybackPerfPreviewSelftest();
 int runPlaybackPerfHudSelftest();
@@ -1104,6 +1106,10 @@ const ArgvSelftestEntry kArgvSelftests[] = {
       "Audible PCM queue timing, seek lifecycle and concurrent snapshot consistency" },
     { "playback-stats", "VEDITOR_PLAYBACK_STATS_SELFTEST", runPlaybackStatsSelftest, false,
       "Windowed playback FPS, stage timing, audio offsets and HUD throttling" },
+    { "audio-preroll-policy", "VEDITOR_AUDIO_PREROLL_POLICY_SELFTEST", runAudioPrerollPolicySelftest, false,
+      "Bounded audio preroll budget, mapped PCM coverage and cancellation" },
+    { "audio-preroll", "VEDITOR_AUDIO_PREROLL_SELFTEST", runAudioPrerollSelftest, true,
+      "Cold WAV playback, first pull, delayed refill and cancellation" },
     { "playback-perf-policy", "VEDITOR_PLAYBACK_PERF_POLICY_SELFTEST", runPlaybackPerfPolicySelftest, false,
       "Single V1 eligibility and playback canvas sizing" },
     { "playback-perf-preview", "VEDITOR_PLAYBACK_PERF_PREVIEW_SELFTEST", runPlaybackPerfPreviewSelftest, true,

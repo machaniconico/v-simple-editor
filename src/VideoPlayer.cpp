@@ -1602,6 +1602,7 @@ VideoPlayer::VideoPlayer(QWidget *parent)
 
 VideoPlayer::~VideoPlayer()
 {
+    invalidatePlayStart();
     qInfo() << "VideoPlayer::dtor";
     // Stop any in-flight timers before decoder teardown so a queued
     // handlePlaybackTick doesn't fire on a half-destroyed object.
@@ -1844,6 +1845,12 @@ void VideoPlayer::applyPlaybackQualityChanged()
 
 void VideoPlayer::loadFile(const QString &filePath)
 {
+    invalidatePlayStart();
+    loadFileInternal(filePath);
+}
+
+void VideoPlayer::loadFileInternal(const QString &filePath)
+{
     // Cross-file handoffs also call loadFile while the tick is running.
     if (!m_playbackTickInProgress)
         resetPerfSession();
@@ -2032,6 +2039,9 @@ void VideoPlayer::loadFile(const QString &filePath)
 void VideoPlayer::setSequence(const QVector<PlaybackEntry> &entries,
                               const QVector<bool> &reversedFlags)
 {
+    const bool wasPendingPlay = hasPendingPlayStart();
+    invalidatePlayStart();
+    m_retryPlayStart = wasPendingPlay && !entries.isEmpty();
     resetPerfSession();
     undotrace::log("setSeq:enter");
     qInfo() << "VideoPlayer::setSequence count=" << entries.size();
@@ -2176,7 +2186,7 @@ void VideoPlayer::setSequence(const QVector<PlaybackEntry> &entries,
         // preservation intended above so re-showing the only video track no
         // longer resumes at the prior playhead. Mirrors the QSignalBlocker
         // already guarding setValue() in updatePositionUi()/seek-commit.
-        {
+        if (m_seekBar) {
             const QSignalBlocker seekBarBlocker(m_seekBar);
             m_seekBar->setRange(0, 0);
         }
@@ -2254,6 +2264,8 @@ void VideoPlayer::setSequence(const QVector<PlaybackEntry> &entries,
     const bool reverseStateChanged = previousReverseStates.contains(targetKey)
         && previousReverseStates.value(targetKey)
             != m_reverseStates.value(targetKey, false);
+    if (reverseStateChanged && m_retryPlayStart)
+        invalidatePlayStart();
     const auto changedDouble = [](double before, double after) {
         return !qFuzzyCompare(before + 1.0, after + 1.0);
     };
@@ -2294,7 +2306,7 @@ void VideoPlayer::setSequence(const QVector<PlaybackEntry> &entries,
         const bool prevRetain = m_retainLastFrameAcrossLoad;
         m_retainLastFrameAcrossLoad = true;   // preserve m_lastV1RawFrame during undo file-switch
         undotrace::log("setSeq:beforeLoadFile");
-        loadFile(target.filePath);  // resets decoder, clears m_playing
+        loadFileInternal(target.filePath);  // resets decoder, clears m_playing
         undotrace::log("setSeq:afterLoadFile");
         m_retainLastFrameAcrossLoad = prevRetain;
         if (wasPlaying)
@@ -2306,8 +2318,9 @@ void VideoPlayer::setSequence(const QVector<PlaybackEntry> &entries,
     m_lastWindowSyncPlayheadUs = -1;
     m_lastWindowSyncEntry = -1;
     m_timelinePositionUs = clamped;
+    const bool positionClamped = clamped != previousPositionUs;
 
-    if (entryStructurallyChanged) {
+    if (entryStructurallyChanged || positionClamped) {
         const NestedPreview nestedMode =
             nestedSequencePreviewMode(timeline, clamped);
         const bool nestedSequencePreview = nestedMode != NestedPreview::None;
@@ -2326,9 +2339,9 @@ void VideoPlayer::setSequence(const QVector<PlaybackEntry> &entries,
         }
         undotrace::log("setSeq:afterSeek");
     }
-    // Audio-side resume is handled by setAudioSequence (called separately
-    // via MainWindow's audioSequenceChanged wiring) and by the per-tick
-    // Mixer's master clock + decode thread.
+    // Re-anchor audio before retrying any pending playback start.
+    if (positionClamped && m_mixer)
+        m_mixer->seekTo(m_timelinePositionUs);
 
     // Keep the play/pause button enabled states in sync with m_playing.
     // Without this, the button may show the wrong enabled state after we
@@ -2365,7 +2378,7 @@ void VideoPlayer::setSequence(const QVector<PlaybackEntry> &entries,
     // automation); the QSettings key is the user-facing toggle.
     const bool autoplayPref = QSettings("VSimpleEditor", "Preferences")
         .value("autoPlayOnFirstSequence", false).toBool();
-    if (!kAutoplayDisabled && autoplayPref
+    if (!wasPendingPlay && !kAutoplayDisabled && autoplayPref
         && seqWasEmpty && !entries.isEmpty() && !m_playing) {
         // NIT-1 (architect Iteration 10): re-check guard inside the lambda
         // because the user could delete the just-dropped clip before the
@@ -2376,36 +2389,35 @@ void VideoPlayer::setSequence(const QVector<PlaybackEntry> &entries,
         });
     }
     undotrace::log("setSeq:exit");
+    queuePlayStartRetry();
 }
 
 void VideoPlayer::setAudioSequence(const QVector<PlaybackEntry> &entries,
                                    const QVector<bool> &reversedFlags)
 {
+    const bool wasPendingPlay = hasPendingPlayStart();
+    invalidatePlayStart();
     qInfo() << "VideoPlayer::setAudioSequence count=" << entries.size();
     const bool hadEntries = m_audioSequenceHadEntries;
     m_audioSequenceHadEntries = !entries.isEmpty();
     if (m_stats)
         m_stats->invalidateAudio();
     if (!m_mixer) return;
+    m_retryPlayStart = wasPendingPlay;
     m_mixer->setSequence(entries, reversedFlags);
     if (entries.isEmpty()) {
         m_mixer->stop();
-        return;
-    }
-    // Don't seek on every re-emit: AudioMixer::setSequence already flushes
-    // rings + sets seekPending for any entry whose timeline range moved,
-    // and an unconditional seek here would close+reopen the QAudioSink on
-    // every volume slider drag or mute toggle (audible click). Only seek
-    // when transitioning empty->non-empty so the mixer lands on the
-    // current playhead the first time it gets a schedule.
-    if (!hadEntries) {
-        m_mixer->seekTo(m_timelinePositionUs);
-    }
-    if (m_playing && m_playbackSpeed >= 0.0) {
-        m_mixer->play();
     } else {
-        m_mixer->pause();
+        // AudioMixer::setSequence handles moved timeline ranges. Seek only
+        // when the first schedule needs to land on the current playhead.
+        if (!hadEntries)
+            m_mixer->seekTo(m_timelinePositionUs);
+        if (m_playing && m_playbackSpeed >= 0.0)
+            m_mixer->play();
+        else
+            m_mixer->pause();
     }
+    queuePlayStartRetry();
 }
 
 void VideoPlayer::setMuted(bool muted)
@@ -2682,8 +2694,12 @@ bool VideoPlayer::displayNestedSequenceFrameAt(const Timeline *timeline,
 
 void VideoPlayer::applySequenceSliderRange()
 {
+    if (!m_seekBar)
+        return;
     const int64_t sliderMaxMs = qMin<int64_t>(m_sequenceDurationUs / 1000,
                                               std::numeric_limits<int>::max());
+    // The sequence reconciles the playhead explicitly after a range clamp.
+    const QSignalBlocker seekBarBlocker(m_seekBar);
     m_seekBar->setRange(0, static_cast<int>(sliderMaxMs));
 }
 
@@ -2695,6 +2711,7 @@ int VideoPlayer::sliderTimelinePosition(int64_t timelineUs) const
 
 bool VideoPlayer::seekToTimelineUs(int64_t timelineUs, bool precise, bool continuousBoundary)
 {
+    invalidatePlayStart();
     if (m_sequence.isEmpty()) return false;
     timelineUs = qBound<int64_t>(0, timelineUs, m_sequenceDurationUs);
     int idx = findActiveEntryAt(timelineUs);
@@ -3250,6 +3267,11 @@ void VideoPlayer::setProjectOutputSize(const QSize &size)
 
 void VideoPlayer::play()
 {
+    startPlayback(/*bypassDebounce=*/false);
+}
+
+void VideoPlayer::startPlayback(bool bypassDebounce)
+{
     qInfo() << "VideoPlayer::play() entry m_playing=" << m_playing
             << "speed=" << m_playbackSpeed
             << "tlPos=" << m_timelinePositionUs
@@ -3261,7 +3283,7 @@ void VideoPlayer::play()
         return;
     }
 
-    if (m_playing)
+    if (m_playing || hasPendingPlayStart())
         return;
 
     // ADAPTIVE-1: 新しい再生セッションはフル品質から開始する。前回の再生で
@@ -3286,14 +3308,22 @@ void VideoPlayer::play()
     // floor) through.
     static const bool kPlayDebounceDisabled =
         qEnvironmentVariableIntValue("VEDITOR_PLAY_DEBOUNCE_DISABLE") != 0;
-    if (!kPlayDebounceDisabled
+    if (!bypassDebounce && !kPlayDebounceDisabled
         && m_lastPlayCallTimer.isValid()
         && m_lastPlayCallTimer.elapsed() < 200) {
         qInfo() << "VideoPlayer::play() debounced — within 200 ms of last call (elapsed="
                 << m_lastPlayCallTimer.elapsed() << "ms)";
         return;
     }
-    m_lastPlayCallTimer.restart();
+    if (!bypassDebounce)
+        m_lastPlayCallTimer.restart();
+
+    // A deferred seek invalidates outstanding starts. Commit it before
+    // anchoring the playhead and issuing this start's preroll generation.
+    if ((m_seekTimer && m_seekTimer->isActive()) || m_pendingSeekMs >= 0) {
+        if (m_seekTimer) m_seekTimer->stop();
+        performPendingSeek();
+    }
     resetPerfSession();
 
     // Phase 1e Win #14 — Fix L: re-anchor m_activeEntry against the current
@@ -3364,22 +3394,69 @@ void VideoPlayer::play()
         }
     }
 
+    const auto generation = ++m_startGeneration;
+    if (m_mixer && m_audioSequenceHadEntries && m_playbackSpeed > 0.0 && !m_muted) {
+        const auto cursor = m_timelinePositionUs;
+        m_mixer->prerollBounded([self = QPointer<VideoPlayer>(this), generation, cursor]
+                                (AudioMixer::PrerollResult) {
+            if (self && self->m_timelinePositionUs == cursor)
+                self->finishPlayStart(generation);
+        });
+        return;
+    }
+    finishPlayStart(generation);
+}
+
+bool VideoPlayer::hasPendingPlayStart() const
+{
+    return !m_playing && (m_retryPlayStart
+        || (m_mixer && m_mixer->prerollPending()));
+}
+
+void VideoPlayer::invalidatePlayStart()
+{
+    ++m_startGeneration;
+    m_retryPlayStart = false;
+    if (m_mixer) m_mixer->cancelPreroll();
+}
+
+void VideoPlayer::queuePlayStartRetry()
+{
+    if (!m_retryPlayStart)
+        return;
+    // Timeline can deliver both schedules and the audio ramp settings in
+    // one update. Start preroll once those synchronous changes have landed.
+    QTimer::singleShot(0, this, [this, generation = m_startGeneration] {
+        if (generation != m_startGeneration || !m_retryPlayStart)
+            return;
+        m_retryPlayStart = false;
+        if (!m_playing && sequenceActive())
+            startPlayback(/*bypassDebounce=*/true);
+    });
+}
+
+void VideoPlayer::finishPlayStart(uint64_t generation)
+{
+    if (generation != m_startGeneration || m_playing) return;
+    QPointer<VideoPlayer> alive(this);
+    if (m_mixer && m_audioSequenceHadEntries && m_playbackSpeed > 0.0)
+        m_mixer->play();
+    if (!alive || generation != m_startGeneration || m_playing) return;
     m_avSync.resetGuard(playback::PlaybackDeadlineScheduler::nowNs());
     m_playing = true;
     updatePlayButton();
     emit stateChanged(true);
-    restartPlaybackDeadline();
-
-    // Kick the AudioMixer into play. If the audio schedule is empty the
-    // mixer already stopped itself; otherwise this resumes from the
-    // current master-clock position. Reverse playback mutes audio in
-    // setPlaybackSpeed.
-    if (m_mixer && m_playbackSpeed >= 0.0)
-        m_mixer->play();
+    // Direct slots can pause, seek, replace the sequence or destroy us.
+    if (alive && generation == m_startGeneration && m_playing)
+        restartPlaybackDeadline();
 }
 
 void VideoPlayer::pause()
 {
+    // Proxy reconfiguration can immediately reissue a cancelled start.
+    if (hasPendingPlayStart())
+        m_lastPlayCallTimer.invalidate();
+    invalidatePlayStart();
     resetPerfSession(); // stop() also comes through pause().
     m_deadline.pause();
     if (m_playbackTimer)
@@ -3770,6 +3847,7 @@ void VideoPlayer::stop()
 
 void VideoPlayer::seek(int positionMs)
 {
+    invalidatePlayStart();
     // In sequence mode positionMs is interpreted as TIMELINE ms (the slider
     // and Timeline both speak timeline coordinates). In legacy single-file
     // mode it's the file-local ms — performPendingSeek picks the right path.
@@ -3789,6 +3867,7 @@ void VideoPlayer::seek(int positionMs)
 
 void VideoPlayer::previewSeek(int positionMs)
 {
+    invalidatePlayStart();
     if (!sequenceActive() && (!m_formatCtx || !m_codecCtx))
         return;
 
@@ -3811,6 +3890,8 @@ void VideoPlayer::setPlaybackSpeed(double speed)
     const double absSpeed = qBound(0.25, std::abs(speed), 16.0);
     const double newSpeed = speed < 0.0 ? -absSpeed : absSpeed;
     const bool changed = newSpeed != prevSpeed;
+    if (changed && newSpeed < 0.0)
+        invalidatePlayStart();
     if (std::abs(prevSpeed - 1.0) >= 1e-6 && std::abs(newSpeed - 1.0) < 1e-6)
         m_avSync.resetGuard(playback::PlaybackDeadlineScheduler::nowNs());
     m_playbackSpeed = newSpeed;
@@ -3836,9 +3917,11 @@ void VideoPlayer::setPlaybackSpeed(double speed)
             // the pre-reverse position.
             if (prevSpeed < 0.0) {
                 m_mixer->seekTo(m_timelinePositionUs);
-            } else if (prevSpeed > 0.0 && std::abs(prevSpeed - 1.0) >= 1e-6
+            } else if (!hasPendingPlayStart()
+                       && prevSpeed > 0.0 && std::abs(prevSpeed - 1.0) >= 1e-6
                        && std::abs(m_playbackSpeed - 1.0) < 1e-6) {
-                // Audio stays at 1.0x, so re-anchor it when video returns to 1.0x.
+                // Audio stays at 1.0x. Re-anchor on return to 1.0x once
+                // preroll no longer owns the start cursor.
                 m_mixer->seekTo(sequenceActive() ? m_timelinePositionUs : m_currentPositionUs,
                                 AudioMixer::SeekKind::Committed);
             }
@@ -3852,8 +3935,9 @@ void VideoPlayer::setPlaybackSpeed(double speed)
 void VideoPlayer::speedUp()
 {
     if (!m_playing) {
+        const bool wasPending = hasPendingPlayStart();
         setPlaybackSpeed(1.0);
-        play();
+        startPlayback(/*bypassDebounce=*/wasPending);
         return;
     }
 
@@ -3866,8 +3950,9 @@ void VideoPlayer::speedUp()
 void VideoPlayer::speedDown()
 {
     if (!m_playing) {
+        const bool wasPending = hasPendingPlayStart();
         setPlaybackSpeed(-1.0);
-        play();
+        startPlayback(/*bypassDebounce=*/wasPending);
         return;
     }
 
@@ -3879,7 +3964,7 @@ void VideoPlayer::speedDown()
 
 void VideoPlayer::togglePlay()
 {
-    if (m_playing) {
+    if (m_playing || hasPendingPlayStart()) {
         pause();
     } else {
         setPlaybackSpeed(1.0);
@@ -5592,8 +5677,11 @@ void VideoPlayer::resetDecoder()
         m_lastV1RawFrame = QImage();
 
     updatePlayButton();
-    if (!m_suppressUiUpdates)
+    if (!m_suppressUiUpdates && m_seekBar) {
+        // A decoder reset can be part of a pending play start's file switch.
+        const QSignalBlocker seekBarBlocker(m_seekBar);
         m_seekBar->setRange(0, 0);
+    }
     if (m_glPreview)
         m_glPreview->setDisplayAspectRatio(0.0);
     updatePositionUi();
@@ -5790,6 +5878,7 @@ void VideoPlayer::performPendingSeek()
 {
     if (m_seekInProgress || m_pendingSeekMs < 0)
         return;
+    invalidatePlayStart();
 
     const bool seqMode = sequenceActive();
     if (!seqMode && (!m_formatCtx || !m_codecCtx)) {
@@ -5934,6 +6023,10 @@ void VideoPlayer::updatePositionUi(double previousPeriodNs, double incomingPtsDe
 bool VideoPlayer::seekInternal(int64_t positionUs, bool displayFrame, bool precise,
                                bool decodeWithoutDisplay, SeekDisplayMode mode)
 {
+    // Sequence reconciliation also seeks the decoder. The old preroll
+    // is already cancelled and the replacement start still needs this seek.
+    if (!m_retryPlayStart)
+        invalidatePlayStart();
     const PerfStage prevStage = m_perfTick.stage;
     changePerfStage(PerfStage::Decode);
     const auto restorePerfStage = qScopeGuard([this, prevStage] { changePerfStage(prevStage); });

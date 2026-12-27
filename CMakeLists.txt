@@ -385,6 +385,8 @@ add_executable(${PROJECT_NAME} ${APP_EXECUTABLE_TYPE}
     src/selftests/audio_audible_clock_selftest.cpp
     src/selftests/playback_deadline_selftest.cpp
     src/selftests/playback_stats_selftest.cpp
+    src/selftests/audio_preroll_policy_selftest.cpp
+    src/selftests/audio_preroll_selftest.cpp
     src/selftests/playback_perf_policy_selftest.cpp
     src/selftests/playback_perf_preview_selftest.cpp
     src/selftests/playback_perf_hud_selftest.cpp
@@ -682,6 +684,7 @@ add_executable(${PROJECT_NAME} ${APP_EXECUTABLE_TYPE}
     src/playback/AudibleClockTracker.cpp
     src/playback/PlaybackDeadlineScheduler.h
     src/playback/PlaybackDeadlineScheduler.cpp
+    src/playback/AudioPrerollPolicy.h
     src/playback/PlaybackPerfPolicy.h
     src/playback/PlaybackSwsBuffer.h
     src/playback/PlaybackStatsTracker.h

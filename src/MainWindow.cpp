@@ -16016,7 +16016,7 @@ void MainWindow::openProxySettings()
             ? QStringLiteral("Proxy mode ON (low-res playback)")
             : QStringLiteral("Proxy mode OFF (original quality)"));
         if (m_timeline && m_player) {
-            const bool wasPlaying = m_player->isPlaying();
+            const bool wasPlaying = m_player->isPlaying() || m_player->hasPendingPlayStart();
             const int64_t posUs = m_player->timelinePositionUs();
             if (wasPlaying)
                 m_player->pause();
@@ -16044,7 +16044,7 @@ void MainWindow::toggleProxyMode()
     // file-local position to 0 and the decoder bootstraps from there —
     // the explicit seek after refresh forces the new decoder to land on
     // the same timeline position the user was watching.
-    const bool wasPlaying = m_player->isPlaying();
+    const bool wasPlaying = m_player->isPlaying() || m_player->hasPendingPlayStart();
     const int64_t posUs = m_player->timelinePositionUs();
     if (wasPlaying)
         m_player->pause();
@@ -16163,7 +16163,7 @@ void MainWindow::generateProxies()
         // file swap inside setSequence resets the decoder's file-local
         // position to 0, so we have to push the timeline position back
         // ourselves once the new entries are in place.
-        const bool wasPlaying = m_player->isPlaying();
+        const bool wasPlaying = m_player->isPlaying() || m_player->hasPendingPlayStart();
         const int64_t posUs = m_player->timelinePositionUs();
         if (wasPlaying)
             m_player->pause();

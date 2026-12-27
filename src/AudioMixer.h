@@ -15,6 +15,8 @@
 #include "SpeedRampData.h"
 #include <array>
 #include <atomic>
+#include <functional>
+#include "playback/AudioPrerollPolicy.h"
 #include <cstdint>
 
 #include "PlaybackTypes.h"
@@ -160,6 +162,12 @@ public:
     int64_t audibleClockUs() const;
 
     // Transport
+    using PrerollResult = playback::preroll::Result;
+    // GUI thread. Completion runs inline or, for outstanding I/O, queued.
+    void prerollBounded(std::function<void(PrerollResult)> completion,
+                        int maxPasses = 6, int budgetMs = 20);
+    void cancelPreroll();
+    bool prerollPending() const { return m_pendingStart.load() != 0; }
     void play();
     void pause();
     void stop();
@@ -442,7 +450,22 @@ public:
     };
 private:
 
-    bool ensureSinkLocked();              // m_controlMutex must be held
+    friend int runAudioPrerollSelftest();
+    bool ensureSink(); // GUI only, outside m_controlMutex
+    double routeGainLocked(int track) const;
+    playback::preroll::Window prerollWindowLocked(QSet<AudioDecoderEntry *> *targets) const;
+    PrerollResult runPreroll(playback::preroll::Request request);
+    void finishPreroll(playback::preroll::Request request, PrerollResult result);
+    uint64_t m_startSerial = 0;
+    std::atomic<uint64_t> m_pendingStart{0};
+    std::function<void(PrerollResult)> m_onPreroll;
+    uint64_t m_callbackEpoch = 0; // guarded by m_controlMutex
+    std::function<void(QIODevice *, bool reset)> m_mockPull;
+    std::function<void()> m_afterQueueObservationForTest;
+    QAudio::State m_mockState = QAudio::StoppedState;
+    std::atomic<bool> m_manualRefillForTest{false};
+    int m_passDelayForTest = 0;
+    bool refillRingsLocked(const QSet<AudioDecoderEntry *> *targets);
     void recomputeEffectiveGainsLocked(); // m_controlMutex must be held
     void releaseAllEntriesLocked();       // m_controlMutex must be held
     bool openEntry(AudioDecoderEntry *e);

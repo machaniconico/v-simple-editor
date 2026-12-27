@@ -15,6 +15,8 @@
 #include <type_traits>
 #include <QStringList>
 #include <QWaitCondition>
+#include <QDeadlineTimer>
+#include <QPointer>
 #include <QMediaDevices>
 #include <QAudioDevice>
 #include <cstring>
@@ -86,6 +88,8 @@ struct AudioDecoderEntry {
     // only reindexes — source pointer is unchanged).
     double atempoSrcFrameCarry = 0.0;
     bool eof = false;
+    bool ptsKnown = false;
+    bool refillFailed = false;
     bool seekPending = true;         // first-time seek to entry's start when approached
     // US-FIX-7 (seek 砂嵐, R3 — two-flag design):
     //
@@ -679,10 +683,67 @@ public:
         QMutexLocker lock(&m_wakeMutex);
         m_wakeCond.wakeOne();
     }
+    using Request = playback::preroll::Request;
+    using Result = playback::preroll::Result;
+
+    void submit(Request request, bool waitForPass)
+    {
+        QMutexLocker lock(&m_wakeMutex);
+        m_request = request;
+        m_workPending.store(true);
+        m_wakeCond.wakeAll();
+        QDeadlineTimer deadline(Qt::PreciseTimer);
+        deadline.setPreciseRemainingTime(0, request.remaining(
+            playback::PlaybackDeadlineScheduler::nowNs()), Qt::PreciseTimer);
+        while (waitForPass && m_completed != request.id && m_mixer->m_pendingStart == request.id) {
+            if (!m_finished.wait(&m_wakeMutex, deadline)) break;
+        }
+        // The same mutex serializes the timeout with publication. Exactly
+        // one side owns delivery, even if the pass ends at the deadline.
+        if (!request.canStart(m_mixer->m_pendingStart, m_completed == request.id)) {
+            m_deferred = request.id;
+            return;
+        }
+        const auto result = m_result;
+        lock.unlock();
+        m_mixer->finishPreroll(request, result);
+    }
+
+    void cancel()
+    {
+        QMutexLocker lock(&m_wakeMutex);
+        m_request.reset();
+        m_finished.wakeAll();
+        m_wakeCond.wakeAll();
+    }
+
 protected:
     void run() override {
         while (!m_stopRequested.load(std::memory_order_acquire)) {
-            const bool didWork = m_mixer->refillRings();
+            std::optional<Request> request;
+            {
+                QMutexLocker lock(&m_wakeMutex);
+                request = std::exchange(m_request, std::nullopt);
+            }
+            if (request) {
+                const auto result = m_mixer->runPreroll(*request);
+                bool deferred;
+                {
+                    QMutexLocker lock(&m_wakeMutex);
+                    m_completed = request->id;
+                    m_result = result;
+                    deferred = m_deferred == request->id;
+                }
+                m_finished.wakeAll();
+                if (deferred) {
+                    QMetaObject::invokeMethod(m_mixer, [m = m_mixer, r = *request, result] {
+                        m->finishPreroll(r, result);
+                    }, Qt::QueuedConnection);
+                }
+                continue;
+            }
+            const bool didWork = !m_mixer->prerollPending()
+                && !m_mixer->m_manualRefillForTest.load() && m_mixer->refillRings();
             QMutexLocker lock(&m_wakeMutex);
             if (m_stopRequested.load(std::memory_order_acquire)) break;
             // Skip the wait when wake() set the flag during the
@@ -695,7 +756,10 @@ protected:
 private:
     AudioMixer *m_mixer;
     QMutex m_wakeMutex;
-    QWaitCondition m_wakeCond;
+    QWaitCondition m_wakeCond, m_finished;
+    std::optional<Request> m_request;
+    uint64_t m_completed = 0, m_deferred = 0;
+    Result m_result = Result::Cancelled;
     std::atomic<bool> m_stopRequested{false};
     std::atomic<bool> m_workPending{false};
 };
@@ -718,6 +782,15 @@ bool trackAudible(const QVector<AudioMixer::TrackState> &tracks, int trackIdx)
 // before summation. The master clock advances by the full requested
 // length so silence in gaps and decode catch-up don't stall the clock.
 // =====================================================================
+double AudioMixer::routeGainLocked(int track) const
+{
+    if (track < 0) return 1.0;
+    const auto route = m_busRouting.resolveTrackRouteGains(track);
+    if (track >= m_trackStates.size()) return route.post + route.pre;
+    return trackAudible(m_trackStates, track)
+        ? m_trackStates[track].gain * route.post + route.pre : 0.0;
+}
+
 qint64 MixerIODevice::readData(char *data, qint64 maxlen) {
     using Output = playback::AudibleClockTracker::Output;
     static_assert(AudioMixer::kBytesPerFrame == 4 && AudioMixer::kSampleRateHz == 48000);
@@ -728,6 +801,22 @@ qint64 MixerIODevice::readData(char *data, qint64 maxlen) {
 
     if (m_mixer->m_resettingSink || !m_mixer->m_playing.load(std::memory_order_acquire)) {
         m_mixer->m_consecutiveStallCallbacks.store(0, std::memory_order_release);
+        return maxlen;
+    }
+
+    // Single reader, unbuffered. stop() drains callbacks before sink
+    // destruction. Observe the backend outside the mixer lock, then validate
+    // before consuming any PCM. Even pause + resume changes the epoch.
+    auto *sink = m_mixer->m_sink;
+    const auto epoch = m_mixer->m_callbackEpoch;
+    lock.unlock();
+    const auto capacity = sink ? sink->bufferSize() : 0;
+    const auto available = sink ? sink->bytesFree() : 0;
+    const bool healthy = sink && sink->error() == QAudio::NoError;
+    if (m_mixer->m_afterQueueObservationForTest) m_mixer->m_afterQueueObservationForTest();
+    lock.relock();
+    if (sink != m_mixer->m_sink || epoch != m_mixer->m_callbackEpoch
+        || m_mixer->m_resettingSink || !m_mixer->isPlaying()) {
         return maxlen;
     }
 
@@ -954,18 +1043,8 @@ qint64 MixerIODevice::readData(char *data, qint64 maxlen) {
         // O(bus-count + send-count) accumulation under m_controlMutex (held
         // for the whole readData fragment), so the GUI-thread setBusRouting
         // swap is race-free against this read.
-        double trackFactor = 1.0;
-        if (trackIdx >= 0) {
-            const audiobus::RouteGains route =
-                m_mixer->m_busRouting.resolveTrackRouteGains(trackIdx);
-            trackFactor = route.post + route.pre; // no track state: fader 1
-            if (trackIdx < m_mixer->m_trackStates.size()) {
-                trackFactor = trackAudible(m_mixer->m_trackStates, trackIdx)
-                    ? m_mixer->m_trackStates[trackIdx].gain * route.post + route.pre
-                    : 0.0;
-            }
-            gain *= trackFactor;
-        }
+        const double trackFactor = m_mixer->routeGainLocked(trackIdx);
+        gain *= trackFactor;
 
         // Presence follows the route and clip, independent of momentary
         // envelope/fade values and sample amplitude. Require a full block
@@ -1474,10 +1553,38 @@ qint64 MixerIODevice::readData(char *data, qint64 maxlen) {
         }
     }
 
+    // Freeze the cursor while we're waiting on the decoder. If we always
+    // advance, the very next callback's late-drop discards the samples the
+    // decoder is about to produce — they arrive timestamped at the freeze
+    // point but the cursor is now ahead. Result: permanent silence at every
+    // cold start / seek. Bound the freeze with kMaxStallCallbacks so a truly
+    // broken decoder (avformat error, file unavailable) doesn't deadlock the
+    // video pacer indefinitely.
+    constexpr int kMaxStallCallbacks = 50; // ~50 callbacks * ~21 ms = ~1 s
+    const bool stalled = entryActiveButStalled && !anyMixed;
+    bool freeze = false;
+    if (stalled) {
+        const int stalls = m_mixer->m_consecutiveStallCallbacks.fetch_add(1,
+                               std::memory_order_acq_rel) + 1;
+        // Wake the decode thread out of its idle 50 ms wait so it gets a
+        // chance to refill before this stall budget runs out.
+        if (m_mixer->m_decodeRunner) m_mixer->m_decodeRunner->wake();
+        freeze = stalls < kMaxStallCallbacks;
+    } else {
+        m_mixer->m_consecutiveStallCallbacks.store(0, std::memory_order_release);
+    }
+
+    auto &clock = m_mixer->m_audibleClock;
+    const bool mapped = mappedOutput && !stalled && healthy;
+    const auto output = freeze ? Output::Stalled : (mapped ? Output::Mapped : Output::Silence);
+    clock.pull(capacity, available, maxlen, playback::PlaybackDeadlineScheduler::nowNs(), output);
+    if (!freeze)
+        m_mixer->m_writeCursorUs.store(clock.writeUs(), std::memory_order_release);
+
     // tapEpilogue (US-1116): the one tap write of a non-paused callback. The
     // sink block is final here for both the decoder-stall return (zeroed) and
-    // the normal path, which only differ below in moving the clock; a paused
-    // callback returned above and writes 0 tap frames. A track source hands its own
+    // the normal path. A paused callback returned above and writes 0 tap
+    // frames. A track source hands its own
     // sum instead of the master block. No copy without subscribers; never
     // blocks this thread.
     {
@@ -1493,41 +1600,7 @@ qint64 MixerIODevice::readData(char *data, qint64 maxlen) {
         m_mixer->writeMasterTap(tapBlock, tapBlockFrames);
     }
 
-    // Freeze the cursor while we're waiting on the decoder. If we always
-    // advance, the very next callback's late-drop discards the samples the
-    // decoder is about to produce — they arrive timestamped at the freeze
-    // point but the cursor is now ahead. Result: permanent silence at every
-    // cold start / seek. Bound the freeze with kMaxStallCallbacks so a truly
-    // broken decoder (avformat error, file unavailable) doesn't deadlock the
-    // video pacer indefinitely.
-    constexpr int kMaxStallCallbacks = 50; // ~50 callbacks * ~21 ms = ~1 s
-    const bool stalled = entryActiveButStalled && !anyMixed;
-    if (stalled) {
-        const int stalls = m_mixer->m_consecutiveStallCallbacks.fetch_add(1,
-                               std::memory_order_acq_rel) + 1;
-        // Wake the decode thread out of its idle 50 ms wait so it gets a
-        // chance to refill before this stall budget runs out.
-        if (m_mixer->m_decodeRunner) m_mixer->m_decodeRunner->wake();
-        if (stalls < kMaxStallCallbacks) {
-            m_mixer->m_audibleClock.pull(0, 0, maxlen,
-                playback::PlaybackDeadlineScheduler::nowNs(), Output::Stalled);
-            return maxlen;
-        }
-        // Fall through and advance the cursor so video can keep moving.
-    } else {
-        m_mixer->m_consecutiveStallCallbacks.store(0, std::memory_order_release);
-    }
-
-    // readData has not yet returned this block to the sink. Unbuffered
-    // QIODevice reads avoid a second, invisible Qt read-ahead queue.
-    auto *sink = m_mixer->m_sink;
-    const auto capacity = sink ? sink->bufferSize() : 0;
-    const auto available = sink ? sink->bytesFree() : 0;
-    auto &clock = m_mixer->m_audibleClock;
-    const bool mapped = mappedOutput && !stalled && sink && sink->error() == QAudio::NoError;
-    clock.pull(capacity, available, maxlen, playback::PlaybackDeadlineScheduler::nowNs(),
-               mapped ? Output::Mapped : Output::Silence);
-    m_mixer->m_writeCursorUs.store(clock.writeUs(), std::memory_order_release);
+    if (freeze) return maxlen;
 
     // Throttled level-meter emission (<=30 Hz). Snapshot+reset accumulators
     // under m_controlMutex, then emit queued (unlocked) to the GUI thread.
@@ -1601,25 +1674,20 @@ AudioMixer::AudioMixer(QObject *parent) : QObject(parent) {
 }
 
 AudioMixer::~AudioMixer() {
-    // Stop the decode thread first so it can't queue more refills.
+    cancelPreroll();
+    m_playing.store(false, std::memory_order_release);
+    if (m_sink) m_sink->stop();
+    // Callbacks can wake the runner, so join it only after stop drains them.
     if (m_decodeRunner) {
         m_decodeRunner->requestStop();
         m_decodeRunner->wait();   // bounded by stop flag — refillRings exits at the top of its loop
         delete m_decodeRunner;
         m_decodeRunner = nullptr;
     }
-    // Mark not playing and stop the audio sink BEFORE locking. QAudioSink
-    // delivers readData callbacks on its own worker thread; if we hold the
-    // mutex during stop(), an in-flight callback that's already parked on
-    // the mutex will resume against a half-destroyed object after we
-    // release the lock. Stopping the sink first lets that callback finish
-    // (it sees m_playing=false and returns silence) so the lock contention
-    // is gone by the time we tear m_io / m_sink / m_entries down.
-    m_playing.store(false, std::memory_order_release);
-    if (m_sink) m_sink->stop();
-
-    QMutexLocker lock(&m_controlMutex);
-    releaseAllEntriesLocked();
+    {
+        QMutexLocker lock(&m_controlMutex);
+        releaseAllEntriesLocked();
+    }
     if (m_io) {
         m_io->close();
         delete m_io;
@@ -1633,6 +1701,7 @@ AudioMixer::~AudioMixer() {
 
 void AudioMixer::setSequence(const QVector<PlaybackEntry> &entries,
                              const QVector<bool> &reversedFlags) {
+    cancelPreroll();
     qInfo() << "AudioMixer::setSequence in=" << entries.size()
             << "existing=" << m_entries.size();
     QStringList pendingErrors;
@@ -1798,11 +1867,11 @@ void AudioMixer::setSequence(const QVector<PlaybackEntry> &entries,
             m_trackLevelAccum.resize(maxTrack + 1);
 
         recomputeEffectiveGainsLocked();
-        ensureSinkLocked();
+        ++m_callbackEpoch;
         qInfo() << "AudioMixer::setSequence reconciled entries=" << m_entries.size()
-                << "trackStates=" << m_trackStates.size()
-                << "sink=" << (m_sink ? m_sink->state() : QAudio::StoppedState);
+                << "trackStates=" << m_trackStates.size();
     }
+    ensureSink();
     // Emit AFTER releasing the mutex so any future re-entrant slot (e.g. a
     // listener that calls back into setSequence) does not deadlock.
     for (const auto &msg : qAsConst(pendingErrors))
@@ -1819,6 +1888,7 @@ void AudioMixer::setSequence(const QVector<PlaybackEntry> &entries,
 // path → bit-exact unchanged when atempo is off OR all ramps are identity).
 void AudioMixer::setSpeedRamps(const QVector<speedramp::SpeedRamp> &ramps)
 {
+    cancelPreroll();
     int hashedCount = 0;
     int rearmed = 0;
     int rearmedRemoved = 0;
@@ -2007,6 +2077,7 @@ void AudioMixer::setSpeedRamps(const QVector<speedramp::SpeedRamp> &ramps)
 
 void AudioMixer::setAtempoFlags(const QVector<bool> &flags)
 {
+    cancelPreroll();
     int enabledCount = 0;
     int rearmed = 0;
     {
@@ -2057,6 +2128,7 @@ QVector<bool> AudioMixer::atempoFlagsForTest() const
 }
 
 void AudioMixer::seekTo(int64_t timelineUs, SeekKind kind) {
+    cancelPreroll();
     qInfo() << "AudioMixer::seekTo us=" << timelineUs
             << "playing=" << m_playing.load(std::memory_order_acquire);
     // US-VFF-002: Defensive clamp against out-of-bounds timelineUs.
@@ -2084,17 +2156,18 @@ void AudioMixer::seekTo(int64_t timelineUs, SeekKind kind) {
     QAudioSink *sinkSnap = nullptr;
     MixerIODevice *ioSnap = nullptr;
     bool restartAfterReset = false;
+    const bool active = m_playing.load(std::memory_order_acquire) && m_sink
+        && m_sink->state() == QAudio::ActiveState && m_sink->error() == QAudio::NoError;
     {
         QMutexLocker lock(&m_controlMutex);
         static const bool disableScrub =
             qEnvironmentVariableIntValue("VEDITOR_SEEK_SCRUB_DEDUP_DISABLE") != 0;
-        const bool active = m_playing.load(std::memory_order_acquire) && m_sink
-            && m_sink->state() == QAudio::ActiveState && m_sink->error() == QAudio::NoError;
         const bool rapid = !disableScrub && m_lastSeekToCallTimer.isValid()
             && m_lastSeekToCallTimer.elapsed() < 50;
         using Action = playback::AudibleClockTracker::Action;
         const auto action = m_audibleClock.seek(timelineUs, kind, active, rapid);
         if (action == Action::Preserve) return;
+        ++m_callbackEpoch;
 
         // Fix K shares the decoder reset but retains the old sink prefix.
         // A committed seek always flushes, even within the scrub window.
@@ -2105,7 +2178,7 @@ void AudioMixer::seekTo(int64_t timelineUs, SeekKind kind) {
             restartAfterReset = ioSnap && m_playing.load(std::memory_order_acquire);
             // An old in-flight callback must not advance the new generation
             // while reset() runs outside the control mutex.
-            m_resettingSink = sinkSnap != nullptr;
+            m_resettingSink = sinkSnap || m_mockPull;
         }
         m_writeCursorUs.store(timelineUs, std::memory_order_release);
         m_consecutiveStallCallbacks.store(0, std::memory_order_release);
@@ -2127,9 +2200,14 @@ void AudioMixer::seekTo(int64_t timelineUs, SeekKind kind) {
             e->postSeekFullDrop = false;
         }
     }
-    if (sinkSnap) {
+    if (sinkSnap || (m_mockPull && ioSnap)) {
         // Drop OS-buffered samples so post-seek audio starts cleanly.
-        sinkSnap->reset();
+        if (m_mockPull) {
+            m_mockState = QAudio::StoppedState;
+            m_mockPull(ioSnap, true);
+        } else {
+            sinkSnap->reset();
+        }
         // US-FIX-3: zero per-track DSP feedback/history on full-restart
         // seek. Deduplicated seeks keep the sink streaming, so
         // they MUST NOT touch DSP state — clearing comb buffers mid-
@@ -2197,21 +2275,118 @@ void AudioMixer::seekTo(int64_t timelineUs, SeekKind kind) {
             }
         }
         if (restartAfterReset && ioSnap) {
-            sinkSnap->start(ioSnap);
+            if (m_mockPull) {
+                m_mockState = QAudio::ActiveState;
+                m_mockPull(ioSnap, false);
+            } else {
+                sinkSnap->start(ioSnap);
+            }
         }
     }
     if (m_decodeRunner) m_decodeRunner->wake();
 }
 
+namespace pr = playback::preroll;
+using playback::PlaybackDeadlineScheduler;
+
+pr::Window AudioMixer::prerollWindowLocked(QSet<AudioDecoderEntry *> *targets) const
+{
+    pr::Window window;
+    const auto cursor = masterClockUs();
+    for (auto *e : m_entries) {
+        if (!e) continue;
+        const auto &clip = e->entry;
+        const auto start = int64_t(clip.timelineStart * 1e6);
+        const auto end = int64_t(clip.timelineEnd * 1e6);
+        if (end <= cursor || (start > cursor && uint64_t(start) - uint64_t(cursor) >= pr::windowUs))
+            continue;
+        const bool audible = playback::AudibleClockTracker::hasOutput(
+            clip.audioMuted, routeGainLocked(clip.sourceTrack), clip.volume,
+            !clip.volumeEnvelope.isEmpty());
+        const bool supported = !m_resettingSink && !e->reversed && clip.speed == 1.0
+            && !m_speedRampByKey.contains(e->trackKey) && (e->seekPending || !e->refillFailed);
+        if (window.add(cursor, {start, end, e->ringStartTlUs, liveBytes(*e) / kBytesPerFrame,
+                                audible, e->seekPending, e->ptsKnown && !e->needsPtsAnchor,
+                                e->postSeekFullDrop, e->eof, supported}) && targets)
+            targets->insert(e);
+    }
+    return window;
+}
+
+void AudioMixer::prerollBounded(std::function<void(PrerollResult)> completion,
+                                 int maxPasses, int budgetMs)
+{
+    if (!completion || prerollPending()) return;
+    const pr::Request request{++m_startSerial, PlaybackDeadlineScheduler::nowNs(),
+                              maxPasses, int64_t(budgetMs) * 1'000'000};
+    m_onPreroll = std::move(completion);
+    // Reserve the handoff before inspecting PCM. A regular refill checks
+    // this reservation again under the control lock and cannot race play().
+    m_pendingStart.store(request.id);
+    if (!m_decodeRunner || isPlaying()) {
+        finishPreroll(request, PrerollResult::NotNeeded);
+        return;
+    }
+    // If speculative I/O already owns the lock, even a gap or a warm
+    // resume cannot be inspected safely here. Return to the event loop
+    // immediately and let that pass hand off the lock.
+    const bool inspected = m_controlMutex.tryLock();
+    if (inspected) {
+        const auto window = maxPasses > 0 && budgetMs > 0
+            ? prerollWindowLocked(nullptr) : pr::Window{};
+        m_controlMutex.unlock();
+        if (auto result = request.decide(m_pendingStart, PlaybackDeadlineScheduler::nowNs(), 0, window)) {
+            finishPreroll(request, *result);
+            return;
+        }
+    }
+    m_decodeRunner->submit(request, inspected);
+}
+
+AudioMixer::PrerollResult AudioMixer::runPreroll(pr::Request request)
+{
+    bool progress = true;
+    for (int done = 0; ; ++done) {
+        QMutexLocker lock(&m_controlMutex);
+        QSet<AudioDecoderEntry *> targets;
+        const auto window = prerollWindowLocked(&targets);
+        const auto now = PlaybackDeadlineScheduler::nowNs();
+        if (auto result = request.decide(m_pendingStart, now, done, window, progress))
+            return *result;
+        progress = refillRingsLocked(&targets);
+    }
+}
+
+void AudioMixer::finishPreroll(pr::Request request, PrerollResult result)
+{
+    if (!request.canStart(m_pendingStart, true) || !m_onPreroll) return;
+    auto completion = std::exchange(m_onPreroll, {});
+    QPointer<AudioMixer> alive(this);
+    if (result != PrerollResult::Cancelled) completion(result);
+    if (alive && m_pendingStart == request.id) {
+        m_pendingStart.store(0);
+        if (m_decodeRunner) m_decodeRunner->wake();
+    }
+}
+
+void AudioMixer::cancelPreroll()
+{
+    if (!m_pendingStart.exchange(0)) return;
+    m_onPreroll = {};
+    if (m_decodeRunner) m_decodeRunner->cancel();
+}
+
 void AudioMixer::play() {
-    qInfo() << "AudioMixer::play entries=" << m_entries.size();
+    ensureSink();
+    const auto preState = m_mockPull ? m_mockState
+        : (m_sink ? m_sink->state() : QAudio::StoppedState);
     QAudioSink *sinkSnap = nullptr;
     QIODevice *ioSnap = nullptr;
     {
         QMutexLocker lock(&m_controlMutex);
+        if (!isPlaying() || preState == QAudio::StoppedState) ++m_callbackEpoch;
         m_playing.store(true, std::memory_order_release);
-        ensureSinkLocked();
-        if (!m_sink || m_sink->state() == QAudio::StoppedState)
+        if (preState == QAudio::StoppedState)
             m_audibleClock.reset(masterClockUs());
         sinkSnap = m_sink;
         ioSnap = m_io;
@@ -2220,24 +2395,27 @@ void AudioMixer::play() {
     // sink can synchronously dispatch into MixerIODevice::readData on
     // its worker thread, which would deadlock if we still held
     // m_controlMutex.
-    if (sinkSnap) {
-        const auto preState = sinkSnap->state();
-        if (preState == QAudio::SuspendedState
-            || preState == QAudio::IdleState) {
-            sinkSnap->resume();
-        } else if (preState == QAudio::StoppedState && ioSnap) {
-            sinkSnap->start(ioSnap);
+    const bool resume = preState == QAudio::SuspendedState || preState == QAudio::IdleState;
+    const bool start = preState == QAudio::StoppedState && ioSnap;
+    if (m_mockPull) {
+        if (start || resume) {
+            m_mockState = QAudio::ActiveState;
+            m_mockPull(ioSnap, false);
         }
+    } else if (sinkSnap) {
+        if (resume) sinkSnap->resume();
+        else if (start) sinkSnap->start(ioSnap);
         qInfo() << "AudioMixer::play sink pre=" << preState
                 << "post=" << sinkSnap->state()
                 << "error=" << sinkSnap->error();
     } else {
-        qWarning() << "AudioMixer::play m_sink is null after ensureSinkLocked!";
+        qWarning() << "AudioMixer::play m_sink is null after ensureSink!";
     }
     if (m_decodeRunner) m_decodeRunner->wake();
 }
 
 void AudioMixer::pause() {
+    cancelPreroll();
     qInfo() << "AudioMixer::pause";
     // suspend()/stop() must be called outside m_controlMutex for the same
     // reason play()/seekTo() do: Qt's QAudioSink synchronously waits for
@@ -2248,21 +2426,25 @@ void AudioMixer::pause() {
         QMutexLocker lock(&m_controlMutex);
         m_playing.store(false, std::memory_order_release);
         m_audibleClock.invalidate(playback::PlaybackDeadlineScheduler::nowNs());
-        if (m_sink && m_sink->state() == QAudio::ActiveState)
-            sinkSnap = m_sink;
+        ++m_callbackEpoch;
+        sinkSnap = m_sink;
     }
-    if (sinkSnap) sinkSnap->suspend();
+    if (m_mockPull) m_mockState = QAudio::SuspendedState;
+    if (sinkSnap && sinkSnap->state() == QAudio::ActiveState) sinkSnap->suspend();
 }
 
 void AudioMixer::stop() {
+    cancelPreroll();
     qInfo() << "AudioMixer::stop";
     QAudioSink *sinkSnap = nullptr;
     {
         QMutexLocker lock(&m_controlMutex);
         m_playing.store(false, std::memory_order_release);
+        ++m_callbackEpoch;
         m_audibleClock.reset(masterClockUs());
         sinkSnap = m_sink;
     }
+    if (m_mockPull) m_mockState = QAudio::StoppedState;
     if (sinkSnap) sinkSnap->stop();
 }
 
@@ -3097,27 +3279,20 @@ int AudioMixer::tapSubscriberCountForTest() const
     return m_tapSubscribers.load(std::memory_order_acquire);
 }
 
-bool AudioMixer::ensureSinkLocked() {
-    // NOTE: callers may hold m_controlMutex. We must not call
-    // m_sink->start() here because Qt's audio sink (especially the
-    // Windows backend) can synchronously dispatch into MixerIODevice::readData
-    // on the audio worker thread, and readData takes m_controlMutex —
-    // so a start() call from inside the lock deadlocks the audio worker
-    // and freezes the GUI thread for the duration of Qt's internal
-    // timeout. Sink construction is fine (no callbacks fire); the actual
-    // start() is hoisted to startSinkUnlocked() called from outside the
-    // mutex.
+bool AudioMixer::ensureSink() {
     if (m_sink && m_io) return true;
     if (!m_io) {
         m_io = new MixerIODevice(this);
         m_io->open(QIODevice::ReadOnly | QIODevice::Unbuffered);
         qInfo() << "AudioMixer: MixerIODevice opened";
     }
+    if (m_mockPull) return true;
     if (!m_sink) {
         // Probe the default audio device + verify format support before
         // constructing the sink. Without this, an unsupported sample
         // rate / channel layout silently produces a sink that's "started"
         // but emits no sound — the regression Phase 2 introduced.
+        QAudioSink *created = nullptr;
         QAudioDevice device = QMediaDevices::defaultAudioOutput();
         if (device.isNull()) {
             qWarning() << "AudioMixer: no default audio output device — sink will be silent";
@@ -3147,43 +3322,40 @@ bool AudioMixer::ensureSinkLocked() {
                     qWarning() << "AudioMixer: preferred format diverges from internal mix — keeping requested format and hoping for the best";
                 }
             }
-            m_sink = new QAudioSink(device, m_format, this);
+            created = new QAudioSink(device, m_format, this);
         }
-        if (!m_sink) {
+        if (!created) {
             // Fallback: construct without explicit device.
-            m_sink = new QAudioSink(m_format, this);
+            created = new QAudioSink(m_format, this);
         }
         // Keep the OS buffer modest so seek latency stays low while leaving
         // enough headroom that decoder hiccups don't underrun.
-        m_sink->setBufferSize(static_cast<qsizetype>(kSampleRateHz) * kBytesPerFrame / 5); // ~200 ms
-        qInfo() << "AudioMixer: QAudioSink created bufferSize=" << m_sink->bufferSize()
-                << "state=" << m_sink->state();
+        created->setBufferSize(static_cast<qsizetype>(kSampleRateHz) * kBytesPerFrame / 5); // ~200 ms
+        qInfo() << "AudioMixer: QAudioSink created bufferSize=" << created->bufferSize()
+                << "state=" << created->state();
 
-        // Surface state transitions and errors so silent sink failures
-        // become visible in the log. QueuedConnection prevents the lambda
-        // from running on the audio worker thread between ~AudioMixer's
-        // m_sink->stop() (called before the lock) and m_sink = nullptr
-        // (called inside the lock); without it, a state-change racing
-        // shutdown would dereference a half-destroyed AudioMixer.
+        {
+            QMutexLocker lock(&m_controlMutex);
+            m_sink = created;
+        }
+
+        // Serialize backend state notifications with GUI lifecycle changes.
         QObject::connect(m_sink, &QAudioSink::stateChanged, this,
             [this](QAudio::State s) {
                 // Ignore queued transitions from a reset already followed by start.
                 if (m_sink && s == m_sink->state() && m_playing.load()) {
+                    const bool failed = m_sink->error() != QAudio::NoError;
                     QMutexLocker lock(&m_controlMutex);
-                    if (s == QAudio::StoppedState || m_sink->error() != QAudio::NoError)
+                    if (s == QAudio::StoppedState || failed) {
+                        ++m_callbackEpoch;
                         m_audibleClock.reset(masterClockUs());
-                    else if (s == QAudio::IdleState || s == QAudio::SuspendedState)
+                    } else if (s == QAudio::IdleState || s == QAudio::SuspendedState)
                         m_audibleClock.invalidate(playback::PlaybackDeadlineScheduler::nowNs());
                 }
                 qInfo() << "AudioMixer: sink stateChanged ->" << s
                         << "error=" << (m_sink ? m_sink->error() : QAudio::NoError);
             }, Qt::QueuedConnection);
     }
-    // start() is intentionally NOT called here — it would deadlock when
-    // ensureSinkLocked is invoked under m_controlMutex (the Windows
-    // QAudioSink synchronously dispatches into readData during start,
-    // and readData takes the same mutex). Callers (play/seekTo) start
-    // the sink outside the lock.
     return true;
 }
 
@@ -3441,7 +3613,8 @@ void AudioMixer::seekEntryToTimeline(AudioDecoderEntry *e, int64_t timelineUs) {
     fileLocalSec = qBound(e->entry.clipIn, fileLocalSec, e->entry.clipOut);
     AVRational tb = e->fmtCtx->streams[e->audioStreamIdx]->time_base;
     const int64_t ts = static_cast<int64_t>(fileLocalSec / av_q2d(tb));
-    av_seek_frame(e->fmtCtx, e->audioStreamIdx, ts, AVSEEK_FLAG_BACKWARD);
+    e->ptsKnown = false;
+    e->refillFailed = av_seek_frame(e->fmtCtx, e->audioStreamIdx, ts, AVSEEK_FLAG_BACKWARD) < 0;
     avcodec_flush_buffers(e->codecCtx);
     // B3 fix: avcodec_flush_buffers resets the codec but the SwrContext
     // (created once in openEntry) retains an internal delay-compensation
@@ -3575,6 +3748,7 @@ void AudioMixer::resampleAndAppend(AudioDecoderEntry *e) {
                 static_cast<int64_t>(trueTlSec * 1e6);
             const int64_t prevRingStartTlUs = e->ringStartTlUs;
             e->anchorRing(trueTlUs);
+            e->ptsKnown = true;
             qInfo() << "US-FIX-7 anchor: framePts=" << framePts
                     << "framePtsSec=" << framePtsSec
                     << "trueTlUs=" << trueTlUs
@@ -3619,6 +3793,7 @@ void AudioMixer::resampleAndAppend(AudioDecoderEntry *e) {
             got,
             e->channelMode);
     } else {
+        if (got < 0) e->refillFailed = true;
         e->ring.resize(prevSize);
     }
 }
@@ -3645,6 +3820,7 @@ void AudioMixer::refillRingForEntry(AudioDecoderEntry *e, int targetBytes) {
             break;
         }
         if (rc < 0) {
+            e->refillFailed = true;
             // Read error — bail this round, retry on next refill tick.
             break;
         }
@@ -3654,13 +3830,20 @@ void AudioMixer::refillRingForEntry(AudioDecoderEntry *e, int targetBytes) {
         }
         const int sendRc = avcodec_send_packet(e->codecCtx, e->pkt);
         av_packet_unref(e->pkt);
-        if (sendRc < 0) continue;
+        if (sendRc < 0) {
+            e->refillFailed = true;
+            break;
+        }
         while (true) {
             const int recvRc = avcodec_receive_frame(e->codecCtx, e->frame);
             if (recvRc == AVERROR(EAGAIN) || recvRc == AVERROR_EOF) break;
-            if (recvRc < 0) break;
+            if (recvRc < 0) {
+                e->refillFailed = true;
+                break;
+            }
             resampleAndAppend(e);
         }
+        if (e->refillFailed) break;
     }
     if (stallTraceEnabled() && stallTimer.isValid()) {
         const qint64 elapsedMs = stallTimer.elapsed();
@@ -3677,6 +3860,12 @@ void AudioMixer::refillRingForEntry(AudioDecoderEntry *e, int targetBytes) {
 
 bool AudioMixer::refillRings() {
     QMutexLocker lock(&m_controlMutex);
+    if (prerollPending()) return false;
+    return refillRingsLocked(nullptr);
+}
+
+bool AudioMixer::refillRingsLocked(const QSet<AudioDecoderEntry *> *targets)
+{
     if (m_entries.isEmpty()) return false;
     const int64_t cursorUs = m_writeCursorUs.load(std::memory_order_acquire);
     // Bound decode work per refill pass so the 200 ms QAudioSink OS buffer
@@ -3684,11 +3873,12 @@ bool AudioMixer::refillRings() {
     // entry decodes in well under a millisecond on modern hardware; the
     // 5 ms decode loop tops the ring back up to kRingTargetBytes within
     // ~16 ticks (~80 ms total).
-    constexpr int kPerCallChunkBytes = 8 * 1024;
+    constexpr int kPerCallChunkBytes = pr::targetFrames * kBytesPerFrame;
     int remainingSeekBudget = 1;  // at most one expensive avformat_seek_file per pass
     bool didWork = false;
     for (auto *e : qAsConst(m_entries)) {
-        if (!e) continue;
+        if (!targets && prerollPending()) break;
+        if (!e || (targets && !targets->contains(e))) continue;
         const int64_t startUs = static_cast<int64_t>(e->entry.timelineStart * 1e6);
         const int64_t endUs = static_cast<int64_t>(e->entry.timelineEnd * 1e6);
         // Skip entries far in the future or already past — they don't need
@@ -3696,6 +3886,7 @@ bool AudioMixer::refillRings() {
         if (cursorUs < startUs - kPrerollLeadUs) continue;
         if (cursorUs >= endUs) continue;
 
+        e->refillFailed = false;
         if (e->seekPending) {
             if (remainingSeekBudget <= 0) continue;
             --remainingSeekBudget;
@@ -3707,8 +3898,12 @@ bool AudioMixer::refillRings() {
         if (!e->reversed && liveBytes(*e) < kRingTargetBytes) {
             const int chunkTarget = qMin<int>(liveBytes(*e) + kPerCallChunkBytes,
                                               kRingTargetBytes);
+            if (targets && e->refillFailed) return false;
+            const int before = liveBytes(*e);
+            if (targets && m_passDelayForTest) QThread::msleep(m_passDelayForTest);
             refillRingForEntry(e, chunkTarget);
-            didWork = true;
+            if (targets && e->refillFailed) return false;
+            didWork |= !targets || liveBytes(*e) > before;
         }
     }
     return didWork;

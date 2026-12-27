@@ -10,6 +10,9 @@
 #include "../VideoPlayer.h"
 #include "../AudioMixer.h"
 #include "../libavcore/Encode.h"
+#include "../libavcore/AudioExtract.h"
+#include <QEventLoop>
+#include <QFile>
 #include <QScopedValueRollback>
 #include <QTemporaryDir>
 #include <QTimer>
@@ -353,12 +356,176 @@ int runAvSyncPlaybackSelftest()
     request.fps = 25;
     libavcore::FrameEncoder encoder;
     CHECK_SYNC(!encoder.open(request));
-    QImage image(64, 64, QImage::Format_RGBA8888);
+    QImage image(64, 64, QImage::Format_RGB888);
     for (int i = 0; i < 25; ++i) {
         image.fill(QColor(i * 10, 0, 0));
-        CHECK_SYNC(encoder.pushFrame(image, i));
+        CHECK_SYNC(encoder.pushFrameRgb24(image.constBits(), image.bytesPerLine(), i));
     }
     CHECK_SYNC(!encoder.finalize());
+
+    // The 15 ms seek timer must not cancel a later asynchronous play().
+    {
+        PlaybackEntry video;
+        video.filePath = path;
+        video.clipOut = video.timelineEnd = 1.0;
+        PlaybackEntry audio = video;
+        audio.filePath = dir.filePath(QStringLiteral("seek.wav"));
+        const QByteArray pcm(48'000 * AudioMixer::kBytesPerFrame, '\1');
+        QString error;
+        CHECK_SYNC(libavcore::writePcm16AsWav(audio.filePath, pcm, 48000, 2, &error));
+
+        PlaybackEntry proxy = video;
+        proxy.filePath = dir.filePath(QStringLiteral("proxy.mkv"));
+        CHECK_SYNC(QFile::copy(video.filePath, proxy.filePath));
+        PlaybackEntry shortened = video;
+        shortened.clipOut = shortened.timelineEnd = 0.5;
+        PlaybackEntry replacementAudio = audio;
+        replacementAudio.filePath = dir.filePath(QStringLiteral("replacement.wav"));
+        CHECK_SYNC(QFile::copy(audio.filePath, replacementAudio.filePath));
+
+        enum class Update { None, Video, Audio, Both, ProxySwitch, ShortenVideo, NoAudio,
+                            Empty, Pause, Stop, Seek, TimelineSeek, Reverse };
+        for (auto update : {Update::None, Update::Video, Update::Audio, Update::Both,
+                            Update::ProxySwitch, Update::ShortenVideo, Update::NoAudio, Update::Empty,
+                            Update::Pause, Update::Stop, Update::Seek,
+                            Update::TimelineSeek, Update::Reverse}) {
+            VideoPlayer player;
+            auto &mixer = *player.m_mixer;
+            mixer.m_manualRefillForTest = true;
+            mixer.m_passDelayForTest = 100;
+            mixer.m_mockPull = [](QIODevice *, bool) {};
+            player.setSequence({video});
+            player.setAudioSequence({audio});
+            const int seekMs = update == Update::ShortenVideo ? 800 : 500;
+            player.seek(seekMs);
+            CHECK_SYNC(player.m_seekTimer->isActive());
+            player.play();
+            CHECK_SYNC(!player.m_seekTimer->isActive() && player.m_pendingSeekMs < 0);
+            CHECK_SYNC(mixer.prerollPending() && !player.m_playing);
+            CHECK_SYNC(player.m_seekBar->value() == seekMs);
+
+            const bool shouldPlay = update <= Update::NoAudio;
+            bool updatedWhilePending = false;
+            double reportedPosition = -1.0;
+            int starts = 0;
+            QEventLoop loop;
+            QObject::connect(&player, &VideoPlayer::positionChanged, &loop,
+                             [&](double position) { reportedPosition = position; });
+            QObject::connect(&player, &VideoPlayer::stateChanged, &loop, [&](bool playing) {
+                if (playing) {
+                    ++starts;
+                    if (shouldPlay)
+                        loop.quit();
+                }
+            });
+            QTimer::singleShot(50, Qt::PreciseTimer, &loop, [&] {
+                updatedWhilePending = mixer.prerollPending() && !player.m_playing;
+                switch (update) {
+                case Update::None: break;
+                case Update::Video: player.setSequence({proxy}); break;
+                case Update::Audio: player.setAudioSequence({replacementAudio}); break;
+                case Update::Both:
+                    player.setSequence({proxy});
+                    player.setAudioSequence({replacementAudio});
+                    mixer.setSpeedRamps({});
+                    mixer.setAtempoFlags({});
+                    break;
+                case Update::ProxySwitch: {
+                    const bool wasPlaying = player.isPlaying() || player.hasPendingPlayStart();
+                    if (wasPlaying)
+                        player.pause();
+                    player.setSequence({proxy});
+                    player.seek(seekMs);
+                    if (wasPlaying)
+                        player.play();
+                    break;
+                }
+                case Update::ShortenVideo: player.setSequence({shortened}); break;
+                case Update::NoAudio: player.setAudioSequence({}); break;
+                case Update::Empty:
+                    player.setSequence({});
+                    player.setAudioSequence({replacementAudio});
+                    break;
+                case Update::Pause:
+                    QObject::connect(&player, &VideoPlayer::durationChanged,
+                                     &player, &VideoPlayer::pause, Qt::SingleShotConnection);
+                    player.setSequence({proxy});
+                    break;
+                case Update::Stop:
+                    player.setSequence({proxy});
+                    player.stop();
+                    break;
+                case Update::Seek: player.seek(600); break;
+                case Update::TimelineSeek: player.seekToTimelineUs(600'000, true); break;
+                case Update::Reverse: player.setPlaybackSpeed(-1.0); break;
+                }
+            });
+            QTimer::singleShot(shouldPlay ? 2000 : 300, &loop, &QEventLoop::quit);
+            loop.exec();
+            CHECK_SYNC(updatedWhilePending);
+            CHECK_SYNC(starts == (shouldPlay ? 1 : 0) && player.m_playing == shouldPlay);
+            CHECK_SYNC(!mixer.prerollPending());
+            CHECK_SYNC(mixer.isPlaying() == (shouldPlay && update != Update::NoAudio));
+            if (update == Update::ShortenVideo) {
+                CHECK_SYNC(player.m_seekBar->maximum() == 500);
+                CHECK_SYNC(player.m_seekBar->value() == 500);
+                CHECK_SYNC(reportedPosition == 0.5);
+                CHECK_SYNC(player.m_currentPositionUs == 500'000);
+                CHECK_SYNC(mixer.masterClockUs() == 500'000);
+                CHECK_SYNC(!player.m_seekTimer->isActive() && player.m_pendingSeekMs < 0);
+            } else if (shouldPlay && update != Update::NoAudio) {
+                CHECK_SYNC(mixer.masterClockUs() == 500'000);
+            }
+            player.pause();
+        }
+
+        enum class PendingAction { Toggle, SpeedDown, SetSpeed, SpeedUp };
+        for (auto action : {PendingAction::Toggle, PendingAction::SpeedDown,
+                            PendingAction::SetSpeed, PendingAction::SpeedUp}) {
+            VideoPlayer player;
+            auto &mixer = *player.m_mixer;
+            mixer.m_manualRefillForTest = true;
+            mixer.m_passDelayForTest = 100;
+            mixer.m_mockPull = [](QIODevice *, bool) {};
+            player.setSequence({video});
+            player.setAudioSequence({audio});
+            if (action == PendingAction::Toggle || action == PendingAction::SpeedDown)
+                player.togglePlay();
+            else
+                player.play();
+            CHECK_SYNC(player.hasPendingPlayStart() && !player.m_playing);
+
+            QEventLoop loop;
+            if (action == PendingAction::Toggle) {
+                player.togglePlay();
+                CHECK_SYNC(!player.hasPendingPlayStart());
+                QTimer::singleShot(300, &loop, &QEventLoop::quit);
+                loop.exec();
+                CHECK_SYNC(!player.m_playing && !mixer.isPlaying() && !mixer.prerollPending());
+            } else if (action == PendingAction::SpeedDown) {
+                player.speedDown();
+                CHECK_SYNC(player.m_playing && player.m_playbackSpeed < 0.0);
+                CHECK_SYNC(!mixer.isPlaying() && !mixer.prerollPending());
+            } else {
+                player.setPlaybackSpeed(2.0);
+                CHECK_SYNC(player.hasPendingPlayStart() && !player.m_playing);
+                if (action == PendingAction::SpeedUp) {
+                    player.speedUp();
+                    CHECK_SYNC(player.hasPendingPlayStart() && !player.m_playing);
+                }
+                QObject::connect(&player, &VideoPlayer::stateChanged, &loop, [&](bool playing) {
+                    if (playing)
+                        loop.quit();
+                });
+                QTimer::singleShot(2000, &loop, &QEventLoop::quit);
+                loop.exec();
+                const double expectedSpeed = action == PendingAction::SetSpeed ? 2.0 : 1.0;
+                CHECK_SYNC(player.m_playing && std::abs(player.m_playbackSpeed - expectedSpeed) < 1e-6);
+                CHECK_SYNC(mixer.isPlaying() && !mixer.prerollPending());
+            }
+            player.pause();
+        }
+    }
 
     // Drive actual single-shot reservations synchronously. The mixer has
     // no device schedule, so its tracker can be fed synthetic PCM pulls.

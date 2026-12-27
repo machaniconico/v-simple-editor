@@ -245,6 +245,7 @@ public:
     // visible rewind + speed-up when the path resolution changed underneath
     // an active playback.
     bool isPlaying() const { return m_playing; }
+    bool hasPendingPlayStart() const;
 
     // Temporary thumbnail display; the playhead frame and decoder stay untouched.
     void showTimelineSkim(const QImage &image);
@@ -479,6 +480,7 @@ private:
     void refreshDisplayedFrame();
     bool refreshPreviewClipCpuComposite(bool settingsChanged = false);
     void setupUI();
+    void loadFileInternal(const QString &filePath);
     void resetDecoder();
     void restartPlaybackDeadline();
     friend int runAvSyncPlaybackSelftest();
@@ -799,6 +801,12 @@ private:
     HdrInfo m_hdrInfo;
     int m_videoStreamIndex = -1;
     bool m_playing = false;
+    uint64_t m_startGeneration = 0;
+    bool m_retryPlayStart = false;
+    void invalidatePlayStart();
+    void queuePlayStartRetry();
+    void startPlayback(bool bypassDebounce);
+    void finishPlayStart(uint64_t generation);
     int64_t m_durationUs = 0;
     int64_t m_currentPositionUs = 0;
     int64_t m_frameDurationUs = 0;
