@@ -381,6 +381,7 @@ add_executable(${PROJECT_NAME} ${APP_EXECUTABLE_TYPE}
     src/selftests/blade_mcp_ripple_selftest.cpp
     src/selftests/speed_ramp_audio_selftest.cpp
     src/selftests/ssot_decode_cache_selftest.cpp
+    src/selftests/audio_audible_clock_selftest.cpp
     src/selftests/playback_deadline_selftest.cpp
     src/selftests/ramp_playback_sync_selftest.cpp
     src/selftests/streaming_auth_harness_selftest.cpp
@@ -670,6 +671,8 @@ add_executable(${PROJECT_NAME} ${APP_EXECUTABLE_TYPE}
     src/selftests/clip_odt_selftest.cpp
     src/selftests/sws_color_selftest.cpp
     # Playback quality/cache (マルチトラック再生強化): CompositeFrameCache + PlaybackQualityPolicy。
+    src/playback/AudibleClockTracker.h
+    src/playback/AudibleClockTracker.cpp
     src/playback/PlaybackDeadlineScheduler.h
     src/playback/PlaybackDeadlineScheduler.cpp
     src/playback/CompositeFrameCache.h

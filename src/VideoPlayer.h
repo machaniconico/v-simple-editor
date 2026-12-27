@@ -550,7 +550,7 @@ private:
     int64_t fileLocalToTimelineUs(int entryIdx, int64_t fileLocalUs) const;
     bool displayNestedSequenceFrameAt(const Timeline *timeline,
                                       int64_t timelineUs);
-    bool seekToTimelineUs(int64_t timelineUs, bool precise);
+    bool seekToTimelineUs(int64_t timelineUs, bool precise, bool continuousBoundary = false);
     bool advanceToEntry(int newEntryIdx, bool snapToEntryStart = false);
     // Phase 1e Win #16 (Iteration 9) — Premiere Pro-style decoder hot-swap.
     // When `m_sequence[newEntryIdx]` already has a warm TrackDecoder in

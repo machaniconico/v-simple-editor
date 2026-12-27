@@ -2677,7 +2677,7 @@ int VideoPlayer::sliderTimelinePosition(int64_t timelineUs) const
     return static_cast<int>(qMin<int64_t>(ms, std::numeric_limits<int>::max()));
 }
 
-bool VideoPlayer::seekToTimelineUs(int64_t timelineUs, bool precise)
+bool VideoPlayer::seekToTimelineUs(int64_t timelineUs, bool precise, bool continuousBoundary)
 {
     if (m_sequence.isEmpty()) return false;
     timelineUs = qBound<int64_t>(0, timelineUs, m_sequenceDurationUs);
@@ -2806,7 +2806,11 @@ bool VideoPlayer::seekToTimelineUs(int64_t timelineUs, bool precise)
     // The committed seek or boundary tick owns the next timer reservation.
     // Audio side stays in step via the mixer's master clock — a seek
     // updates m_writeCursorUs and lazily re-seeks every active entry.
-    if (m_mixer) m_mixer->seekTo(timelineUs);
+    if (m_mixer) {
+        using Seek = AudioMixer::SeekKind;
+        m_mixer->seekTo(timelineUs, continuousBoundary ? Seek::ContinuousBoundary
+            : precise ? Seek::Committed : Seek::Scrub);
+    }
     updatePlayButton();
 
     updatePositionUi();
@@ -2926,8 +2930,7 @@ bool VideoPlayer::advanceToEntry(int newEntryIdx, bool snapToEntryStart)
         return false;
     }
 
-    // Audio is driven by the AudioMixer's master clock now — re-anchor it
-    // so the new entry's local position is reached on the next refill tick.
+    // Video changes source here. Audio keeps its independent timeline schedule.
     m_timelinePositionUs = firstUs;
 
     // Run the auto-resume play() BEFORE the mixer seekTo below. AudioMixer
@@ -2954,7 +2957,11 @@ bool VideoPlayer::advanceToEntry(int newEntryIdx, bool snapToEntryStart)
         if (m_mixer) m_mixer->play();
     }
 
-    if (m_mixer) m_mixer->seekTo(m_timelinePositionUs);
+    if (m_mixer) {
+        const bool continuousBoundary = wasPlaying && std::abs(m_playbackSpeed - 1.0) < 1e-6;
+        m_mixer->seekTo(m_timelinePositionUs, continuousBoundary
+            ? AudioMixer::SeekKind::ContinuousBoundary : AudioMixer::SeekKind::Committed);
+    }
 
     if (wasPlaying)
         m_playing = true;
@@ -3766,10 +3773,10 @@ void VideoPlayer::setPlaybackSpeed(double speed)
     if (qFuzzyIsNull(speed))
         speed = 1.0;
 
-    const bool wasReverse = (m_playbackSpeed < 0.0);
+    const double prevSpeed = m_playbackSpeed;
     const double absSpeed = qBound(0.25, std::abs(speed), 16.0);
     const double newSpeed = speed < 0.0 ? -absSpeed : absSpeed;
-    const bool changed = newSpeed != m_playbackSpeed;
+    const bool changed = newSpeed != prevSpeed;
     m_playbackSpeed = newSpeed;
     emit playbackSpeedChanged(m_playbackSpeed);
 
@@ -3786,8 +3793,13 @@ void VideoPlayer::setPlaybackSpeed(double speed)
             // video timeline cursor moved backward while the mixer was
             // paused, so resuming without a seek would play audio from
             // the pre-reverse position.
-            if (wasReverse) {
+            if (prevSpeed < 0.0) {
                 m_mixer->seekTo(m_timelinePositionUs);
+            } else if (prevSpeed > 0.0 && std::abs(prevSpeed - 1.0) >= 1e-6
+                       && std::abs(m_playbackSpeed - 1.0) < 1e-6) {
+                // Audio stays at 1.0x, so re-anchor it when video returns to 1.0x.
+                m_mixer->seekTo(sequenceActive() ? m_timelinePositionUs : m_currentPositionUs,
+                                AudioMixer::SeekKind::Committed);
             }
             if (m_playing) {
                 m_mixer->play();
@@ -7704,8 +7716,9 @@ void VideoPlayer::handlePlaybackTick()
                 // advanceToEntry which seeks to the next clip's clipIn.
                 const bool entersGap = !isOverlayRotation && nextE.timelineStart > cut / 1e6
                     && isTimelinePositionInGap(cut);
+                const bool continuousBoundary = std::abs(m_playbackSpeed - 1.0) < 1e-6;
                 const bool advanced = isOverlayRotation || entersGap
-                    ? seekToTimelineUs(entersGap ? cut : boundaryUs, /*precise=*/true)
+                    ? seekToTimelineUs(entersGap ? cut : boundaryUs, /*precise=*/true, continuousBoundary)
                     : advanceToEntry(nextIdx);
                 if (stallTraceEnabled() && advTimer.isValid()) {
                     const qint64 elapsedMs = advTimer.elapsed();

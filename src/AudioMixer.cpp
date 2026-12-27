@@ -2,6 +2,7 @@
 #include "ExternalPluginChain.h"
 #include "Timeline.h"
 #include "playback/AudioPan.h"
+#include "playback/PlaybackDeadlineScheduler.h"
 
 #include <QElapsedTimer>
 #include <QtGlobal>
@@ -60,6 +61,22 @@ struct AudioDecoderEntry {
     // would play out of phase with other tracks (CRITICAL #2 from the
     // Phase 2 review).
     int64_t ringStartTlUs = 0;
+    // Retain sub-microsecond time here too. Otherwise the exact master
+    // cursor eventually mistakes rounding drift for late decoder samples.
+    int64_t ringTimeRemainder = 0;
+    void anchorRing(int64_t us)
+    {
+        ringStartTlUs = us;
+        ringTimeRemainder = 0;
+    }
+    void advanceRingTime(int64_t bytes)
+    {
+        const auto frames = bytes / AudioMixer::kBytesPerFrame;
+        const auto scaled = frames * 1'000'000 + ringTimeRemainder;
+        ringStartTlUs += scaled / AudioMixer::kSampleRateHz;
+        ringTimeRemainder = scaled % AudioMixer::kSampleRateHz;
+    }
+
     double prevGain = 1.0; // last gain applied in inner copy loop, used to ramp at fragment seam
     // US-INT-2 Phase B M2 fix: fractional source-frame remainder carried
     // across atempo fragments. Without this, int(outputFrames*speedMul)
@@ -702,20 +719,14 @@ bool trackAudible(const QVector<AudioMixer::TrackState> &tracks, int trackIdx)
 // length so silence in gaps and decode catch-up don't stall the clock.
 // =====================================================================
 qint64 MixerIODevice::readData(char *data, qint64 maxlen) {
-    if (!data || maxlen <= 0) return 0;
+    using Output = playback::AudibleClockTracker::Output;
+    static_assert(AudioMixer::kBytesPerFrame == 4 && AudioMixer::kSampleRateHz == 48000);
+    maxlen -= maxlen % AudioMixer::kBytesPerFrame;
+    if (!data || maxlen <= 0 || maxlen > std::numeric_limits<int>::max()) return 0;
     QMutexLocker lock(&m_mixer->m_controlMutex);
     std::memset(data, 0, static_cast<size_t>(maxlen));
 
-    // US-VFF-009: lag is now refreshed AFTER cursor advance at the end of
-    // this function. Publishing it here (before fill) made audibleClockUs()
-    // briefly return cursor + maxlenUs - 0 (cold-start prefill window where
-    // bytesFree==bufferSize so lag=0 was published, then cursor jumped by
-    // ~83 ms when we wrote samples below). Video saw "audio jumped ahead"
-    // and skip-decoded up to 6 frames in one tick → cold-start fast-forward
-    // even on single-track playback. Compute lag once cursor is already
-    // advanced so audibleClockUs() reflects the actual audible position.
-
-    if (!m_mixer->m_playing.load(std::memory_order_acquire)) {
+    if (m_mixer->m_resettingSink || !m_mixer->m_playing.load(std::memory_order_acquire)) {
         m_mixer->m_consecutiveStallCallbacks.store(0, std::memory_order_release);
         return maxlen;
     }
@@ -756,6 +767,7 @@ qint64 MixerIODevice::readData(char *data, qint64 maxlen) {
     };
 
     bool anyMixed = false;
+    bool mappedOutput = false;
     // Set when an entry is active at the current cursor but its ring has no
     // samples yet (decoder warming up after open/seek). Used below to freeze
     // the cursor for up to kMaxStallCallbacks so we don't race past samples
@@ -804,14 +816,7 @@ qint64 MixerIODevice::readData(char *data, qint64 maxlen) {
             // ringStartTlUs >= cursorUs; subsequent late-drops use the
             // normal 2 ms clamp (boundary-pop protection documented below).
             //
-            // Normal path: Bound the late-drop click duration to 2 ms
-            // (audible threshold). The tolerant-dedup path in seekTo bumps
-            // m_writeCursorUs to the target without updating per-entry
-            // ringStartTlUs, so this branch can fire with lateUs up to the
-            // dedup window (~100 ms) and silently discard that much
-            // legitimate in-time audio = boundary pop. Clamping to 2 ms
-            // keeps the drop inaudible; the residual desync self-corrects
-            // over the next few readData fragments.
+            // Bound normal catch-up drops to 2 ms to limit audible clicks.
             constexpr int64_t kMaxLateDropUs = 2'000;
             const int64_t clampedLateUs = e->postSeekFullDrop
                 ? lateUs
@@ -836,7 +841,7 @@ qint64 MixerIODevice::readData(char *data, qint64 maxlen) {
             const qint64 dropBytes = qMin<qint64>(lateBAligned, liveBytes(*e));
             if (dropBytes > 0) {
                 e->ringHead += static_cast<int>(dropBytes);
-                e->ringStartTlUs += bytesToUs(dropBytes);
+                e->advanceRingTime(dropBytes);
                 e->atempoSrcFrameCarry = 0.0;
             }
             if (liveBytes(*e) <= 0) {
@@ -949,10 +954,11 @@ qint64 MixerIODevice::readData(char *data, qint64 maxlen) {
         // O(bus-count + send-count) accumulation under m_controlMutex (held
         // for the whole readData fragment), so the GUI-thread setBusRouting
         // swap is race-free against this read.
+        double trackFactor = 1.0;
         if (trackIdx >= 0) {
             const audiobus::RouteGains route =
                 m_mixer->m_busRouting.resolveTrackRouteGains(trackIdx);
-            double trackFactor = route.post + route.pre; // no track state: fader 1
+            trackFactor = route.post + route.pre; // no track state: fader 1
             if (trackIdx < m_mixer->m_trackStates.size()) {
                 trackFactor = trackAudible(m_mixer->m_trackStates, trackIdx)
                     ? m_mixer->m_trackStates[trackIdx].gain * route.post + route.pre
@@ -960,6 +966,12 @@ qint64 MixerIODevice::readData(char *data, qint64 maxlen) {
             }
             gain *= trackFactor;
         }
+
+        // Presence follows the route and clip, independent of momentary
+        // envelope/fade values and sample amplitude. Require a full block
+        // of mapped PCM so a zero-filled underrun tail cannot qualify.
+        const bool routed = playback::AudibleClockTracker::hasOutput(
+            e->entry.audioMuted, trackFactor, e->entry.volume, !e->entry.volumeEnvelope.isEmpty());
 
         // Evaluate edge fades at the start of this readData fragment.
         // Overlaps retain equal-power curves so the squared gains sum to unity.
@@ -1015,8 +1027,11 @@ qint64 MixerIODevice::readData(char *data, qint64 maxlen) {
             const qint64 rawDrop = qMin<qint64>(maxlen, liveBytes(*e));
             const int dropBytes = static_cast<int>(
                 (rawDrop / AudioMixer::kBytesPerFrame) * AudioMixer::kBytesPerFrame);
+            if (routed && playback::AudibleClockTracker::isMappedBlock(
+                    e->ringStartTlUs, cursorUs, dropBytes, maxlen))
+                mappedOutput = true;
             e->ringHead += dropBytes;
-            e->ringStartTlUs += bytesToUs(dropBytes);
+            e->advanceRingTime(dropBytes);
             e->atempoSrcFrameCarry = 0.0;
             continue;
         }
@@ -1294,8 +1309,11 @@ qint64 MixerIODevice::readData(char *data, qint64 maxlen) {
         // master cursor while consuming the ring at variable rate. Default
         // (atempo off / identity ramp) keeps sourceBytesConsumed == copyBytes
         // so the existing path is unchanged.
+        if (routed && playback::AudibleClockTracker::isMappedBlock(
+                e->ringStartTlUs, cursorUs, copyBytes, maxlen))
+            mappedOutput = true;
         e->ringHead += sourceBytesConsumed;
-        e->ringStartTlUs += bytesToUs(copyBytes);
+        e->advanceRingTime(copyBytes);
         if (gain > 0.0) anyMixed = true;
     }
 
@@ -1475,9 +1493,6 @@ qint64 MixerIODevice::readData(char *data, qint64 maxlen) {
         m_mixer->writeMasterTap(tapBlock, tapBlockFrames);
     }
 
-    const int64_t deltaUs = static_cast<int64_t>(frameCount) * 1'000'000
-                            / AudioMixer::kSampleRateHz;
-
     // Freeze the cursor while we're waiting on the decoder. If we always
     // advance, the very next callback's late-drop discards the samples the
     // decoder is about to produce — they arrive timestamped at the freeze
@@ -1486,14 +1501,16 @@ qint64 MixerIODevice::readData(char *data, qint64 maxlen) {
     // broken decoder (avformat error, file unavailable) doesn't deadlock the
     // video pacer indefinitely.
     constexpr int kMaxStallCallbacks = 50; // ~50 callbacks * ~21 ms = ~1 s
-    if (entryActiveButStalled && !anyMixed) {
+    const bool stalled = entryActiveButStalled && !anyMixed;
+    if (stalled) {
         const int stalls = m_mixer->m_consecutiveStallCallbacks.fetch_add(1,
                                std::memory_order_acq_rel) + 1;
         // Wake the decode thread out of its idle 50 ms wait so it gets a
         // chance to refill before this stall budget runs out.
         if (m_mixer->m_decodeRunner) m_mixer->m_decodeRunner->wake();
         if (stalls < kMaxStallCallbacks) {
-            // The tap epilogue above already fed this zeroed block to the tap.
+            m_mixer->m_audibleClock.pull(0, 0, maxlen,
+                playback::PlaybackDeadlineScheduler::nowNs(), Output::Stalled);
             return maxlen;
         }
         // Fall through and advance the cursor so video can keep moving.
@@ -1501,27 +1518,16 @@ qint64 MixerIODevice::readData(char *data, qint64 maxlen) {
         m_mixer->m_consecutiveStallCallbacks.store(0, std::memory_order_release);
     }
 
-    m_mixer->m_writeCursorUs.fetch_add(deltaUs, std::memory_order_release);
-
-    // US-VFF-009: publish audible lag AFTER cursor advance.
-    // bufferedUs reflects the post-fill state (samples we just queued plus
-    // anything left over). audibleClockUs() = cursor - lag now equals
-    // (cursor_pre + deltaUs) - bufferedUs_post, which on cold start equals
-    // cursor_pre exactly (the position currently audible — i.e. nothing yet,
-    // since we just queued our first chunk). Steady state is unchanged
-    // because bufferedUs hovers at ~bufferSize and cursor advances at the
-    // sample-write rate. This eliminates the cold-start +50–170 ms jump
-    // that previously triggered correctVideoDriftAgainstAudioClock's
-    // skip-decode loop on every play() (gap-independent fast-forward
-    // observed even on single-clip playback after US-VFF-008 revert).
-    if (m_mixer->m_sink) {
-        const qint64 buffered = m_mixer->m_sink->bufferSize() - m_mixer->m_sink->bytesFree();
-        const int64_t lagUs = (buffered > 0)
-            ? buffered * 1'000'000LL
-                  / (static_cast<int64_t>(AudioMixer::kBytesPerFrame) * AudioMixer::kSampleRateHz)
-            : 0;
-        m_mixer->m_audibleLagUs.store(lagUs, std::memory_order_release);
-    }
+    // readData has not yet returned this block to the sink. Unbuffered
+    // QIODevice reads avoid a second, invisible Qt read-ahead queue.
+    auto *sink = m_mixer->m_sink;
+    const auto capacity = sink ? sink->bufferSize() : 0;
+    const auto available = sink ? sink->bytesFree() : 0;
+    auto &clock = m_mixer->m_audibleClock;
+    const bool mapped = mappedOutput && !stalled && sink && sink->error() == QAudio::NoError;
+    clock.pull(capacity, available, maxlen, playback::PlaybackDeadlineScheduler::nowNs(),
+               mapped ? Output::Mapped : Output::Silence);
+    m_mixer->m_writeCursorUs.store(clock.writeUs(), std::memory_order_release);
 
     // Throttled level-meter emission (<=30 Hz). Snapshot+reset accumulators
     // under m_controlMutex, then emit queued (unlocked) to the GUI thread.
@@ -2050,7 +2056,7 @@ QVector<bool> AudioMixer::atempoFlagsForTest() const
     return m_atempoFlags;
 }
 
-void AudioMixer::seekTo(int64_t timelineUs) {
+void AudioMixer::seekTo(int64_t timelineUs, SeekKind kind) {
     qInfo() << "AudioMixer::seekTo us=" << timelineUs
             << "playing=" << m_playing.load(std::memory_order_acquire);
     // US-VFF-002: Defensive clamp against out-of-bounds timelineUs.
@@ -2075,161 +2081,33 @@ void AudioMixer::seekTo(int64_t timelineUs) {
             timelineUs = qBound<int64_t>(0, timelineUs, totalDurationUs);
         }
     }
-    // De-dup: if we're already at exactly this timeline position with
-    // the sink in ActiveState, skip the stop/start cycle. Each
-    // QAudioSink restart dispatches synchronously on the main thread
-    // (~10–20 ms) and audibly clicks. Win #6 overlay rotation +
-    // sequenceChanged storm previously produced 256 seek calls in a
-    // 30 s session, the primary source of the "V2 のところでノイズ"
-    // user report. Skip only when state matches — paused/idle or a
-    // pending sink rebuild still needs the full path.
-    {
-        const int64_t cur = m_writeCursorUs.load(std::memory_order_acquire);
-        const auto sinkState = m_sink ? m_sink->state() : QAudio::IdleState;
-        if (cur == timelineUs
-            && sinkState == QAudio::ActiveState
-            && m_playing.load(std::memory_order_acquire)) {
-            // US-VFF-008 (revert of US-VFF-007 here): strict-equality
-            // dedup does NOT touch sinkSnap — the OS audio buffer is still
-            // playing pre-seek samples (~50–170 ms behind cursor), so the
-            // existing m_audibleLagUs accurately reflects that lag.
-            // Forcing lag=0 made audibleClockUs() return cursor (sample-
-            // write position), which is 50–170 ms ahead of the actual
-            // audible position; correctVideoDriftAgainstAudioClock then
-            // skip-decoded up to 6 frames/tick → gap-independent fast-
-            // forward (3-agent RCA round 2). The cursor never moved and
-            // the sink kept producing samples, so prior bookkeeping
-            // (including m_audibleLagUs) remains accurate.
-            return;
-        }
-        // Iteration 13 — tolerance-based dedup for clip boundary advance.
-        // User report 「たまに音声にノイズが入る」: at every clip boundary
-        // VideoPlayer::advanceToEntry calls m_mixer->seekTo(next.timelineStart *
-        // AV_TIME_BASE), but AudioMixer's master clock has typically already
-        // crossed the boundary by a few ms via natural playback. The strict
-        // equality dedup above misses (cur ≠ timelineUs by µs–ms), the 50 ms
-        // Fix K dedup also misses (the last seekTo was on the previous
-        // boundary, far outside the 50 ms window), so the full path runs:
-        // sinkSnap->reset() drops OS-buffered samples + sinkSnap->start()
-        // restarts the audio backend → 5–15 ms gap + transient pop = the
-        // boundary click the user is hearing.
-        // When the cursor and target are within kTolerantDedupUs (100 ms)
-        // and the sink is already producing the right audio (Active +
-        // playing), skip the sink restart — the audio is correct, only the
-        // bookkeeping cursor needs the small bump. Trade-off: up to ~100 ms
-        // of AV-sync drift between video PTS and audio output, bounded to
-        // one OS-buffer period (~170 ms at 48 kHz/8 KB) and self-corrected
-        // via correctVideoDriftAgainstAudioClock; imperceptible vs. the
-        // audible click. Per-entry rings stay intact because the active
-        // entry is already streaming.
-        // Opt-out: VEDITOR_SEEK_TOLERANT_DEDUP_DISABLE=1.
-        static const bool kTolerantDedupDisabled =
-            qEnvironmentVariableIntValue("VEDITOR_SEEK_TOLERANT_DEDUP_DISABLE") != 0;
-        static constexpr int64_t kTolerantDedupUs = 100'000;
-        const int64_t deltaUs = cur >= timelineUs ? (cur - timelineUs)
-                                                  : (timelineUs - cur);
-        if (!kTolerantDedupDisabled
-            && deltaUs < kTolerantDedupUs
-            && sinkState == QAudio::ActiveState
-            && m_playing.load(std::memory_order_acquire)) {
-            QMutexLocker lock(&m_controlMutex);
-            m_writeCursorUs.store(timelineUs, std::memory_order_release);
-            // NIT-2 (architect): restart the Fix K scrub-dedup timer here
-            // too. Otherwise rapid back-to-back tolerance hits (e.g.,
-            // multi-clip timeline boundaries arriving < 50 ms apart) would
-            // let the next call slip into Fix K's full ring.clear() path,
-            // wiping the rings the tolerance path was meant to preserve.
-            m_lastSeekToCallTimer.restart();
-            // 1 Hz throttle keeps boundary-rate logging out of the file.
-            static QElapsedTimer tolerantLogThrottle;
-            if (!tolerantLogThrottle.isValid()
-                || tolerantLogThrottle.elapsed() >= 1000) {
-                qInfo() << "AudioMixer::seekTo tolerant dedup hit cur=" << cur
-                        << "target=" << timelineUs << "delta=" << deltaUs;
-                tolerantLogThrottle.start();
-            }
-            // US-VFF-008 (revert of US-VFF-007 here): tolerant-dedup
-            // bumps m_writeCursorUs to timelineUs but does NOT reset the
-            // sink. The OS audio buffer (~50–170 ms ahead of audible
-            // playback) keeps the previous m_audibleLagUs valid for
-            // audibleClockUs() = cursor − lag. Setting lag=0 here was
-            // the dominant fast-forward trigger: skip-decode loop saw
-            // audioTlUs ≈ cursor (write position) instead of audible
-            // position, computed +50–170 ms drift, and discard-decoded
-            // up to 6 frames/tick. Empirical gap-independent reproduction
-            // post-fix confirmed this. Leave m_audibleLagUs untouched.
-            return;
-        }
-        // Phase 1e Win #13 — Fix K: time-based scrub dedup. When the user
-        // drags the timeline slider or a post-loadFile settling burst fires
-        // sequenceChanged at ~35 ms cadence, each seekTo arrives with a
-        // *different* timelineUs and slips past the equality dedup above —
-        // but the actual cost is the synchronous sinkSnap->reset() +
-        // sinkSnap->start() pair below, which monopolises the GUI thread
-        // for ~15 ms per call. Empirical log
-        // veditor_20260501_103732.log @ 10:39:39.673-983 logged 8 such
-        // calls in 310 ms = ~120 ms cumulative main-thread block, which
-        // slipped scheduleNextFrame into the !advanced auto-pause path
-        // (VideoPlayer.cpp:2911-2923) and re-armed the play() cascade
-        // outside Fix J's 200 ms window. Inside a 50 ms window we still
-        // update the cursor and invalidate the per-entry rings (so the
-        // next readData() reads from the new position) but skip the sink
-        // restart entirely. The next seekTo outside the window — or the
-        // user releasing the slider — will run the full path with the
-        // final position. Cursor lag stays bounded to one window.
-        static const bool kScrubDedupDisabled =
-            qEnvironmentVariableIntValue("VEDITOR_SEEK_SCRUB_DEDUP_DISABLE") != 0;
-        if (!kScrubDedupDisabled
-            && sinkState == QAudio::ActiveState
-            && m_playing.load(std::memory_order_acquire)
-            && m_lastSeekToCallTimer.isValid()
-            && m_lastSeekToCallTimer.elapsed() < 50) {
-            QMutexLocker lock(&m_controlMutex);
-            m_writeCursorUs.store(timelineUs, std::memory_order_release);
-            m_audibleLagUs.store(0, std::memory_order_release);
-            m_consecutiveStallCallbacks.store(0, std::memory_order_release);
-            for (auto *e : qAsConst(m_entries)) {
-                if (!e) continue;
-                e->seekPending = true;
-                if (!e->reversed || !e->reversedPcmPrepared)
-                    e->ring.clear();
-                e->ringHead = (e->reversed && e->reversedPcmPrepared)
-                    ? e->ring.size() : 0;
-                e->atempoSrcFrameCarry = 0.0;
-                e->ringStartTlUs = timelineUs;
-                e->eof = e->reversed && e->reversedPcmPrepared;
-                // US-FIX-7 (R3): Fix-K sets ringStartTlUs = timelineUs (true
-                // cursor on an active sink). Clear both US-FIX-7 flags so a
-                // prior paused-seek's anchor/fast-drain state does not corrupt
-                // this active-sink ring reset.
-                e->needsPtsAnchor = false;
-                e->postSeekFullDrop = false;
-            }
-            // Wake the decode runner so the next readData() pulls from the
-            // updated cursor without an audible click. The sink stays in
-            // ActiveState; the worker thread will refill from the new
-            // position transparently.
-            if (m_decodeRunner) m_decodeRunner->wake();
-            return;
-        }
-    }
-    m_lastSeekToCallTimer.restart();
-    // Hoist QAudioSink state changes outside the lock — start/reset can
-    // synchronously dispatch into MixerIODevice::readData on the audio
-    // worker thread, which would deadlock if it tries to take this same
-    // mutex.
     QAudioSink *sinkSnap = nullptr;
     MixerIODevice *ioSnap = nullptr;
     bool restartAfterReset = false;
     {
         QMutexLocker lock(&m_controlMutex);
+        static const bool disableScrub =
+            qEnvironmentVariableIntValue("VEDITOR_SEEK_SCRUB_DEDUP_DISABLE") != 0;
+        const bool active = m_playing.load(std::memory_order_acquire) && m_sink
+            && m_sink->state() == QAudio::ActiveState && m_sink->error() == QAudio::NoError;
+        const bool rapid = !disableScrub && m_lastSeekToCallTimer.isValid()
+            && m_lastSeekToCallTimer.elapsed() < 50;
+        using Action = playback::AudibleClockTracker::Action;
+        const auto action = m_audibleClock.seek(timelineUs, kind, active, rapid);
+        if (action == Action::Preserve) return;
+
+        // Fix K shares the decoder reset but retains the old sink prefix.
+        // A committed seek always flushes, even within the scrub window.
+        if (action == Action::ResetSink) {
+            m_lastSeekToCallTimer.restart();
+            sinkSnap = m_sink;
+            ioSnap = m_io;
+            restartAfterReset = ioSnap && m_playing.load(std::memory_order_acquire);
+            // An old in-flight callback must not advance the new generation
+            // while reset() runs outside the control mutex.
+            m_resettingSink = sinkSnap != nullptr;
+        }
         m_writeCursorUs.store(timelineUs, std::memory_order_release);
-        // Drop the stale OS-buffered estimate too: sinkSnap->reset() below
-        // empties the OS buffer, so the next readData() will publish a
-        // fresh lag against an empty buffer. Without this reset, the first
-        // audibleClockUs() call after a seek subtracted the pre-seek
-        // bufferedUs from the post-seek cursor.
-        m_audibleLagUs.store(0, std::memory_order_release);
         m_consecutiveStallCallbacks.store(0, std::memory_order_release);
         for (auto *e : qAsConst(m_entries)) {
             if (!e) continue;
@@ -2239,7 +2117,7 @@ void AudioMixer::seekTo(int64_t timelineUs) {
             e->ringHead = (e->reversed && e->reversedPcmPrepared)
                 ? e->ring.size() : 0;
             e->atempoSrcFrameCarry = 0.0;
-            e->ringStartTlUs = timelineUs;
+            e->anchorRing(timelineUs);
             e->eof = e->reversed && e->reversedPcmPrepared;
             // US-FIX-7 (R3): clear both flags. seekEntryToTimeline (called
             // from refillRings once the decode worker wakes) will re-set both
@@ -2248,15 +2126,12 @@ void AudioMixer::seekTo(int64_t timelineUs) {
             e->needsPtsAnchor = false;
             e->postSeekFullDrop = false;
         }
-        sinkSnap = m_sink;
-        ioSnap = m_io;
-        restartAfterReset = (m_io && m_playing.load(std::memory_order_acquire));
     }
     if (sinkSnap) {
         // Drop OS-buffered samples so post-seek audio starts cleanly.
         sinkSnap->reset();
         // US-FIX-3: zero per-track DSP feedback/history on full-restart
-        // seek. The dedup early-returns above keep the sink streaming, so
+        // seek. Deduplicated seeks keep the sink streaming, so
         // they MUST NOT touch DSP state — clearing comb buffers mid-
         // playback would itself click. Here, sinkSnap->reset() has just
         // synchronously cancelled the readData callback, so the audio
@@ -2283,6 +2158,7 @@ void AudioMixer::seekTo(int64_t timelineUs) {
         // clamp bypass. Both fixes are required for a clean post-seek start.
         {
             QMutexLocker lock(&m_controlMutex);
+            m_resettingSink = false;
             for (auto it = m_trackFxProcessors.begin(); it != m_trackFxProcessors.end(); ++it)
                 it.value().resetFeedback();
             for (AudioDecoderEntry *de : qAsConst(m_entries))
@@ -2335,6 +2211,8 @@ void AudioMixer::play() {
         QMutexLocker lock(&m_controlMutex);
         m_playing.store(true, std::memory_order_release);
         ensureSinkLocked();
+        if (!m_sink || m_sink->state() == QAudio::StoppedState)
+            m_audibleClock.reset(masterClockUs());
         sinkSnap = m_sink;
         ioSnap = m_io;
     }
@@ -2369,6 +2247,7 @@ void AudioMixer::pause() {
     {
         QMutexLocker lock(&m_controlMutex);
         m_playing.store(false, std::memory_order_release);
+        m_audibleClock.invalidate(playback::PlaybackDeadlineScheduler::nowNs());
         if (m_sink && m_sink->state() == QAudio::ActiveState)
             sinkSnap = m_sink;
     }
@@ -2381,6 +2260,7 @@ void AudioMixer::stop() {
     {
         QMutexLocker lock(&m_controlMutex);
         m_playing.store(false, std::memory_order_release);
+        m_audibleClock.reset(masterClockUs());
         sinkSnap = m_sink;
     }
     if (sinkSnap) sinkSnap->stop();
@@ -3230,7 +3110,7 @@ bool AudioMixer::ensureSinkLocked() {
     if (m_sink && m_io) return true;
     if (!m_io) {
         m_io = new MixerIODevice(this);
-        m_io->open(QIODevice::ReadOnly);
+        m_io->open(QIODevice::ReadOnly | QIODevice::Unbuffered);
         qInfo() << "AudioMixer: MixerIODevice opened";
     }
     if (!m_sink) {
@@ -3287,6 +3167,14 @@ bool AudioMixer::ensureSinkLocked() {
         // shutdown would dereference a half-destroyed AudioMixer.
         QObject::connect(m_sink, &QAudioSink::stateChanged, this,
             [this](QAudio::State s) {
+                // Ignore queued transitions from a reset already followed by start.
+                if (m_sink && s == m_sink->state() && m_playing.load()) {
+                    QMutexLocker lock(&m_controlMutex);
+                    if (s == QAudio::StoppedState || m_sink->error() != QAudio::NoError)
+                        m_audibleClock.reset(masterClockUs());
+                    else if (s == QAudio::IdleState || s == QAudio::SuspendedState)
+                        m_audibleClock.invalidate(playback::PlaybackDeadlineScheduler::nowNs());
+                }
                 qInfo() << "AudioMixer: sink stateChanged ->" << s
                         << "error=" << (m_sink ? m_sink->error() : QAudio::NoError);
             }, Qt::QueuedConnection);
@@ -3542,7 +3430,7 @@ void AudioMixer::seekEntryToTimeline(AudioDecoderEntry *e, int64_t timelineUs) {
         const qint64 requestedByte = requestedFrame * kBytesPerFrame;
         e->ringHead = static_cast<int>(qBound<qint64>(
             0, requestedByte, e->ring.size()));
-        e->ringStartTlUs = timelineUs;
+        e->anchorRing(timelineUs);
         e->atempoSrcFrameCarry = 0.0;
         e->needsPtsAnchor = false;
         e->postSeekFullDrop = false;
@@ -3588,7 +3476,7 @@ void AudioMixer::seekEntryToTimeline(AudioDecoderEntry *e, int64_t timelineUs) {
     // NOPTS fallback: if first frame PTS is AV_NOPTS_VALUE, resampleAndAppend
     // clears BOTH flags and leaves ringStartTlUs=timelineUs → pre-US-FIX-7
     // behaviour (2 ms/callback residual, no valid-audio loss risk).
-    e->ringStartTlUs = timelineUs;
+    e->anchorRing(timelineUs);
 
     // US-FIX-7 (R8 — defense-in-depth speed/ramp safety gate):
     // seekEntryToTimeline maps timeline→source as a strict 1:1 affine
@@ -3686,7 +3574,7 @@ void AudioMixer::resampleAndAppend(AudioDecoderEntry *e) {
             const int64_t trueTlUs =
                 static_cast<int64_t>(trueTlSec * 1e6);
             const int64_t prevRingStartTlUs = e->ringStartTlUs;
-            e->ringStartTlUs = trueTlUs;
+            e->anchorRing(trueTlUs);
             qInfo() << "US-FIX-7 anchor: framePts=" << framePts
                     << "framePtsSec=" << framePtsSec
                     << "trueTlUs=" << trueTlUs
@@ -3826,16 +3714,19 @@ bool AudioMixer::refillRings() {
     return didWork;
 }
 
-int64_t AudioMixer::audibleClockUs() const {
-    // Lock-free: scheduleNextFrame and correctVideoDriftAgainstAudioClock
-    // call this on every video tick. Locking m_controlMutex here previously
-    // produced heavy contention with MixerIODevice::readData on the audio
-    // worker thread, manifesting as audio underruns and silence. The
-    // audible-lag estimate is published by readData itself so we can read
-    // it via two atomic loads.
-    const int64_t cursor = m_writeCursorUs.load(std::memory_order_acquire);
-    const int64_t lag = m_audibleLagUs.load(std::memory_order_acquire);
-    return qMax<int64_t>(0, cursor - lag);
+AudioMixer::AudibleClockSnapshot AudioMixer::audibleClockSnapshot(int64_t nowMonoNs) const
+{
+    return m_audibleClock.snapshot(nowMonoNs);
+}
+
+AudioMixer::AudibleClockSnapshot AudioMixer::audibleClockSnapshot() const
+{
+    return audibleClockSnapshot(playback::PlaybackDeadlineScheduler::nowNs());
+}
+
+int64_t AudioMixer::audibleClockUs() const
+{
+    return audibleClockSnapshot().audibleUs;
 }
 
 // Retained legacy DSP arithmetic for the Wave 5 same-binary playback oracle.
