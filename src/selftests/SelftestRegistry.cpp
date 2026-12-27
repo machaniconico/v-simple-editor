@@ -232,6 +232,8 @@ int runAvSyncPlaybackSelftest();
 int runAudioAudibleClockSelftest();
 int runPlaybackDeadlineSelftest();
 int runPlaybackStatsSelftest();
+int runPlaybackPerfPolicySelftest();
+int runPlaybackPerfPreviewSelftest();
 int runPlaybackPerfHudSelftest();
 int runRampPlaybackSyncSelftest();
 int runStreamingAuthHarnessSelftest();
@@ -1102,6 +1104,10 @@ const ArgvSelftestEntry kArgvSelftests[] = {
       "Audible PCM queue timing, seek lifecycle and concurrent snapshot consistency" },
     { "playback-stats", "VEDITOR_PLAYBACK_STATS_SELFTEST", runPlaybackStatsSelftest, false,
       "Windowed playback FPS, stage timing, audio offsets and HUD throttling" },
+    { "playback-perf-policy", "VEDITOR_PLAYBACK_PERF_POLICY_SELFTEST", runPlaybackPerfPolicySelftest, false,
+      "Single V1 eligibility and playback canvas sizing" },
+    { "playback-perf-preview", "VEDITOR_PLAYBACK_PERF_PREVIEW_SELFTEST", runPlaybackPerfPreviewSelftest, true,
+      "Decoder surface reuse, single V1 presentation and playback canvas parity" },
     { "playback-perf-hud", "VEDITOR_PLAYBACK_PERF_HUD_SELFTEST", runPlaybackPerfHudSelftest, true,
       "Playback HUD gating, swap coalescing, overlay bounds and upload formats" },
     { "playback-deadline", "VEDITOR_PLAYBACK_DEADLINE_SELFTEST", runPlaybackDeadlineSelftest, false,

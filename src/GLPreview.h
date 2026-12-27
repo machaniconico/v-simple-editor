@@ -318,6 +318,12 @@ public:
     // setVideoSourceTransform(1, 0, 0) and clobbered the drag state.
     void setCompositeBakedMode(bool enabled);
     bool compositeBakedMode() const { return m_compositeBakedMode; }
+    bool hasPlaybackProcessing() const {
+        return !m_cc.isDefault() || m_lutEnabled || m_curvesEnabled || m_chromaEnabled
+            || m_hslqEnabled || m_hueVsSatEnabled || m_maskEnabled
+            || !m_videoEffects.isEmpty() || m_rot3DEnabled || m_projectCamera.camera().trueProjection
+            || m_timecodeBurnInRenderer.settings().enabled;
+    }
     // US-T39 Snap strength adjustment — 0 disables snap, larger values make
     // it pull from farther away. MainWindow persists via QSettings.
     void setSnapStrength(double pixels) { m_snapStrength = qMax(0.0, pixels); }
@@ -381,6 +387,7 @@ private:
     void releaseRegisteredTexturesLocked(bool contextCurrent);
     void closeInteropDevice(bool contextCurrent);
     friend int runPlaybackPerfHudSelftest();
+    friend int runPlaybackPerfPreviewSelftest();
     struct Submission {
         uint64_t serial = 0;
         qint64 timelineUs = -1;

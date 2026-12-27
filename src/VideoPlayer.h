@@ -4,6 +4,8 @@
 #include <QLabel>
 #include <QImage>
 #include <QColor>
+#include "playback/PlaybackSwsBuffer.h"
+#include "playback/PlaybackPerfPolicy.h"
 #include <QPushButton>
 #include <QSlider>
 #include <QTimer>
@@ -481,6 +483,8 @@ private:
     void restartPlaybackDeadline();
     friend int runAvSyncPlaybackSelftest();
     friend int runPlaybackPerfHudSelftest();
+    friend int runPlaybackPerfPreviewSelftest();
+    static int exchangeProxyForTest(int value);
     using PerfPath = playback::PlaybackStatsTracker::PathKind;
     enum class PerfStage { Other, Decode, Compose };
     struct PerfTick {
@@ -557,9 +561,10 @@ private:
     // renderFrameAt; US-2301: on any track), so the GL warps nothing.
     void displayFrame(const QImage &image, bool overlaysAlreadyBaked,
                       qint64 displayTimelineUsec, bool v1StabBaked);
+    enum class DisplayPurpose { Seek, Playback };
     void displaySeekFrameConformed(const QImage &v1Image,
                                    qint64 displayTimelineUsec,
-                                   SeekDisplayMode mode = SeekDisplayMode::Default);
+                                   SeekDisplayMode mode, DisplayPurpose purpose);
 
     // Sequence helpers (Phase A/B). When m_sequence is empty, the player runs
     // in single-file legacy mode and these are unused.
@@ -611,6 +616,8 @@ private:
         AVFormatContext *formatCtx = nullptr;
         AVCodecContext *codecCtx = nullptr;
         SwsContext *swsCtx = nullptr;
+        playback::PlaybackSwsBuffer swsBuffer;
+        bool conversionFailed = false;
         AVFrame *frame = nullptr;
         AVFrame *swFrame = nullptr;
         AVPacket *packet = nullptr;
@@ -781,6 +788,8 @@ private:
     AVFormatContext *m_formatCtx = nullptr;
     AVCodecContext *m_codecCtx = nullptr;
     SwsContext *m_swsCtx = nullptr;
+    playback::PlaybackSwsBuffer m_swsBuffer;
+    bool m_frameGeometryValid = false;
     AVFrame *m_frame = nullptr;
     AVFrame *m_lookahead = nullptr; // uncommitted successor, consumed before the next packet
     AVFrame *m_swFrame = nullptr;
@@ -944,6 +953,8 @@ private:
     // GUI thread only. Display/cache consumers may still share either buffer.
     QImage m_canvasBase;
     QImage m_canvasSpare;
+    playback::PlaybackPerfPolicy::Canvas playbackCanvasConditions(const DecodedLayer &layer) const;
+    bool canPresentDirect(const DecodedLayer &layer, QSize target, int activeCount) const;
     bool prepareCpuCanvas(const QSize &size);
     // Overlay index to skip during compose (-1 = none), toggled by
     // GLPreview edit-started/ended signals.

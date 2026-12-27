@@ -336,34 +336,6 @@ inline int playbackProxyDivisor()
     return expected;
 }
 
-bool scaleFrameToQImagePadded(SwsContext *ctx,
-                              const AVFrame *frame,
-                              AVPixelFormat dstPixFmt,
-                              QImage &image)
-{
-    if (!ctx || !frame || image.isNull())
-        return false;
-
-    const int rowBytes = av_image_get_linesize(dstPixFmt, image.width(), 0);
-    if (rowBytes <= 0 || rowBytes > image.bytesPerLine())
-        return false;
-
-    uint8_t *tmpData[4] = { nullptr, nullptr, nullptr, nullptr };
-    int tmpStride[4] = { 0, 0, 0, 0 };
-    if (av_image_alloc(tmpData, tmpStride, image.width(), image.height(),
-                       dstPixFmt, 64) < 0)
-        return false;
-
-    sws_scale(ctx, frame->data, frame->linesize, 0, frame->height,
-              tmpData, tmpStride);
-    for (int y = 0; y < image.height(); ++y) {
-        std::memcpy(image.scanLine(y), tmpData[0] + y * tmpStride[0],
-                    static_cast<std::size_t>(rowBytes));
-    }
-    av_freep(&tmpData[0]);
-    return true;
-}
-
 bool pixelFormatHasAlpha(AVPixelFormat pixelFormat)
 {
     const AVPixFmtDescriptor *descriptor = av_pix_fmt_desc_get(pixelFormat);
@@ -1572,6 +1544,11 @@ QString formatTimestamp(int64_t positionUs, bool showHours)
         .arg(seconds, 2, 10, QChar('0'));
 }
 
+}
+
+int VideoPlayer::exchangeProxyForTest(int value)
+{
+    return g_playbackProxyPref.exchange(value, std::memory_order_relaxed);
 }
 
 void setPlaybackProxyDivisorPreference(int div)
@@ -3128,6 +3105,8 @@ bool VideoPlayer::tryPromotePoolDecoderTo(int newEntryIdx)
     // canvas. Free target's, leave m_swsCtx null so frameToImage rebuilds.
     if (target->swsCtx) sws_freeContext(target->swsCtx);
     m_swsCtx = nullptr;
+    m_swsBuffer.reset();
+    m_frameGeometryValid = false;
     m_frame = target->frame;
     m_swFrame = target->swFrame;
     m_packet = target->packet;
@@ -3187,6 +3166,7 @@ bool VideoPlayer::tryPromotePoolDecoderTo(int newEntryIdx)
         m_glPreview->setDisplayAspectRatio(
             m_projectOutputSize.isValid() ? effectiveDisplayAspectRatio()
                                           : m_displayAspectRatio);
+#if defined(_WIN32)
         // Architect NIT-1: route GLPreview to the device backing the NEW
         // primary (pool D3D11Device*), not sharedD3D11Device()'s default
         // preference for legacy m_hwDeviceCtx. Without this override the
@@ -3202,6 +3182,7 @@ bool VideoPlayer::tryPromotePoolDecoderTo(int newEntryIdx)
         } else {
             m_glPreview->setSharedD3D11Device(sharedD3D11Device());
         }
+#endif
     }
 
     // target shell is empty — its inner contexts moved to primary or were
@@ -3987,7 +3968,7 @@ bool VideoPlayer::canUseInteropFastPath(const AVFrame *frame) const
 
 void VideoPlayer::displaySeekFrameConformed(const QImage &v1Image,
                                             qint64 displayTimelineUsec,
-                                            SeekDisplayMode mode)
+                                            SeekDisplayMode mode, DisplayPurpose purpose)
 {
     const qint64 timelineUsec =
         resolvedDisplayTimelineUsec(displayTimelineUsec);
@@ -4012,13 +3993,6 @@ void VideoPlayer::displaySeekFrameConformed(const QImage &v1Image,
         displayFrame(v1Image, false, timelineUsec, v1StabBaked);
         return;
     }
-
-    if (m_perfTick.active) {
-        m_perfTick.path = PerfPath::CPU;
-        m_perfTick.canvasDivisor = 1;
-    }
-    QImage canvas(m_projectOutputSize, QImage::Format_ARGB32_Premultiplied);
-    canvas.fill(Qt::black);
 
     const bool fitContain = entry ? entry->fitContain : false;
     const bool fitCover = entry ? entry->fitCover : false;
@@ -4046,6 +4020,27 @@ void VideoPlayer::displaySeekFrameConformed(const QImage &v1Image,
     layer.fitCover = fitCover;
     layer.isFresh = true;
 
+    const bool playbackUse = purpose == DisplayPurpose::Playback && m_playing
+        && !m_seekInProgress && !m_projectOutputSize.isEmpty();
+    QImage seekCanvas;
+    int divisor = 1;
+    if (playbackUse) {
+        const QSize sourceSize = v1Image.size();
+        const auto raster = playback::PlaybackPerfPolicy::canvas(
+            m_projectOutputSize, playbackCanvasConditions(layer),
+            canvasProxyDivisor(), m_adaptiveCanvasDivisor, &sourceSize);
+        divisor = raster.divisor;
+        if (!prepareCpuCanvas(raster.size))
+            return;
+    } else {
+        seekCanvas = QImage(m_projectOutputSize, QImage::Format_ARGB32_Premultiplied);
+    }
+    if (m_perfTick.active) {
+        m_perfTick.path = PerfPath::CPU;
+        m_perfTick.canvasDivisor = divisor;
+    }
+    QImage &canvas = playbackUse ? m_canvasBase : seekCanvas;
+    canvas.fill(Qt::black);
     QVector<DecodedLayer> singleLayer;
     singleLayer.append(layer);
     composeMultiTrackFrameInto(canvas, singleLayer);
@@ -5549,6 +5544,8 @@ void VideoPlayer::resetDecoder()
     m_pendingSeekPrecise = false;
     m_seekInProgress = false;
 
+    m_swsBuffer.reset();
+    m_frameGeometryValid = false;
     if (m_swsCtx) {
         sws_freeContext(m_swsCtx);
         m_swsCtx = nullptr;
@@ -6050,7 +6047,7 @@ bool VideoPlayer::seekInternal(int64_t positionUs, bool displayFrame, bool preci
             if (!reverseTimelineDriven || !m_deferDisplayThisTick)
                 this->displaySeekFrameConformed(
                     displayImage,
-                    sequenceActive() ? m_timelinePositionUs : targetUs, mode);
+                    sequenceActive() ? m_timelinePositionUs : targetUs, mode, DisplayPurpose::Seek);
         }
         m_currentPositionUs = targetUs;
         updatePositionUi();
@@ -6386,6 +6383,10 @@ bool VideoPlayer::presentDecodedFrame(AVFrame *frame, bool displayFrameRequested
         // m_lastV1RawFrame is the dedicated compositor base — it stays a
         // pristine V1 frame regardless of what displayFrame writes back
         // into m_lastSourceFrame later in the pipeline.
+        const auto sar = frame->sample_aspect_ratio;
+        m_frameGeometryValid = (!sar.num || sar.num == sar.den)
+            && !frame->crop_left && !frame->crop_right && !frame->crop_top && !frame->crop_bottom
+            && frame->width == m_codecCtx->width && frame->height == m_codecCtx->height;
         m_lastV1RawFrame = image;
         m_lastSourceFrame = image;
         m_lastSourceFrameHasBakedText = false;
@@ -6414,7 +6415,8 @@ bool VideoPlayer::presentDecodedFrame(AVFrame *frame, bool displayFrameRequested
             }
             // This path displays a non-baked frame.
             m_lastFrameOdtApplied = false;
-            displaySeekFrameConformed(displayImage, displayTimelineUs);
+            displaySeekFrameConformed(displayImage, displayTimelineUs, SeekDisplayMode::Default,
+                                      DisplayPurpose::Playback);
         }
         updatePositionUi(previousPeriodNs, incomingPtsDeltaNs);
     }
@@ -6466,9 +6468,6 @@ QImage VideoPlayer::frameToImage(const AVFrame *frame)
         static_cast<AVPixelFormat>(frame->format));
     const AVPixelFormat dstPixFmt = hdr ? AV_PIX_FMT_RGBA64LE
         : hasAlpha ? AV_PIX_FMT_RGBA : AV_PIX_FMT_RGB24;
-    const QImage::Format qFmt = hdr ? QImage::Format_RGBA64
-        : hasAlpha ? QImage::Format_RGBA8888 : QImage::Format_RGB888;
-
     // Phase 1e proxy: optionally downscale during sws_scale so the
     // destination QImage is 1/N each axis. Compose draws this small
     // image at full canvas dst rect with nearest sampling.
@@ -6476,31 +6475,9 @@ QImage VideoPlayer::frameToImage(const AVFrame *frame)
     const int dstW = qMax(2, frame->width  / proxy);
     const int dstH = qMax(2, frame->height / proxy);
 
-    m_swsCtx = sws_getCachedContext(
-        m_swsCtx,
-        frame->width,
-        frame->height,
-        static_cast<AVPixelFormat>(frame->format),
-        dstW,
-        dstH,
-        dstPixFmt,
-        SWS_BILINEAR,
-        nullptr,
-        nullptr,
-        nullptr);
-
-    if (!m_swsCtx) {
-        qWarning() << "frameToImage: sws_getCachedContext failed";
-        return {};
-    }
-
-    QImage image(dstW, dstH, qFmt);
+    const QImage image = m_swsBuffer.scaleFrameToQImagePadded(
+        m_swsCtx, frame, QSize(dstW, dstH), dstPixFmt);
     if (image.isNull()) {
-        qWarning() << "frameToImage: QImage alloc failed" << dstW << "x" << dstH;
-        return {};
-    }
-
-    if (!scaleFrameToQImagePadded(m_swsCtx, frame, dstPixFmt, image)) {
         qWarning() << "frameToImage: padded sws_scale failed";
         return {};
     }
@@ -6984,6 +6961,88 @@ void VideoPlayer::updateAdaptiveQuality()
     m_adaptiveQualityTier = divisor;
 }
 
+playback::PlaybackPerfPolicy::Canvas
+VideoPlayer::playbackCanvasConditions(const DecodedLayer &layer) const
+{
+    playback::PlaybackPerfPolicy::Canvas c;
+    c.playback = m_playing && !m_seekInProgress && m_pendingSeekMs < 0 && m_playbackSpeed > 0;
+    c.text = !m_textOverlays.isEmpty() || m_textToolActive;
+    c.matte = layer.matteType != TrackMatteType::None || !layer.matteSourceClipId.isEmpty();
+    c.hdr = m_hdrInfo.isHdr || m_hdrInfo.bitDepth > 8 || layer.colorMeta.isHdr
+        || layer.colorMeta.bitDepth > 8 || tlrcompose16::isRgba64Format(layer.rgb.format());
+    c.pixelDependent = layer.fitContain || layer.fitCover || !layer.layerStyle.isIdentity()
+        || !layer.parentClipId.isEmpty() || layer.parentHit || layer.isNullObject
+        || layer.videoScale != 1 || layer.videoDx != 0 || layer.videoDy != 0
+        || layer.rotation2DDegrees != 0 || layer.isVfxFootage
+        || m_acesPipeline.enabled || m_stillCompareGlBypassActive || stillCompareActive() || m_onionSkin.enabled
+        || m_exposureAidMode != exposureaid::AidMode::None
+        || m_safeZonePlatform != safezone::Platform::None || m_regionPickerActive
+        || m_wbEyedropperActive || !m_fullPreviewEffects.isEmpty()
+        || !m_previewEffects.isEmpty() || !m_gpuPreviewEffects.isEmpty()
+        || m_previewGlowEnabled || m_previewBloomEnabled || m_previewChromAbEnabled
+        || m_previewLightWrapEnabled || m_previewSharpen || m_previewBlur || m_previewLens
+        || m_previewRot3DX || m_previewRot3DY || m_previewRot3DZ
+        || (m_glPreview && m_glPreview->hasPlaybackProcessing());
+    if (layer.sequenceIdx >= 0 && layer.sequenceIdx < m_sequence.size()) {
+        const auto &entry = m_sequence.at(layer.sequenceIdx);
+        c.pixelDependent |= !entry.stabilizerKeyframes.isEmpty()
+            || entry.leadInType != TransitionType::None || entry.trailOutType != TransitionType::None
+            || timeline_nesting::isSequenceClipFilePath(entry.filePath);
+        const Timeline *timeline = previewTimeline();
+        const auto *clip = clipForPlaybackEntry(timeline, entry);
+        if (timeline && !clip)
+            c.pixelDependent = true;
+        if (clip) {
+            c.text |= clip->textManager.count() > 0;
+            c.pixelDependent |= clip->isAdjustment || clip->isSequenceReference()
+                || !clip->shapes.isEmpty() || clip->is3DLayer || !clip->layer3D.isDefault()
+                || !clip->text3DConfig.isEmpty()
+                || !clip->brushData.isEmpty() || !clip->nodeGraphJson.isEmpty()
+                || clip->motionBlurEnabled || clipanim::hasAnyDynamicTransform(*clip)
+                || !clip->speedRamp.isIdentity() || !clip->expressions.isEmpty()
+                || clip->wiggle.enabled || clip->autoOrientEnabled || clip->autoOrientToCamera
+                || !clip->keyframes.tracks().isEmpty() || !clip->keyframes.stringTracks().isEmpty()
+                || !clip->effects.isEmpty() || !clip->stabilizerKeyframes.isEmpty()
+                || clip->hasMask() || clip->hasPuppetPins() || clip->hasMeshWarp()
+                || clip->hasLut() || !clip->colorCorrection.isDefault()
+                || !clip->cameraRaw.isDefault() || clip->colorCurves.hasCurves()
+                || clip->hslSecondary.isActive() || clip->hasTimeRemap() || clip->reversed;
+        }
+    }
+    return c;
+}
+
+bool VideoPlayer::canPresentDirect(const DecodedLayer &layer, QSize target, int activeCount) const
+{
+    if (!m_codecCtx || !m_frameGeometryValid || m_activeEntry < 0
+        || m_activeEntry >= m_sequence.size() || layer.sequenceIdx != m_activeEntry
+        || !layer.isFresh || layer.rgb.cacheKey() != m_lastV1RawFrame.cacheKey())
+        return false;
+    const auto &entry = m_sequence.at(m_activeEntry);
+    playback::PlaybackPerfPolicy::Direct d;
+    d.canvas = playbackCanvasConditions(layer);
+    d.source = QSize(m_codecCtx->width, m_codecCtx->height);
+    d.decoded = layer.rgb.size();
+    d.output = m_projectOutputSize;
+    d.target = target;
+    d.activeCount = activeCount;
+    d.forward = entry.speed > 0
+        && (m_activeEntry >= m_speedRamps.size() || m_speedRamps.at(m_activeEntry).isIdentity());
+    d.primaryV1 = layer.sourceTrack == 0;
+    d.opaqueRgb = layer.rgb.format() == QImage::Format_RGB888 && !layer.rgb.hasAlphaChannel();
+    d.squarePixels = d.source.height() > 0
+        && qFuzzyCompare(m_displayAspectRatio, double(d.source.width()) / d.source.height());
+    d.identity = layer.opacity == 1 && layer.blendMode == BlendMode::Normal
+        && layer.videoScale == 1 && layer.videoDx == 0 && layer.videoDy == 0
+        && layer.rotation2DDegrees == 0 && layer.parentClipId.isEmpty();
+    d.transition = entry.leadInType != TransitionType::None || entry.trailOutType != TransitionType::None;
+    d.keyed = !entry.stabilizerKeyframes.isEmpty();
+    d.effects = !layer.colorMeta.isDefault() || hasClipLocalCpuFxAt(m_timelinePositionUs);
+    d.fitContain = layer.fitContain;
+    d.fitCover = layer.fitCover;
+    return playback::PlaybackPerfPolicy::canDirect(d);
+}
+
 bool VideoPlayer::prepareCpuCanvas(const QSize &size)
 {
     constexpr auto format = QImage::Format_ARGB32_Premultiplied;
@@ -7311,6 +7370,7 @@ void VideoPlayer::handlePlaybackTick()
     };
 
     bool advanced = false;
+    bool forwardDecode = false;
     bool decoderEof = false;
     if (m_playbackSpeed >= 0.0) {
         const bool activeReversed = sequenceActive()
@@ -7377,6 +7437,7 @@ void VideoPlayer::handlePlaybackTick()
                 advanced = decodeCatchupFrame(&decoderEof);
             else
                 advanced = decodeNextFrame(true, &decoderEof);
+            forwardDecode = advanced && m_activeEntry == entry;
             if (singleV1 && !path.resyncing && !willComposite && !nestedSequenceActive
                 && advanced && m_activeEntry == entry && m_lastPresentedMonoNs >= 0
                 && m_lastDecodedFramePtsUs > previousPts && m_timelinePositionUs > previousTimeline
@@ -7483,18 +7544,21 @@ void VideoPlayer::handlePlaybackTick()
         // 再 tick や同一位置反復でのみ hit する純最適化。displayFrame 発火回数は不変
         // (この tick も最大 1 frame)。テキストオーバーレイ時は合成解像度が等倍なので
         // size キーもそれに合わせる。
+        // Resolve the existing multi-track raster once for both lookup and composition.
+        // Text placement is in project pixels. Other layers retain the adaptive GPU/CPU tier.
+        using Policy = playback::PlaybackPerfPolicy;
+        const Policy::Canvas conditions{true, !m_textOverlays.isEmpty()};
+        const QSize output = m_projectOutputSize.isValid()
+            ? m_projectOutputSize : QSize(m_canvasWidth, m_canvasHeight);
+        const auto [canvasSize, canvasProxy] = Policy::canvas(
+            output, conditions, canvasProxyDivisor(), m_adaptiveCanvasDivisor);
         bool servedFromCache = false;
         if (m_adaptivePreviewEnabled) {
-            const int cacheProxy = m_textOverlays.isEmpty()
-                ? (canvasProxyDivisor() * m_adaptiveCanvasDivisor) : 1;
-            const QSize cacheCanvasBase = m_projectOutputSize.isValid()
-                ? m_projectOutputSize
-                : QSize(m_canvasWidth, m_canvasHeight);
             playback::CompositeFrameKey hitKey;
             hitKey.timelineRevision = m_timelineRevision;
             hitKey.timeMs       = m_timelinePositionUs / 1000;
-            hitKey.width        = qMax(2, cacheCanvasBase.width()  / cacheProxy);
-            hitKey.height       = qMax(2, cacheCanvasBase.height() / cacheProxy);
+            hitKey.width        = canvasSize.width();
+            hitKey.height       = canvasSize.height();
             hitKey.qualityTier  = m_adaptiveQualityTier;
             hitKey.useProxy     = (m_proxyDivisor > 1) || (playbackProxyDivisor() > 1);
             QImage cached;
@@ -7507,7 +7571,7 @@ void VideoPlayer::handlePlaybackTick()
                 // Cache hits can re-serve ODT-baked frames; without a cached baked flag, paused same-playhead hits can double-apply ACES.
                 if (m_perfTick.active) {
                     m_perfTick.path = PerfPath::Cache;
-                    m_perfTick.canvasDivisor = cacheProxy;
+                    m_perfTick.canvasDivisor = canvasProxy;
                 }
                 displayFrame(cached, false, m_timelinePositionUs, cachedV1StabBaked);
                 servedFromCache = true;
@@ -7796,41 +7860,25 @@ void VideoPlayer::handlePlaybackTick()
         if (veditor::parentingEnabledFromEnv())
             resolveDecodedLayerParentSources(layers, previewTimeline,
                                              m_timelinePositionUs);
-        // Phase 1e Win #9 — canvas proxy (rationale + invariants
-        // in canvasProxyDivisor() at top of file). m_textOverlays
-        // runtime gate keeps text overlays on the full-res path so
-        // composeFrameWithOverlays paints text at correct coords.
-        // ADAPTIVE-1: 既存の env ベース canvasProxyDivisor() に policy が決めた
-        // 追加縮小係数 (m_adaptiveCanvasDivisor: 1/2/4) を乗算する。テキスト
-        // オーバーレイがある場合は座標ずれ回避のため従来どおり等倍 (1) 固定。
-        // m_adaptivePreviewEnabled=false 時は m_adaptiveCanvasDivisor=1 なので
-        // 従来挙動とビット同一。
-        const int canvasProxy = m_textOverlays.isEmpty()
-                                ? (canvasProxyDivisor() * m_adaptiveCanvasDivisor)
-                                : 1;
-        const QSize outputCanvasBase = m_projectOutputSize.isValid()
-            ? m_projectOutputSize
-            : QSize(m_canvasWidth, m_canvasHeight);
-        const int canvasW = qMax(2, outputCanvasBase.width()  / canvasProxy);
-        const int canvasH = qMax(2, outputCanvasBase.height() / canvasProxy);
-        if (m_parentAdmissionObservation) {
-            recordParentAdmissionForTest("multi-track", layers,
-                                         QSize(canvasW, canvasH));
-        }
-        // US-2203: with other layers every keyed layer (US-2301: any track) is
-        // stabilized here, before the fit, for every composite below (GPU input
-        // included).
-        const bool v1StabBaked = warpV1ForCpuComposite(layers);
-        for (DecodedLayer &L : layers) {
-            {
+        if (m_parentAdmissionObservation)
+            recordParentAdmissionForTest("multi-track", layers, canvasSize);
+
+        // Check the post-decode active set, including entries that failed to harvest.
+        const bool direct = forwardDecode && layers.size() == 1 && activeIdxs.size() == 1
+            && activeIdxs.front() == m_activeEntry && activeAdjustments.isEmpty()
+            && !nestedSequenceActiveNow && canPresentDirect(layers.front(), canvasSize, activeIdxs.size());
+        // The raw RGB is pixel-equivalent to a baked canvas only in this case.
+        // Preserve the edit transform, and keep raw images out of the composite LRU.
+        const bool v1StabBaked = !direct && warpV1ForCpuComposite(layers);
+        if (!direct) {
+            for (DecodedLayer &L : layers) {
                 double insetFw = 1.0, insetFh = 1.0;
-                if (L.fitContain && !L.fitCover) {
+                if (L.fitContain && !L.fitCover)
                     snsfit::containContentInset(L.rgb.size(), m_projectOutputSize, insetFw, insetFh);
-                }
                 if (m_glPreview)
                     m_glPreview->setVideoContentInset(insetFw, insetFh);
+                L.rgb = snsfit::maybeFit(L.rgb, L.fitContain, L.fitCover, m_projectOutputSize);
             }
-            L.rgb = snsfit::maybeFit(L.rgb, L.fitContain, L.fitCover, m_projectOutputSize);
         }
         const bool layerStylePresent =
             std::any_of(layers.cbegin(), layers.cend(),
@@ -7841,13 +7889,22 @@ void VideoPlayer::handlePlaybackTick()
                                     || layerStylePresent;
         QImage composed;
         bool usedCpuCanvas = false;
-        if (needsComposite) {
+        if (direct) {
+            composed = layers.front().rgb;
+            if (m_glPreview)
+                m_glPreview->setVideoContentInset(1, 1);
+            if (m_perfTick.active) {
+                m_perfTick.path = PerfPath::Direct;
+                m_perfTick.canvasDivisor = canvasProxy;
+            }
+            if (traceTick)
+                m_tickTraceDecodeNs += tickTimer.nsecsElapsed() - sectionMark;
+        } else if (needsComposite) {
             if (traceTick) {
                 m_tickTraceDecodeNs += tickTimer.nsecsElapsed() - sectionMark;
                 sectionMark = tickTimer.nsecsElapsed();
             }
             // Try GPU at the same adaptive resolution before touching CPU buffers.
-            const QSize canvasSize(canvasW, canvasH);
             const bool adjustmentClipPresent = !activeAdjustments.isEmpty();
             const bool trackMattePresent = hasDecodedTrackMatte(layers);
             const bool canTryGpuComposite =
@@ -7884,11 +7941,11 @@ void VideoPlayer::handlePlaybackTick()
         if (usedCpuCanvas || !composed.isNull()) {
             // Avoid applying the viewport transform twice. Keep the edit
             // target's transform intact for the drag handles.
-            if (m_glPreview)
-                setCompositeBakedModeForDisplay(true);
+            setCompositeBakedModeForDisplay(true);
             const QImage &frame = usedCpuCanvas ? m_canvasBase : composed;
             QImage recycled;
-            cachePreviewComposite(frame, v1StabBaked, usedCpuCanvas ? &recycled : nullptr);
+            if (!direct)
+                cachePreviewComposite(frame, v1StabBaked, usedCpuCanvas ? &recycled : nullptr);
             if (!recycled.isNull())
                 m_canvasSpare = std::move(recycled);
             displayFrame(frame, false, m_timelinePositionUs, v1StabBaked);
@@ -8580,6 +8637,7 @@ void VideoPlayer::closeTrackDecoder(TrackDecoder *d)
     if (!d)
         return;
     // sws first since it doesn't depend on codec lifetime.
+    d->swsBuffer.reset();
     if (d->swsCtx) {
         sws_freeContext(d->swsCtx);
         d->swsCtx = nullptr;
@@ -9160,7 +9218,8 @@ bool VideoPlayer::decodePoolFrame(TrackDecoder *d, bool ensureRgb)
     if (!d || !d->formatCtx || !d->codecCtx || !d->packet || !d->frame)
         return false;
 
-    const auto receiveFrame = [this, d, ensureRgb]() -> bool {
+    d->conversionFailed = false;
+    const auto receiveFrame = [d, ensureRgb]() -> bool {
         // avcodec_receive_frame doesn't always reset the frame before
         // writing — leftover side-data buffers from a prior frame can
         // leak the HW-frame ref it overwrites. Explicit unref makes the
@@ -9207,6 +9266,8 @@ bool VideoPlayer::decodePoolFrame(TrackDecoder *d, bool ensureRgb)
         }
 
         // HW->SW transfer if the decoder is on D3D11VA.
+        // A conversion error must not turn into a sticky EOF frame.
+        d->conversionFailed = true;
         AVFrame *displayable = d->frame;
         if (d->hwPixFmt != AV_PIX_FMT_NONE && d->frame->format == d->hwPixFmt) {
             if (!d->swFrame)
@@ -9230,35 +9291,15 @@ bool VideoPlayer::decodePoolFrame(TrackDecoder *d, bool ensureRgb)
             static_cast<AVPixelFormat>(displayable->format));
         const AVPixelFormat dstPixFmt = wantHdr ? AV_PIX_FMT_RGBA64LE
             : hasAlpha ? AV_PIX_FMT_RGBA : AV_PIX_FMT_RGB24;
-        const QImage::Format qFmt = wantHdr ? QImage::Format_RGBA64
-            : hasAlpha ? QImage::Format_RGBA8888 : QImage::Format_RGB888;
-
         const int proxy = playbackProxyDivisor();
         const int dstW = qMax(2, displayable->width  / proxy);
         const int dstH = qMax(2, displayable->height / proxy);
 
-        d->swsCtx = sws_getCachedContext(
-            d->swsCtx,
-            displayable->width,
-            displayable->height,
-            static_cast<AVPixelFormat>(displayable->format),
-            dstW,
-            dstH,
-            dstPixFmt,
-            SWS_BILINEAR,
-            nullptr,
-            nullptr,
-            nullptr);
-
-        if (!d->swsCtx)
-            return false;
-
-        QImage image(dstW, dstH, qFmt);
+        const QImage image = d->swsBuffer.scaleFrameToQImagePadded(
+            d->swsCtx, displayable, QSize(dstW, dstH), dstPixFmt);
         if (image.isNull())
             return false;
-
-        if (!scaleFrameToQImagePadded(d->swsCtx, displayable, dstPixFmt, image))
-            return false;
+        d->conversionFailed = false;
 
         // Commit position + frame only after the full pipeline succeeded.
         d->currentPositionUs = positionUs;
@@ -9270,7 +9311,7 @@ bool VideoPlayer::decodePoolFrame(TrackDecoder *d, bool ensureRgb)
     if (receiveFrame())
         return true;
 
-    while (av_read_frame(d->formatCtx, d->packet) >= 0) {
+    while (!d->conversionFailed && av_read_frame(d->formatCtx, d->packet) >= 0) {
         if (d->packet->stream_index != d->videoStreamIndex) {
             av_packet_unref(d->packet);
             continue;
@@ -9283,7 +9324,7 @@ bool VideoPlayer::decodePoolFrame(TrackDecoder *d, bool ensureRgb)
             return true;
     }
 
-    if (avcodec_send_packet(d->codecCtx, nullptr) >= 0 && receiveFrame())
+    if (!d->conversionFailed && avcodec_send_packet(d->codecCtx, nullptr) >= 0 && receiveFrame())
         return true;
 
     return false;
@@ -9314,6 +9355,7 @@ bool VideoPlayer::runOverlayDecodeForDecoder(TrackDecoder *d,
         return false;
 
     const int64_t halfFrame = qMax<int64_t>(1, d->frameDurationUs / 2);
+    const auto originalPosition = d->currentPositionUs;
     const int64_t drift = expectedFileLocalUs - d->currentPositionUs;
 
     // Case B: large drift (rewind / non-1x speed mismatch / post-seek). Re-seek.
@@ -9321,7 +9363,7 @@ bool VideoPlayer::runOverlayDecodeForDecoder(TrackDecoder *d,
         || (d->firstFrameDecoded
             && (drift < -halfFrame * 2
                 || drift > d->frameDurationUs * 4))) {
-        const int64_t targetUs = qBound<int64_t>(clipInUs, expectedFileLocalUs, clipOutUs);
+        const int64_t targetUs = qBound<qint64>(clipInUs, expectedFileLocalUs, clipOutUs);
         av_seek_frame(d->formatCtx, -1, targetUs, AVSEEK_FLAG_BACKWARD);
         avcodec_flush_buffers(d->codecCtx);
         d->currentPositionUs = targetUs;
@@ -9348,6 +9390,12 @@ bool VideoPlayer::runOverlayDecodeForDecoder(TrackDecoder *d,
             break;
         }
     }
+    if (d->conversionFailed) {
+        d->currentPositionUs = originalPosition;
+        d->firstFrameDecoded = false;
+        d->lastFrameRgb = {};
+        return false;
+    }
     return ok;
 }
 
@@ -9358,7 +9406,7 @@ bool VideoPlayer::finalizeOverlayFromDecoder(const PlaybackEntry &e, int seqIdx,
                                               TrackDecoder *d, bool decodedOk,
                                               DecodedLayer *out) const
 {
-    if (!out || !d)
+    if (!out || !d || d->conversionFailed)
         return false;
 
     QSize sourceSize;
