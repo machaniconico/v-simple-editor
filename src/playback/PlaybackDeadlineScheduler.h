@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 
 namespace speedramp { struct SpeedRamp; }
 
@@ -26,13 +27,17 @@ public:
         return present();
     }
 
+    // Evaluate once, after source mapping and before timer rounding.
+    using SyncAdjustment = std::function<int64_t(double periodNs, bool overrun)>;
+    int64_t lastSyncAdjustNs() const { return m_lastSyncAdjustNs; }
+
     // Return the delay in ms, or -1 if inactive or already scheduled.
-    int advanceFixed(int64_t nowNs, double speed);
-    int advanceVariable(int64_t nowNs, double periodNs);
+    int advanceFixed(int64_t nowNs, double speed, const SyncAdjustment &sync = {});
+    int advanceVariable(int64_t nowNs, double periodNs, const SyncAdjustment &sync = {});
     int advanceSource(int64_t nowNs, double playbackSpeed, double clipSpeed,
                       int64_t sourceUs, int64_t clipInUs, const speedramp::SpeedRamp *ramp,
                       double ptsPeriodNs = 0, double rawFrameDurationNs = 0,
-                      double tickNs = 0.0);
+                      double tickNs = 0.0, const SyncAdjustment &sync = {});
     int64_t timelineStepUs(double playbackSpeed);
     int64_t finalFrameSourceSpanUs(double lastFramePeriodNs) const;
     int64_t finalFrameEndSourceUs(int64_t currentPositionUs, int64_t lastDecodedFramePtsUs,
@@ -53,7 +58,7 @@ public:
     double sourcePeriodNs() const { return 1e9 * m_fpsDen / m_fpsNum; }
 
 private:
-    int arm(int64_t nowNs, int64_t incrementNs, double periodNs);
+    int arm(int64_t nowNs, int64_t incrementNs, double periodNs, const SyncAdjustment &sync);
     void carryFraction();
     bool isSaneSourcePeriod(double periodNs) const;
 
@@ -62,6 +67,7 @@ private:
     bool m_active = false;
     bool m_pending = false;
     uint64_t m_token = 0;
+    int64_t m_lastSyncAdjustNs = 0;
     int64_t m_deadlineNs = 0;
     int64_t m_remainder = 0;
     int64_t m_divisor = 1;

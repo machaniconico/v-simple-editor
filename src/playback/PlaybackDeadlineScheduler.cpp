@@ -18,6 +18,7 @@ void PlaybackDeadlineScheduler::invalidate()
 {
     ++m_token;
     m_pending = m_active = false;
+    m_lastSyncAdjustNs = 0;
     m_remainder = 0;
     m_fractionNs = m_stepFractionUs = 0;
     m_rampEndUs = -1;
@@ -51,7 +52,7 @@ void PlaybackDeadlineScheduler::carryFraction()
     m_remainder = 0;
 }
 
-int PlaybackDeadlineScheduler::advanceFixed(int64_t now, double speed)
+int PlaybackDeadlineScheduler::advanceFixed(int64_t now, double speed, const SyncAdjustment &sync)
 {
     if (!m_active || m_pending || !(speed > 0))
         return -1;
@@ -59,7 +60,7 @@ int PlaybackDeadlineScheduler::advanceFixed(int64_t now, double speed)
     // fits int64_t. Only the remainder, never a frame count, accumulates.
     const double quarters = speed * 4;
     if (quarters > 1024 || quarters != std::floor(quarters))
-        return advanceVariable(now, sourcePeriodNs() / speed);
+        return advanceVariable(now, sourcePeriodNs() / speed, sync);
 
     const int64_t divisor = m_fpsNum * static_cast<int64_t>(quarters);
     if (divisor != m_divisor) {
@@ -73,10 +74,10 @@ int PlaybackDeadlineScheduler::advanceFixed(int64_t now, double speed)
     const int64_t numerator = 4'000'000'000LL * m_fpsDen;
     const int64_t total = numerator + m_remainder;
     m_remainder = total % divisor;
-    return arm(now, total / divisor, static_cast<double>(numerator) / divisor);
+    return arm(now, total / divisor, static_cast<double>(numerator) / divisor, sync);
 }
 
-int PlaybackDeadlineScheduler::advanceVariable(int64_t now, double periodNs)
+int PlaybackDeadlineScheduler::advanceVariable(int64_t now, double periodNs, const SyncAdjustment &sync)
 {
     if (!m_active || m_pending || !(periodNs > 0) || !std::isfinite(periodNs))
         return -1;
@@ -84,7 +85,7 @@ int PlaybackDeadlineScheduler::advanceVariable(int64_t now, double periodNs)
     const double total = periodNs + m_fractionNs;
     const auto whole = static_cast<int64_t>(total);
     m_fractionNs = total - whole;
-    return arm(now, whole, periodNs);
+    return arm(now, whole, periodNs, sync);
 }
 
 bool PlaybackDeadlineScheduler::isSaneSourcePeriod(double periodNs) const
@@ -122,7 +123,7 @@ int PlaybackDeadlineScheduler::advanceSource(int64_t now, double speed, double c
                                              int64_t sourceUs, int64_t clipInUs,
                                              const speedramp::SpeedRamp *ramp,
                                              double ptsPeriodNs, double rawFrameDurationNs,
-                                             double tickNs)
+                                             double tickNs, const SyncAdjustment &sync)
 {
     if (!m_active || m_pending || !std::isfinite(speed) || speed == 0 || !(clipSpeed > 0))
         return -1;
@@ -176,12 +177,12 @@ int PlaybackDeadlineScheduler::advanceSource(int64_t now, double speed, double c
         m_rampEndFractionUs = endFractionUs;
         const double intervalUs = reverse ? -mappedUs : mappedUs;
         if (intervalUs > 0)
-            return advanceVariable(now, intervalUs * 1000.0 / speed);
+            return advanceVariable(now, intervalUs * 1000.0 / speed, sync);
     } else {
         m_rampEndUs = -1;
     }
-    return usePts ? advanceVariable(now, period / (speed * clipSpeed))
-                  : advanceFixed(now, speed * clipSpeed);
+    return usePts ? advanceVariable(now, period / (speed * clipSpeed), sync)
+                  : advanceFixed(now, speed * clipSpeed, sync);
 }
 
 int64_t PlaybackDeadlineScheduler::timelineStepUs(double speed)
@@ -241,11 +242,18 @@ bool PlaybackDeadlineScheduler::acceptsReprojection(int64_t deltaUs, double clip
     return deltaUs >= -acceptUs && deltaUs <= acceptUs;
 }
 
-int PlaybackDeadlineScheduler::arm(int64_t now, int64_t increment, double period)
+int PlaybackDeadlineScheduler::arm(int64_t now, int64_t increment, double period, const SyncAdjustment &sync)
 {
     m_pending = true;
     ++m_token;
     m_deadlineNs += increment;
+    const bool overrun = m_deadlineNs < now;
+    m_lastSyncAdjustNs = sync ? sync(period, overrun) : 0;
+    // Keep the rational phase independent of sync. Never turn a short
+    // remaining wait into an overrun or shorten the recovery floor.
+    if (overrun || m_deadlineNs + m_lastSyncAdjustNs < now)
+        m_lastSyncAdjustNs = 0;
+    m_deadlineNs += m_lastSyncAdjustNs;
     const int64_t remaining = m_deadlineNs - now;
     if (remaining < 0) {
         if (-remaining > 2 * period) {

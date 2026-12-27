@@ -406,6 +406,7 @@ signals:
 
 private:
     friend class MixerIODevice;
+    friend int runAvSyncPlaybackSelftest();
     friend class AudioDecodeRunner;
 
 public:

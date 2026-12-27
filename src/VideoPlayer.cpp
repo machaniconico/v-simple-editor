@@ -2803,6 +2803,9 @@ bool VideoPlayer::seekToTimelineUs(int64_t timelineUs, bool precise, bool contin
     }
     m_suppressUiUpdates = prevSuppress;
 
+    if (precise && !continuousBoundary)
+        m_avSync.resetGuard(playback::PlaybackDeadlineScheduler::nowNs());
+
     // The committed seek or boundary tick owns the next timer reservation.
     // Audio side stays in step via the mixer's master clock — a seek
     // updates m_writeCursorUs and lazily re-seeks every active entry.
@@ -3334,6 +3337,7 @@ void VideoPlayer::play()
         }
     }
 
+    m_avSync.resetGuard(playback::PlaybackDeadlineScheduler::nowNs());
     m_playing = true;
     updatePlayButton();
     emit stateChanged(true);
@@ -3777,6 +3781,8 @@ void VideoPlayer::setPlaybackSpeed(double speed)
     const double absSpeed = qBound(0.25, std::abs(speed), 16.0);
     const double newSpeed = speed < 0.0 ? -absSpeed : absSpeed;
     const bool changed = newSpeed != prevSpeed;
+    if (std::abs(prevSpeed - 1.0) >= 1e-6 && std::abs(newSpeed - 1.0) < 1e-6)
+        m_avSync.resetGuard(playback::PlaybackDeadlineScheduler::nowNs());
     m_playbackSpeed = newSpeed;
     emit playbackSpeedChanged(m_playbackSpeed);
 
@@ -4412,11 +4418,13 @@ void VideoPlayer::presentDisplay(const QImage &composed, qint64 timelineUsec,
         undotrace::log("displayFrame:beforeGL");
         emit aboutToDisplayGlFrame(timelineUsec);
         m_glPreview->displayFrame(display);
+        recordPresentation(timelineUsec);
         undotrace::log("displayFrame:afterGL");
     } else {
         const QSize targetSize = fittedDisplaySize(m_videoDisplay->size());
         const QPixmap pixmap = QPixmap::fromImage(display);
         m_videoDisplay->setPixmap(pixmap.scaled(targetSize, Qt::IgnoreAspectRatio, Qt::SmoothTransformation));
+        recordPresentation(timelineUsec);
     }
 }
 
@@ -5525,6 +5533,7 @@ void VideoPlayer::restartPlaybackDeadline()
     if (!m_playing)
         return;
     m_playbackTimer->stop();
+    m_lastPresentedMonoNs = -1;
     m_deadline.reset(playback::PlaybackDeadlineScheduler::nowNs());
     scheduleNextFrame();
 }
@@ -5541,19 +5550,34 @@ bool VideoPlayer::timelineDrivenEntry() const
         || timelineHasActiveReversedSequenceReference(timeline, m_timelinePositionUs);
 }
 
+void VideoPlayer::recordPresentation(int64_t timelineUs)
+{
+    if (!m_playbackTickInProgress || !sequenceActive())
+        return;
+    m_lastPresentedMonoNs = playback::PlaybackDeadlineScheduler::nowNs();
+    m_lastPresentedTimelineUs = timelineUs;
+}
+
 void VideoPlayer::scheduleNextFrame(bool walking)
 {
     if (!m_playing || !m_playbackTimer || m_pendingSeekMs >= 0 || m_seekInProgress)
         return;
 
-    // Phase 2A uses only the monotonic frame clock. No audio correction
-    // or extra decode is applied to these presentation intervals.
     using Scheduler = playback::PlaybackDeadlineScheduler;
+    const auto sync = [this, walking](double periodNs, bool overrun) -> int64_t {
+        if (overrun || walking || !m_mixer || m_lastPresentedMonoNs < 0
+            || m_avSync.mode() == playback::AvSyncMode::Off)
+            return 0;
+        const auto audio = m_mixer->audibleClockSnapshot(m_lastPresentedMonoNs);
+        return m_avSync.computeAdjustment(audio, m_lastPresentedMonoNs, m_lastPresentedTimelineUs,
+                                          periodNs, overrun, m_playbackSpeed, sequenceActive(),
+                                          m_playing, walking);
+    };
     int delay;
     if (m_playbackSpeed > 0 && (walking || timelineDrivenEntry()
                                 || isTimelinePositionInGap(m_timelinePositionUs))) {
         // timelineStepUs already includes the transport multiplier.
-        delay = m_deadline.advanceFixed(Scheduler::nowNs(), 1.0);
+        delay = m_deadline.advanceFixed(Scheduler::nowNs(), 1.0, sync);
     } else {
         double clipSpeed = 1.0;
         const speedramp::SpeedRamp *ramp = nullptr;
@@ -5578,7 +5602,7 @@ void VideoPlayer::scheduleNextFrame(bool walking)
         }
         delay = m_deadline.advanceSource(Scheduler::nowNs(), m_playbackSpeed, clipSpeed,
                                          rampSourceUs, clipInUs, ramp, m_ptsPeriodNs,
-                                         m_lastRawFrameDurationNs, tickNs);
+                                         m_lastRawFrameDurationNs, tickNs, sync);
     }
     if (delay >= 0) {
         m_timerToken = m_deadline.token();
@@ -6068,6 +6092,7 @@ bool VideoPlayer::presentDecodedFrame(AVFrame *frame, bool displayFrameRequested
                 }
                 m_glPreview->displayD3D11Frame(ref.texture, ref.subresource,
                                                ref.width, ref.height);
+                recordPresentation(fileLocalToTimelineUs(m_activeEntry, positionUs));
                 updatePositionUi(previousPeriodNs, incomingPtsDeltaNs);
                 return true;
             }
@@ -6625,15 +6650,11 @@ void VideoPlayer::recordTickTrace(qint64 workNs)
         << "[tick] ticks=" << m_tickTraceCount
         << " workMs=" << nsToMs(m_tickTraceWorkNs)
         << " decodeMs=" << nsToMs(m_tickTraceDecodeNs)
-        << " composeMs=" << nsToMs(m_tickTraceComposeNs)
-        << " driftMs=" << nsToMs(m_tickTraceDriftNs)
-        << " skipped=" << m_tickTraceSkipped;
+        << " composeMs=" << nsToMs(m_tickTraceComposeNs);
     m_tickTraceCount = 0;
     m_tickTraceWorkNs = 0;
     m_tickTraceDecodeNs = 0;
     m_tickTraceComposeNs = 0;
-    m_tickTraceDriftNs = 0;
-    m_tickTraceSkipped = 0;
 }
 
 void VideoPlayer::updateAdaptiveQuality()
@@ -6716,6 +6737,8 @@ void VideoPlayer::handlePlaybackTick()
         return;
 
     const QScopedValueRollback<bool> tickInProgress(m_playbackTickInProgress, true);
+    // A gap or failed decode must never reuse the preceding presentation.
+    m_lastPresentedMonoNs = -1;
 
     m_lastFrameOdtApplied = false;
 
@@ -7822,6 +7845,7 @@ void VideoPlayer::handlePlaybackTick()
             }
             if (traceTick) recordTickTrace(tickTimer.nsecsElapsed());
             reportStallIfSlow();
+            m_lastPresentedMonoNs = -1;
             scheduleNextFrame(/*walking=*/true);
             return;
         }

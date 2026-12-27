@@ -29,6 +29,7 @@
 #include "OnionSkin.h"     // ONION-SKIN: 前後フレーム半透明オーバーレイ (プレビュー表示専用)
 #include "StillCompare.h"  // STILLS-WIPE: 保存スチル比較 (プレビュー表示専用)
 #include "playback/PlaybackDeadlineScheduler.h"
+#include "playback/AvSyncController.h"
 #include "playback/CompositeFrameCache.h"     // ADAPTIVE-1: 合成フレーム LRU キャッシュ
 #include "playback/PlaybackQualityPolicy.h"   // ADAPTIVE-1: 再生品質ヒステリシスポリシー
 #include "playback/GpuLayerCompositor.h"      // STAGE3-GPU: マルチトラック GPU 合成 (既定 OFF)
@@ -477,6 +478,8 @@ private:
     void setupUI();
     void resetDecoder();
     void restartPlaybackDeadline();
+    friend int runAvSyncPlaybackSelftest();
+    void recordPresentation(int64_t timelineUs);
     void scheduleNextFrame(bool walking = false);
     bool timelineDrivenEntry() const;
     void performPendingSeek();
@@ -768,6 +771,9 @@ private:
     double m_displayAspectRatio = 0.0;
     bool m_loggedCullState = false;
     playback::PlaybackDeadlineScheduler m_deadline;
+    playback::AvSyncController m_avSync;
+    int64_t m_lastPresentedMonoNs = -1;
+    int64_t m_lastPresentedTimelineUs = -1;
     uint64_t m_timerToken = 0;
     double m_ptsPeriodNs = 0;
     double m_lastRawFrameDurationNs = 0;
@@ -1112,8 +1118,6 @@ private:
     qint64 m_tickTraceWorkNs = 0;
     qint64 m_tickTraceDecodeNs = 0;
     qint64 m_tickTraceComposeNs = 0;
-    qint64 m_tickTraceDriftNs = 0;
-    int m_tickTraceSkipped = 0;
     int m_tickTraceCount = 0;
     void recordTickTrace(qint64 workNs);
 };
