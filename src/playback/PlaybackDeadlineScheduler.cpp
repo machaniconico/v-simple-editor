@@ -31,6 +31,16 @@ void PlaybackDeadlineScheduler::reset(int64_t now)
     m_active = true;
 }
 
+void PlaybackDeadlineScheduler::rebaseAfterCatchup(int64_t now)
+{
+    if (!m_active || m_pending)
+        return;
+    // Preserve fractional CFR carry. Reconstruct the ramp grid from the
+    // final display PTS on advanceSource instead of charging skipped holds.
+    m_deadlineNs = now;
+    m_rampEndUs = -1;
+}
+
 void PlaybackDeadlineScheduler::setClipBoundaryRate(int num, int den)
 {
     m_fpsNum = num > 0 && den > 0 ? num : 30;

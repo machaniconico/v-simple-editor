@@ -178,12 +178,169 @@ int checkTiming(int fps)
     }
     return 0;
 }
+
+int checkCatchupLimits()
+{
+    AvSyncController sync;
+    sync.setModeForTesting(AvSyncMode::Full);
+    sync.resetGuard(0);
+    AudibleClockSnapshot audio;
+    audio.validForSync = true;
+    audio.confirmedConsumptionCount = 2;
+    CatchupCandidate frame{0, 40'000, 400'000, 40 * ms};
+    const auto skip = [&](int count = 0, int64_t elapsed = 0, int64_t now = 200 * ms) {
+        return sync.shouldSkipNextFrame(audio, now, frame, count, elapsed, 1, true, true, false);
+    };
+    for (int error : {-40'000, 0, 40'000, 60'000, 60'001, 120'000}) {
+        audio.audibleUs = frame.timelineUs + error;
+        CHECK_SYNC(skip() == (error > 60'000));
+        CHECK_SYNC(skip(1) == (error > 40'000));
+    }
+    CHECK_SYNC(!skip(2) && skip(1, 20 * ms - 1) && !skip(1, 20 * ms));
+    CHECK_SYNC(!skip(0, 0, 200 * ms - 1));
+    for (double speed : {-1.0, 0.5, 2.0})
+        CHECK_SYNC(!sync.shouldSkipNextFrame(audio, 200 * ms, frame, 0, 0, speed, true, true, false));
+    for (int disabled = 0; disabled < 3; ++disabled)
+        CHECK_SYNC(!sync.shouldSkipNextFrame(audio, 200 * ms, frame, 0, 0, 1,
+                                              disabled != 0, disabled != 1, disabled == 2));
+    audio.validForSync = false;
+    CHECK_SYNC(!skip());
+    audio.validForSync = true;
+    audio.confirmedConsumptionCount = 1;
+    CHECK_SYNC(!skip());
+    audio.confirmedConsumptionCount = 2;
+    CatchupPath path;
+    CHECK_SYNC(!path.allowsSkip());
+    path.monotonicPresentation = true;
+    CHECK_SYNC(path.allowsSkip());
+    for (auto excluded : {&CatchupPath::composite, &CatchupPath::timelineDriven,
+                          &CatchupPath::nested, &CatchupPath::resyncing}) {
+        path.*excluded = true;
+        CHECK_SYNC(!path.allowsSkip());
+        path.*excluded = false;
+    }
+    for (int prev : {-1, 40'000, 80'000}) {
+        frame.previousUs = prev;
+        CHECK_SYNC(!skip());
+    }
+    frame.previousUs = 0;
+    frame.entryEndUs = 120'000;
+    CHECK_SYNC(!skip());
+    ++frame.entryEndUs;
+    CHECK_SYNC(skip());
+    for (int next : {-1, 39'999, 40'000, 120'001, 140'000})
+        CHECK_SYNC(!sync.canReplace(frame, next, audio.audibleUs));
+    CHECK_SYNC(!sync.canReplace(frame, 80'000, 80'000));
+    CHECK_SYNC(sync.canReplace(frame, 80'000, 80'001));
+    sync.finishTick(1, true);
+    CHECK_SYNC(!skip());
+    sync.finishTick(0, false);
+    CHECK_SYNC(!skip());
+    sync.finishTick(0, true);
+    CHECK_SYNC(skip());
+    CHECK_SYNC(sync.computeAdjustment(audio, 200 * ms, frame.timelineUs, frame.periodNs,
+                                      false, 1, true, true, false, 1) == 0);
+    return 0;
+}
+
+int checkSpike(int fps, AvSyncMode mode, int delayMs, bool cut)
+{
+    Scheduler timer;
+    timer.setClipBoundaryRate(fps, 1001);
+    timer.reset(0);
+    const auto period = timer.sourcePeriodNs();
+    const auto pts = [fps](int n) -> int64_t { return n * 1'001'000'000LL / fps; };
+    AvSyncController sync;
+    sync.setModeForTesting(mode);
+    sync.resetGuard(0);
+    Clock clock;
+    clock.reset(0);
+    fill(clock, 0, 0);
+    int64_t observed = 0;
+    const auto snapshot = [&](int64_t now) {
+        while (observed + 10 * ms <= now) {
+            observed += 10 * ms;
+            clock.pull(38400, 21120, 1920, observed, Clock::Output::Mapped);
+        }
+        return clock.snapshot(now);
+    };
+    const auto generation = snapshot(0).generation;
+    constexpr int spike = 18;
+    int64_t now = 0, video = 0, recoveryStart = 0;
+    int index = -1, peak = 0, previousSkips = 0;
+    bool recovered = false;
+    for (int tick = 0; tick < 70; ++tick) {
+        if (tick == spike) {
+            now += delayMs * ms;
+            recoveryStart = now;
+        }
+        if (cut && tick == spike) {
+            CHECK_SYNC(timer.handoffClip(fps, 1001, pts(spike), video, [] { return true; }));
+            CHECK_SYNC(clock.seek(video, Clock::Seek::ContinuousBoundary, true, false)
+                       == Clock::Action::Preserve);
+        }
+        const auto audio = snapshot(now);
+        CHECK_SYNC(audio.generation == generation && (tick == 0 || audio.validForSync));
+        const int64_t end = cut && tick < spike ? pts(spike) : pts(100);
+        CatchupPath path;
+        path.monotonicPresentation = tick > 1 && !(cut && (tick == spike || tick == spike + 1));
+        int skipped = 0;
+        ++index;
+        while (path.allowsSkip()) {
+            CatchupCandidate candidate{video, pts(index), end, period};
+            if (!sync.shouldSkipNextFrame(audio, now, candidate, skipped, skipped * ms,
+                                          1, true, true, false))
+                break;
+            CHECK_SYNC(skipped < 2 && !previousSkips && mode == AvSyncMode::Full);
+            CHECK_SYNC(tick >= spike && pts(index + 1) < end);
+            CHECK_SYNC(sync.canReplace(candidate, pts(index + 1), audio.audibleUs));
+            video = pts(index++);
+            ++skipped;
+        }
+        peak = std::max(peak, skipped);
+        previousSkips = skipped;
+        video = pts(index);
+        if (skipped)
+            timer.rebaseAfterCatchup(now);
+        now += (1 + skipped) * ms;
+        const auto shown = snapshot(now);
+        const auto error = std::abs(shown.audibleUs - video);
+        if (tick >= spike && mode == AvSyncMode::Full) {
+            if (!recovered)
+                CHECK_SYNC(now - recoveryStart <= 1000 * ms);
+            recovered = recovered || error <= period / 1000;
+            if (recovered)
+                CHECK_SYNC(error <= period / 1000);
+        }
+        const auto adjust = [&](double ns, bool overrun) {
+            return sync.computeAdjustment(shown, now, video, ns, overrun, 1, true, true, false, skipped);
+        };
+        const int wait = timer.advanceSource(now, 1, 1, video, 0, nullptr, 0, 0, 0, adjust);
+        CHECK_SYNC(wait >= 0 && timer.consume(timer.token()));
+        CHECK_SYNC(!skipped || timer.lastSyncAdjustNs() >= 0);
+        if (skipped)
+            CHECK_SYNC(std::abs(timer.deadlineNs() - (now - (1 + skipped) * ms) - period) <= 1);
+        CHECK_SYNC(mode != AvSyncMode::Off || timer.lastSyncAdjustNs() == 0);
+        sync.finishTick(skipped, true);
+        now += wait * ms;
+    }
+    CHECK_SYNC(mode == AvSyncMode::Full ? recovered && peak > 0 : peak == 0);
+    if (mode == AvSyncMode::Full && !cut && delayMs == 120)
+        CHECK_SYNC(peak == 2);
+    return 0;
+}
 } // namespace
 
 int runAvSyncPlaybackSelftest()
 {
     CHECK_SYNC(checkModes() == 0 && checkGuards() == 0);
     CHECK_SYNC(checkTiming(30000) == 0 && checkTiming(24000) == 0);
+    CHECK_SYNC(checkCatchupLimits() == 0);
+    for (int fps : {30000, 24000})
+        for (auto mode : {AvSyncMode::Off, AvSyncMode::Soft, AvSyncMode::Full})
+            for (int delay : {80, 120})
+                for (bool cut : {false, true})
+                    CHECK_SYNC(checkSpike(fps, mode, delay, cut) == 0);
     qInfo() << "av-sync-playback core PASS";
 #ifdef QT_WIDGETS_LIB
     QTemporaryDir dir;
@@ -205,21 +362,25 @@ int runAvSyncPlaybackSelftest()
 
     // Drive actual single-shot reservations synchronously. The mixer has
     // no device schedule, so its tracker can be fed synthetic PCM pulls.
-    for (int cutTick : {0, 2, 5}) {
+    // Tick 8 places a same-track cut directly on the first large valid lead.
+    for (int cutTick : {0, 2, 5, 8}) {
         PlaybackEntry first;
         first.filePath = path;
         first.clipOut = first.timelineEnd = cutTick ? cutTick / 25.0 : 1.0;
         QVector<PlaybackEntry> entries{first};
         if (cutTick) {
             PlaybackEntry second = first;
-            second.sourceTrack = 1;
+            second.sourceTrack = cutTick == 8 ? 0 : 1;
             second.timelineStart = first.timelineEnd;
             second.timelineEnd = 1.0;
             second.clipOut = 1.0 - first.timelineEnd;
             entries.append(second);
         }
         for (auto mode : {AvSyncMode::Off, AvSyncMode::Soft, AvSyncMode::Full}) {
+            int positionUpdates = 0;
             VideoPlayer player;
+            QObject::connect(&player, &VideoPlayer::positionChanged, &player,
+                             [&](double) { ++positionUpdates; });
             player.m_avSync.setModeForTesting(mode);
             player.setSequence(entries);
             auto &mixer = *player.m_mixer;
@@ -247,13 +408,14 @@ int runAvSyncPlaybackSelftest()
                 }
                 CHECK_SYNC(player.m_playing && timer.lastSyncAdjustNs() == 0);
                 constexpr int leads[] = {50'000, 83'000, 170'000};
+                int totalSkipped = 0;
                 for (int tick = 1; tick <= 9; ++tick) {
                     player.m_playbackTimer->stop();
                     CHECK_SYNC(timer.consume(player.m_timerToken));
                     const auto now = Scheduler::nowNs();
                     if (tick == 4)
                         player.m_avSync.resetGuard(now - 300 * ms);
-                    const int64_t expected = tick * 40'000;
+                    const int64_t expected = (tick + totalSkipped) * 40'000;
                     // Simulate a dry queue past the guard, then refill.
                     const int count = (tick == 4 || tick == 5) ? 0 : tick == 6 ? 1 : 2;
                     {
@@ -266,20 +428,41 @@ int runAvSyncPlaybackSelftest()
                     const auto generation = mixer.audibleClockSnapshot(now).generation;
                     const auto before = timer.deadlineNs();
                     const auto decoderSyncs = player.decoderSyncsForTest();
+                    const auto rejects = player.staleReprojectionRejectsForTest();
+                    positionUpdates = 0;
                     player.handlePlaybackTick();
+                    const int skipped = player.m_skippedThisTick;
+                    totalSkipped += skipped;
+                    // Tick 7 is below threshold. Tick 8 can catch up only on
+                    // uninterrupted V1. Tick 9 must honor cooldown or the cut.
+                    const bool catchup = mode == AvSyncMode::Full && !cutTick && tick == 8;
+                    CHECK_SYNC(catchup ? skipped >= 1 && skipped <= 2 : skipped == 0);
+                    CHECK_SYNC(player.staleReprojectionRejectsForTest() == rejects);
                     CHECK_SYNC(player.m_playing && player.m_playbackTimer->isActive());
                     CHECK_SYNC(player.decoderSyncsForTest() == decoderSyncs);
                     CHECK_SYNC(player.m_lastPresentedMonoNs >= now);
-                    CHECK_SYNC(player.m_lastPresentedTimelineUs == expected);
-                    CHECK_SYNC(player.m_timelinePositionUs == expected);
+                    CHECK_SYNC(player.m_lastPresentedTimelineUs == expected + skipped * 40'000);
+                    CHECK_SYNC(player.m_timelinePositionUs == expected + skipped * 40'000);
                     CHECK_SYNC(player.m_activeEntry == (cutTick && tick >= cutTick ? 1 : 0));
                     // Only the actual cut can issue a mixer seek. With an
                     // inactive sink even a boundary seek starts a generation.
                     if (tick != cutTick)
                         CHECK_SYNC(mixer.audibleClockSnapshot().generation == generation);
                     const auto delta = timer.lastSyncAdjustNs();
-                    CHECK_SYNC(tick <= 6 || mode == AvSyncMode::Off ? delta == 0 : delta < 0);
-                    CHECK_SYNC(timer.deadlineNs() == before + 40 * ms + delta);
+                    if (tick <= 6 || mode == AvSyncMode::Off || skipped)
+                        CHECK_SYNC(delta == 0);
+                    else if (tick == cutTick)
+                        // Only an active, continuous sink can retain the valid lead.
+                        CHECK_SYNC(delta <= 0);
+                    else
+                        CHECK_SYNC(delta < 0);
+                    if (skipped) {
+                        CHECK_SYNC(positionUpdates == 1);
+                        CHECK_SYNC(timer.deadlineNs() >= now + 40 * ms);
+                        CHECK_SYNC(timer.deadlineNs() <= player.m_lastPresentedMonoNs + 40 * ms);
+                    } else {
+                        CHECK_SYNC(timer.deadlineNs() == before + 40 * ms + delta);
+                    }
                 }
             }
             player.pause();

@@ -498,7 +498,8 @@ private:
     bool seekInternal(int64_t positionUs, bool displayFrame, bool precise,
                       bool decodeWithoutDisplay = false,
                       SeekDisplayMode mode = SeekDisplayMode::Default);
-    bool decodeNextFrame(bool displayFrame, bool *decoderEof = nullptr);
+    bool decodeNextFrame(bool displayFrame, bool *decoderEof = nullptr, AVFrame *raw = nullptr);
+    bool decodeCatchupFrame(bool *decoderEof);
     bool presentDecodedFrame(AVFrame *frame, bool displayFrame);
     // US-2400: where the nested-sequence SSOT shows the frame and the decoder is
     // only the clock, decodes (without displaying) the decoder up to the
@@ -758,6 +759,7 @@ private:
     AVCodecContext *m_codecCtx = nullptr;
     SwsContext *m_swsCtx = nullptr;
     AVFrame *m_frame = nullptr;
+    AVFrame *m_lookahead = nullptr; // uncommitted successor, consumed before the next packet
     AVFrame *m_swFrame = nullptr;
     AVPacket *m_packet = nullptr;
     AVBufferRef *m_hwDeviceCtx = nullptr;
@@ -772,6 +774,8 @@ private:
     bool m_loggedCullState = false;
     playback::PlaybackDeadlineScheduler m_deadline;
     playback::AvSyncController m_avSync;
+    int m_skippedThisTick = 0;
+    int m_monotonicEntry = -1;
     int64_t m_lastPresentedMonoNs = -1;
     int64_t m_lastPresentedTimelineUs = -1;
     uint64_t m_timerToken = 0;

@@ -14,6 +14,8 @@ public:
     static int64_t nowNs();
     void reset(int64_t nowNs);
     void invalidate();
+    // One rebase per discard batch, before the single display reservation.
+    void rebaseAfterCatchup(int64_t nowNs);
     void pause() { invalidate(); }
     void setClipBoundaryRate(int fpsNum, int fpsDen);
 

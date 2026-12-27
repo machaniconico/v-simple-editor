@@ -2,6 +2,7 @@
 #include "ExternalGenerator.h"
 #include "libavcore/FrameGrab.h"
 #include <QScopedValueRollback>
+#include <QScopeGuard>
 #include <QSet>
 #include "GLPreview.h"
 #include "TimelineFrameRenderer.h"
@@ -2085,6 +2086,7 @@ void VideoPlayer::setSequence(const QVector<PlaybackEntry> &entries,
         if (entryEndUs > totalUs) totalUs = entryEndUs;
     }
 
+    m_monotonicEntry = -1;
     m_sequence = entries;
     const Timeline *timeline = previewTimeline();
     m_reverseStates.clear();
@@ -2872,6 +2874,7 @@ bool VideoPlayer::advanceToEntry(int newEntryIdx, bool snapToEntryStart)
         m_lastWindowSyncPlayheadUs = -1;
         m_lastWindowSyncEntry = -1;
     }
+    m_monotonicEntry = -1;
     m_activeEntry = newEntryIdx;
     // US-T35 apply the new entry's per-clip video source transform to the
     // GL preview so each clip keeps its own scale/offset.
@@ -3022,6 +3025,8 @@ bool VideoPlayer::tryPromotePoolDecoderTo(int newEntryIdx)
     const int targetSlotId = static_cast<int>(qHash(nextKey));
     m_slotManager.releaseSlot(targetSlotId);
     m_slotIdToKey.remove(targetSlotId);
+    av_frame_free(&m_lookahead);
+    m_monotonicEntry = -1;
     m_trackDecoders.erase(it);
 
     // Demote the old primary into the eviction grace pool so any in-flight
@@ -5443,6 +5448,8 @@ void VideoPlayer::resetDecoder()
     // and stays in step via setAudioSequence + the master clock.
 
     m_playing = false;
+    av_frame_free(&m_lookahead);
+    m_monotonicEntry = -1;
     m_videoStreamIndex = -1;
     m_hdrInfo = {};
     m_durationUs = 0;
@@ -5534,6 +5541,7 @@ void VideoPlayer::restartPlaybackDeadline()
         return;
     m_playbackTimer->stop();
     m_lastPresentedMonoNs = -1;
+    m_monotonicEntry = -1;
     m_deadline.reset(playback::PlaybackDeadlineScheduler::nowNs());
     scheduleNextFrame();
 }
@@ -5571,7 +5579,7 @@ void VideoPlayer::scheduleNextFrame(bool walking)
         const auto audio = m_mixer->audibleClockSnapshot(m_lastPresentedMonoNs);
         return m_avSync.computeAdjustment(audio, m_lastPresentedMonoNs, m_lastPresentedTimelineUs,
                                           periodNs, overrun, m_playbackSpeed, sequenceActive(),
-                                          m_playing, walking);
+                                          m_playing, walking, m_skippedThisTick);
     };
     int delay;
     if (m_playbackSpeed > 0 && (walking || timelineDrivenEntry()
@@ -5769,6 +5777,8 @@ bool VideoPlayer::seekInternal(int64_t positionUs, bool displayFrame, bool preci
     if (av_seek_frame(m_formatCtx, m_videoStreamIndex, targetTimestamp, AVSEEK_FLAG_BACKWARD) < 0)
         return false;
 
+    av_frame_free(&m_lookahead);
+    m_monotonicEntry = -1;
     avcodec_flush_buffers(m_codecCtx);
     m_currentPositionUs = targetUs;
     m_lastFrameTimestamp = AV_NOPTS_VALUE;
@@ -5982,24 +5992,102 @@ void VideoPlayer::rememberUnreachedDecoderSync(int64_t targetUs)
     m_unreachedSyncFile = m_loadedFilePath;
 }
 
-bool VideoPlayer::decodeNextFrame(bool displayFrame, bool *decoderEof)
+bool VideoPlayer::decodeCatchupFrame(bool *decoderEof)
+{
+    using Scheduler = playback::PlaybackDeadlineScheduler;
+    const auto start = Scheduler::nowNs();
+    const auto audio = m_mixer->audibleClockSnapshot(start);
+    if (!decodeNextFrame(false, decoderEof, m_frame))
+        return false;
+
+    // Hold the candidate until a real successor is known. A failed probe
+    // leaves it presentable, and a rejected successor stays queued in order.
+    const auto &entry = m_sequence[m_activeEntry];
+    const auto clipOutUs = static_cast<int64_t>(entry.clipOut * AV_TIME_BASE);
+    const auto endUs = qRound64(entry.timelineEnd * AV_TIME_BASE);
+    const auto sourcePts = [this](const AVFrame *frame) -> int64_t {
+        const auto pts = frame->best_effort_timestamp != AV_NOPTS_VALUE
+            ? frame->best_effort_timestamp : frame->pts;
+        return pts == AV_NOPTS_VALUE ? -1 : positionFromStreamTimestamp(pts);
+    };
+    const auto plainAt = [this](int64_t us) {
+        const auto active = findActiveEntriesAt(us);
+        return active.size() == 1 && active.front() == m_activeEntry
+            && !nestedSequencePreviewActive(previewTimeline(), us);
+    };
+    while (m_skippedThisTick < 2) {
+        const int64_t pts = sourcePts(m_frame);
+        if (pts <= m_lastDecodedFramePtsUs || pts >= clipOutUs
+            || (m_durationUs > 0 && pts >= m_durationUs))
+            break;
+        const auto candidate = fileLocalToTimelineUs(m_activeEntry, pts);
+        const double speed = effectiveClipSourceSpeedAt(m_activeEntry, candidate);
+        const playback::CatchupCandidate frame{m_timelinePositionUs, candidate, endUs,
+            m_deadline.sourcePeriodNs() / speed};
+        if (!m_avSync.shouldSkipNextFrame(audio, start, frame, m_skippedThisTick,
+                Scheduler::nowNs() - start, m_playbackSpeed, sequenceActive(), m_playing, false)
+            || !plainAt(candidate))
+            break;
+
+        AVFrame *nextFrame = av_frame_alloc();
+        if (!nextFrame || !decodeNextFrame(false, nullptr, nextFrame)) {
+            av_frame_free(&nextFrame);
+            break;
+        }
+        m_lookahead = nextFrame;
+        const auto nextPts = sourcePts(m_lookahead);
+        if (nextPts <= pts || nextPts >= clipOutUs || (m_durationUs > 0 && nextPts >= m_durationUs))
+            break;
+        const auto next = fileLocalToTimelineUs(m_activeEntry, nextPts);
+        if (!m_avSync.canReplace(frame, next, audio.audibleUs) || !plainAt(next))
+            break;
+
+        presentDecodedFrame(m_frame, false);
+        // Keep the stale-reprojection guard local to one source step. Only
+        // the final presentation updates widgets and emits positionChanged.
+        m_timelinePositionUs = candidate;
+        ++m_skippedThisTick;
+        av_frame_unref(m_frame);
+        av_frame_move_ref(m_frame, m_lookahead);
+        av_frame_free(&m_lookahead);
+    }
+    if (m_skippedThisTick)
+        m_deadline.rebaseAfterCatchup(start);
+    return presentDecodedFrame(m_frame, true);
+}
+
+bool VideoPlayer::decodeNextFrame(bool displayFrame, bool *decoderEof, AVFrame *raw)
 {
     if (decoderEof)
         *decoderEof = false;
     if (!m_formatCtx || !m_codecCtx || !m_packet || !m_frame)
         return false;
 
+    // Raw reads defer all position/cadence changes until catch-up commits.
+    AVFrame *target = raw ? raw : m_frame;
+    const bool probing = target != m_frame;
     int receiveResult;
-    const auto receiveFrame = [this, displayFrame, &receiveResult]() -> bool {
-        receiveResult = avcodec_receive_frame(m_codecCtx, m_frame);
+    const auto receiveFrame = [&]() -> bool {
+        if (m_lookahead) {
+            av_frame_unref(target);
+            av_frame_move_ref(target, m_lookahead);
+            av_frame_free(&m_lookahead);
+            receiveResult = 0;
+        } else {
+            receiveResult = avcodec_receive_frame(m_codecCtx, target);
+        }
         if (receiveResult == 0)
-            return presentDecodedFrame(m_frame, displayFrame);
+            return raw || presentDecodedFrame(m_frame, displayFrame);
         return false;
     };
 
     if (receiveFrame())
         return true;
 
+    // A speculative read must stop on the first decoder error. Normal
+    // playback retains its existing packet recovery and EOF handling.
+    if (probing && receiveResult != AVERROR(EAGAIN))
+        return false;
     int readResult;
     while ((readResult = av_read_frame(m_formatCtx, m_packet)) >= 0) {
         if (m_packet->stream_index != m_videoStreamIndex) {
@@ -6009,12 +6097,19 @@ bool VideoPlayer::decodeNextFrame(bool displayFrame, bool *decoderEof)
 
         const int sendResult = avcodec_send_packet(m_codecCtx, m_packet);
         av_packet_unref(m_packet);
-        if (sendResult < 0)
+        if (sendResult < 0) {
+            if (probing)
+                return false;
             continue;
+        }
 
         if (receiveFrame())
             return true;
+        if (probing && receiveResult != AVERROR(EAGAIN))
+            return false;
     }
+    if (probing && readResult != AVERROR_EOF)
+        return false;
 
     const int drainResult = avcodec_send_packet(m_codecCtx, nullptr);
     if (drainResult >= 0 && receiveFrame())
@@ -6737,6 +6832,13 @@ void VideoPlayer::handlePlaybackTick()
         return;
 
     const QScopedValueRollback<bool> tickInProgress(m_playbackTickInProgress, true);
+    const int previousEntry = m_monotonicEntry;
+    const bool postSeek = m_postSeekResyncRequested;
+    m_monotonicEntry = -1;
+    m_skippedThisTick = 0;
+    const auto finishSync = qScopeGuard([this] {
+        m_avSync.finishTick(m_skippedThisTick, m_lastPresentedMonoNs >= 0);
+    });
     // A gap or failed decode must never reuse the preceding presentation.
     m_lastPresentedMonoNs = -1;
 
@@ -7021,7 +7123,11 @@ void VideoPlayer::handlePlaybackTick()
         const bool reverseTimelineDriven = activeReversed
             || timelineHasActiveReversedSequenceReference(
                 previewTimeline, m_timelinePositionUs);
-        if (timelineDrivenEntry()) {
+        playback::CatchupPath path;
+        path.timelineDriven = timelineDrivenEntry();
+        path.composite = willComposite;
+        path.nested = nestedSequenceActive;
+        if (path.timelineDriven) {
             // FFmpeg's normal decoder loop streams forward. A reversed clip
             // instead advances only the timeline clock and precisely seeks to
             // the shared decreasing source-time mapping for each display tick.
@@ -7057,7 +7163,26 @@ void VideoPlayer::handlePlaybackTick()
             QElapsedTimer decodeTimer;
             if (traceStall)
                 decodeTimer.start();
-            advanced = decodeNextFrame(true, &decoderEof);
+            const auto previousPts = m_lastDecodedFramePtsUs;
+            const auto previousTimeline = m_timelinePositionUs;
+            const int entry = m_activeEntry;
+            const bool singleV1 = m_avSync.mode() == playback::AvSyncMode::Full && m_mixer
+                && sequenceActive() && entry >= 0 && entry < m_sequence.size()
+                && m_sequence[entry].sourceTrack == 0 && previousPts >= 0
+                && activeForComposite.size() == 1 && activeForComposite.front() == entry;
+            path.resyncing = syncedUs >= 0 || m_decoderSyncing || m_unreachedSyncUs >= 0
+                || postSeek || m_seekInProgress || m_pendingSeekMs >= 0;
+            path.monotonicPresentation = previousEntry == entry;
+            if (singleV1 && path.allowsSkip() && previousPts == m_currentPositionUs
+                && fileLocalToTimelineUs(entry, previousPts) == previousTimeline)
+                advanced = decodeCatchupFrame(&decoderEof);
+            else
+                advanced = decodeNextFrame(true, &decoderEof);
+            if (singleV1 && !path.resyncing && !willComposite && !nestedSequenceActive
+                && advanced && m_activeEntry == entry && m_lastPresentedMonoNs >= 0
+                && m_lastDecodedFramePtsUs > previousPts && m_timelinePositionUs > previousTimeline
+                && m_lastPresentedTimelineUs == m_timelinePositionUs)
+                m_monotonicEntry = entry;
             if (!advanced && syncedUs >= 0)
                 rememberUnreachedDecoderSync(syncedUs);
             if (traceTick)
