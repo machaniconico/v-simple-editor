@@ -15,16 +15,22 @@ AvSyncController::AvSyncController()
         m_mode = AvSyncMode::Full;
 }
 
+bool AvSyncController::inStartupGuard(int64_t nowNs, const AudibleClockSnapshot &audio) const
+{
+    constexpr int64_t kStartupGuardNs = 200'000'000;
+    return m_guardStartMonoNs < 0 || nowNs < m_guardStartMonoNs
+        || nowNs - m_guardStartMonoNs < kStartupGuardNs
+        || audio.confirmedConsumptionCount < 2;
+}
+
 bool AvSyncController::eligible(
     const AudibleClockSnapshot &audio, int64_t presentedMonoNs, int64_t presentedTimelineUs,
     double periodNs, double playbackSpeed, bool sequenceActive,
     bool playing, bool walking) const
 {
     if (m_mode == AvSyncMode::Off || !sequenceActive || !playing || walking
-        || !(std::abs(playbackSpeed - 1.0) < 1e-6) || m_guardStartMonoNs < 0
-        || presentedMonoNs < m_guardStartMonoNs
-        || presentedMonoNs - m_guardStartMonoNs < 200'000'000
-        || !audio.validForSync || audio.confirmedConsumptionCount < 2
+        || !(std::abs(playbackSpeed - 1.0) < 1e-6)
+        || inStartupGuard(presentedMonoNs, audio) || !audio.validForSync
         || audio.observedMonoNs > presentedMonoNs || presentedTimelineUs < 0
         || audio.audibleUs < 0 || !(periodNs > 0) || !std::isfinite(periodNs))
         return false;

@@ -29,6 +29,7 @@
 #include "OnionSkin.h"     // ONION-SKIN: 前後フレーム半透明オーバーレイ (プレビュー表示専用)
 #include "StillCompare.h"  // STILLS-WIPE: 保存スチル比較 (プレビュー表示専用)
 #include "playback/PlaybackDeadlineScheduler.h"
+#include "playback/PlaybackStatsTracker.h"
 #include "playback/AvSyncController.h"
 #include "playback/CompositeFrameCache.h"     // ADAPTIVE-1: 合成フレーム LRU キャッシュ
 #include "playback/PlaybackQualityPolicy.h"   // ADAPTIVE-1: 再生品質ヒステリシスポリシー
@@ -479,6 +480,28 @@ private:
     void resetDecoder();
     void restartPlaybackDeadline();
     friend int runAvSyncPlaybackSelftest();
+    friend int runPlaybackPerfHudSelftest();
+    using PerfPath = playback::PlaybackStatsTracker::PathKind;
+    enum class PerfStage { Other, Decode, Compose };
+    struct PerfTick {
+        bool active = false;
+        PerfStage stage = PerfStage::Other;
+        int64_t start = 0, mark = 0, decode = -1, compose = -1;
+        PerfPath path = PerfPath::Direct;
+        int decodeDivisor = 0, canvasDivisor = 1;
+        QSize size;
+    };
+    std::unique_ptr<playback::PlaybackStatsTracker> m_stats;
+    PerfTick m_perfTick;
+    QLabel *m_submitHud = nullptr;
+    uint64_t m_perfClockReads = 0, m_perfAudioReads = 0, m_perfRefreshes = 0;
+    int64_t perfNowNs();
+    void resetPerfSession();
+    void changePerfStage(PerfStage stage);
+    void finishPerfTick();
+    void refreshPerfHud(int64_t now);
+    void recordPerfPresentation(qint64 timelineUs);
+    void recordPerfAudioIfInvalid();
     void recordPresentation(int64_t timelineUs);
     void scheduleNextFrame(bool walking = false);
     bool timelineDrivenEntry() const;

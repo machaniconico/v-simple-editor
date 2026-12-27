@@ -32,6 +32,7 @@ public:
     AvSyncMode mode() const { return m_mode; }
     void setModeForTesting(AvSyncMode mode) { m_mode = mode; }
     void resetGuard(int64_t nowMonoNs) { m_guardStartMonoNs = nowMonoNs; }
+    bool inStartupGuard(int64_t nowNs, const AudibleClockSnapshot &audio) const;
 
     bool shouldSkipNextFrame(const AudibleClockSnapshot &audio, int64_t nowNs,
                              const CatchupCandidate &frame, int skipped, int64_t elapsedNs,

@@ -16,6 +16,7 @@
 #include <QFont>
 #include <QColor>
 #include <array>
+#include <cstdint>
 #include "VideoEffect.h"
 #include "LutImporter.h"
 #include "MotionStabilizer.h"
@@ -35,7 +36,10 @@ public:
     explicit GLPreview(QWidget *parent = nullptr);
     ~GLPreview();
 
-    void displayFrame(const QImage &frame);
+    void displayFrame(const QImage &frame, qint64 playbackUs = -1);
+    void enablePerfHud();
+    void resetPerfHud();
+    void setPerfHudText(const QString &text);
     void setProjectCamera(const Camera3D &camera);
     void setProjectCamera(const Camera3DState &camera) { setProjectCamera(Camera3D{camera}); }
     void setBrushAnimation(BrushAnimation *animation);
@@ -241,7 +245,7 @@ public:
     void *interopDevice() const noexcept { return m_interopDevice; }
     // Section C: zero-copy display path. d3d11Texture is the ID3D11Texture2D*
     // owned by FFmpeg's frame pool; it stays valid while the AVFrame is held.
-    void displayD3D11Frame(void *d3d11Texture, int subresource, int width, int height);
+    void displayD3D11Frame(void *d3d11Texture, int subresource, int width, int height, qint64 playbackUs = -1);
     // Drop every cached register entry. Called by VideoPlayer when the
     // decoder pool is destroyed/reset so we don't dereference recycled
     // ID3D11Texture2D pointers.
@@ -323,6 +327,7 @@ public:
     void installSurfaceTool(SurfaceTool *tool);
 
 signals:
+    void playbackPresented(qint64 timelineUs);
     void textRectRequested(const QRectF &normalizedRect);
     // Fired when the user commits in-place text with Enter. MainWindow
     // builds an EnhancedTextOverlay from this text + the rect + the right
@@ -349,6 +354,7 @@ signals:
     void solvePointClicked(int index);
 
 protected:
+    void hideEvent(QHideEvent *event) override;
     void contextMenuEvent(QContextMenuEvent *event) override;
     void initializeGL() override;
     void resizeGL(int w, int h) override;
@@ -374,6 +380,25 @@ private:
     bool ensureInteropDeviceForPaint();
     void releaseRegisteredTexturesLocked(bool contextCurrent);
     void closeInteropDevice(bool contextCurrent);
+    friend int runPlaybackPerfHudSelftest();
+    struct Submission {
+        uint64_t serial = 0;
+        qint64 timelineUs = -1;
+        bool interop = false;
+    };
+    bool m_perfHudEnabled = false;
+    uint64_t m_submissionSerial = 0, m_hudPaintCount = 0;
+    uint64_t m_presentedFrameSeq = 0, m_hudUpdateCount = 0;
+    Submission m_submittedFrame, m_uploadedSubmission, m_drawnSubmission;
+    void requestHudUpdate();
+    void beginVideoDraw();
+    QImage m_hudImage;
+    void submitVideo(qint64 timelineUs, bool interop);
+    void finishVideoUpload(bool uploaded);
+    void finishVideoDraw(bool interop);
+    void consumeVideoSwap();
+    QRectF hudRect(const QRectF &video) const;
+    static QImage makeHudImage(const QString &text, qreal dpr);
     void renderPendingD3D11Frame();
     void paintTimecodeBurnInOverlay();
     // US-1704: the VideoPlayer that owns this view. The view sits in the player's

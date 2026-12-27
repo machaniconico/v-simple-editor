@@ -231,6 +231,8 @@ int runSsotDecodeCacheSelftest();
 int runAvSyncPlaybackSelftest();
 int runAudioAudibleClockSelftest();
 int runPlaybackDeadlineSelftest();
+int runPlaybackStatsSelftest();
+int runPlaybackPerfHudSelftest();
 int runRampPlaybackSyncSelftest();
 int runStreamingAuthHarnessSelftest();
 int runWave46CarryoverSelftest();
@@ -1098,6 +1100,10 @@ const ArgvSelftestEntry kArgvSelftests[] = {
       "Preview A/V sync guards, continuous cuts, bounded timer correction and overrun recovery" },
     { "audio-audible-clock", "VEDITOR_AUDIO_AUDIBLE_CLOCK_SELFTEST", runAudioAudibleClockSelftest, false,
       "Audible PCM queue timing, seek lifecycle and concurrent snapshot consistency" },
+    { "playback-stats", "VEDITOR_PLAYBACK_STATS_SELFTEST", runPlaybackStatsSelftest, false,
+      "Windowed playback FPS, stage timing, audio offsets and HUD throttling" },
+    { "playback-perf-hud", "VEDITOR_PLAYBACK_PERF_HUD_SELFTEST", runPlaybackPerfHudSelftest, true,
+      "Playback HUD gating, swap coalescing, overlay bounds and upload formats" },
     { "playback-deadline", "VEDITOR_PLAYBACK_DEADLINE_SELFTEST", runPlaybackDeadlineSelftest, false,
       "Preview deadlines: 24h rational CFR, ramps, VFR, timer rounding, lifecycle and stalls" },
     { "ramp-playback-sync", "VEDITOR_RAMP_PLAYBACK_SYNC_SELFTEST", runRampPlaybackSyncSelftest, true,

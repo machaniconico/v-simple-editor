@@ -274,13 +274,27 @@ namespace {
 // フレーム (空キー) は毎回描画する。同じキーの同時ミスは 1 回だけ描画される。
 // 描画に失敗した null フレームは ImageLru::insert が保存しない。オフライン素材を含む
 // タイムラインは、素材の層が落ちた絵を残さないようキャッシュを通さずに毎回描画する。
-QImage renderPreviewFrameCached(const Timeline *timeline, qint64 usec, const QSize &size)
+struct PreviewFrameResult {
+    QImage image;
+    playback::PlaybackStatsTracker::PathKind path;
+};
+
+PreviewFrameResult renderPreviewFrameCached(const Timeline *timeline, qint64 usec, const QSize &size)
 {
+    using Path = playback::PlaybackStatsTracker::PathKind;
     if (timeline && timeline->offlineClipCount() > 0)
-        return tlrender::renderFrameAt(timeline, usec, size);
-    return gpupipe::GpuSmartRenderCache::instance().renderOrFetchWithFn(
+        return {tlrender::renderFrameAt(timeline, usec, size), Path::CPU};
+
+    // The synchronous callback runs only on a miss. A shared in-flight
+    // result is a hit too, independent of other threads' cache activity.
+    Path path = Path::Cache;
+    QImage image = gpupipe::GpuSmartRenderCache::instance().renderOrFetchWithFn(
         gpupipe::GpuSmartRenderCache::computeFrameKey(timeline, usec, size), usec,
-        [timeline, usec, size]() { return tlrender::renderFrameAt(timeline, usec, size); });
+        [timeline, usec, size, &path]() {
+            path = Path::CPU;
+            return tlrender::renderFrameAt(timeline, usec, size);
+        });
+    return {std::move(image), path};
 }
 
 // Phase 1e — playback preview divisor for the playback decode path.
@@ -1574,6 +1588,13 @@ VideoPlayer::VideoPlayer(QWidget *parent)
 {
     qInfo() << "VideoPlayer::ctor";
     setupUI();
+    if (qgetenv("VEDITOR_PERF_HUD") == "1") {
+        m_stats = std::make_unique<playback::PlaybackStatsTracker>();
+        m_glPreview->enablePerfHud();
+        connect(m_glPreview, &GLPreview::playbackPresented,
+                this, &VideoPlayer::recordPerfPresentation);
+        resetPerfSession();
+    }
     m_playbackTimer = new QTimer(this);
     m_playbackTimer->setSingleShot(true);
     // PreciseTimer keeps the actual fire interval close to the requested
@@ -1846,6 +1867,9 @@ void VideoPlayer::applyPlaybackQualityChanged()
 
 void VideoPlayer::loadFile(const QString &filePath)
 {
+    // Cross-file handoffs also call loadFile while the tick is running.
+    if (!m_playbackTickInProgress)
+        resetPerfSession();
     undotrace::log("loadFile:enter");
     qInfo() << "VideoPlayer::loadFile BEGIN" << filePath;
     // Audio is now driven by the independent A-track schedule via
@@ -2031,6 +2055,7 @@ void VideoPlayer::loadFile(const QString &filePath)
 void VideoPlayer::setSequence(const QVector<PlaybackEntry> &entries,
                               const QVector<bool> &reversedFlags)
 {
+    resetPerfSession();
     undotrace::log("setSeq:enter");
     qInfo() << "VideoPlayer::setSequence count=" << entries.size();
     // ADAPTIVE-1: タイムライン編集 / undo / クリップ変更はすべて setSequence に
@@ -2382,6 +2407,8 @@ void VideoPlayer::setAudioSequence(const QVector<PlaybackEntry> &entries,
     qInfo() << "VideoPlayer::setAudioSequence count=" << entries.size();
     const bool hadEntries = m_audioSequenceHadEntries;
     m_audioSequenceHadEntries = !entries.isEmpty();
+    if (m_stats)
+        m_stats->invalidateAudio();
     if (!m_mixer) return;
     m_mixer->setSequence(entries, reversedFlags);
     if (entries.isEmpty()) {
@@ -2408,6 +2435,11 @@ void VideoPlayer::setMuted(bool muted)
 {
     if (m_muted == muted) return;
     m_muted = muted;
+    if (m_stats && muted) {
+        m_stats->invalidateAudio();
+        if (m_playing)
+            refreshPerfHud(perfNowNs());
+    }
     if (!m_mixer) return;
     const int trackCount = m_audioSequenceHadEntries ? 16 : 1;
     for (int i = 0; i < trackCount; ++i) {
@@ -2647,15 +2679,20 @@ bool VideoPlayer::displayNestedSequenceFrameAt(const Timeline *timeline,
     if (renderSize.isEmpty())
         return false;
 
+    changePerfStage(PerfStage::Compose);
     const bool prevHint = extgen::previewModeHintForCurrentThread();
     extgen::setPreviewModeHintForCurrentThread(true);
     // 外部ジェネレータ (プレビューヒントが効く唯一の経路) を含むフレームは空キーになり、
     // キャッシュされずにこのヒントのまま毎回描画される。
-    const QImage ssotFrame = renderPreviewFrameCached(
+    const auto [ssotFrame, ssotPath] = renderPreviewFrameCached(
         timeline, timelineUs, renderSize);
     extgen::setPreviewModeHintForCurrentThread(prevHint);
     if (ssotFrame.isNull())
         return false;
+    if (m_perfTick.active) {
+        m_perfTick.path = ssotPath;
+        m_perfTick.canvasDivisor = 1;
+    }
     if (m_glPreview)
         setCompositeBakedModeForDisplay(true);
     // US-2203: renderFrameAt has stabilized V1 (stabwarp::applyForExport).
@@ -2815,6 +2852,9 @@ bool VideoPlayer::seekToTimelineUs(int64_t timelineUs, bool precise, bool contin
         using Seek = AudioMixer::SeekKind;
         m_mixer->seekTo(timelineUs, continuousBoundary ? Seek::ContinuousBoundary
             : precise ? Seek::Committed : Seek::Scrub);
+        // A gap seek can reset the audio clock after this tick's last presentation.
+        if (inGap && m_stats)
+            recordPerfAudioIfInvalid();
     }
     updatePlayButton();
 
@@ -3273,6 +3313,7 @@ void VideoPlayer::play()
         return;
     }
     m_lastPlayCallTimer.restart();
+    resetPerfSession();
 
     // Phase 1e Win #14 — Fix L: re-anchor m_activeEntry against the current
     // playhead before the first tick. Empirical log
@@ -3358,6 +3399,7 @@ void VideoPlayer::play()
 
 void VideoPlayer::pause()
 {
+    resetPerfSession(); // stop() also comes through pause().
     m_deadline.pause();
     if (m_playbackTimer)
         m_playbackTimer->stop();
@@ -3753,6 +3795,7 @@ void VideoPlayer::seek(int positionMs)
     if (!sequenceActive() && (!m_formatCtx || !m_codecCtx))
         return;
 
+    resetPerfSession();
     m_deadline.invalidate();
     m_pendingSeekMs = qMax(0, positionMs);
     m_pendingSeekPrecise = true;
@@ -3768,6 +3811,7 @@ void VideoPlayer::previewSeek(int positionMs)
     if (!sequenceActive() && (!m_formatCtx || !m_codecCtx))
         return;
 
+    resetPerfSession();
     m_deadline.invalidate();
     m_pendingSeekMs = qMax(0, positionMs);
     if (m_playbackTimer)
@@ -3789,6 +3833,11 @@ void VideoPlayer::setPlaybackSpeed(double speed)
     if (std::abs(prevSpeed - 1.0) >= 1e-6 && std::abs(newSpeed - 1.0) < 1e-6)
         m_avSync.resetGuard(playback::PlaybackDeadlineScheduler::nowNs());
     m_playbackSpeed = newSpeed;
+    if (m_stats && std::abs(m_playbackSpeed - 1.0) >= 1e-6) {
+        m_stats->invalidateAudio();
+        if (changed && m_playing)
+            refreshPerfHud(perfNowNs());
+    }
     emit playbackSpeedChanged(m_playbackSpeed);
 
     if (changed && m_playing)
@@ -3958,10 +4007,16 @@ void VideoPlayer::displaySeekFrameConformed(const QImage &v1Image,
     if (mode == SeekDisplayMode::Timeline)
         setCompositeBakedModeForDisplay(false);
     if (!m_projectOutputSize.isValid()) {
+        if (m_perfTick.active)
+            m_perfTick.path = PerfPath::Direct;
         displayFrame(v1Image, false, timelineUsec, v1StabBaked);
         return;
     }
 
+    if (m_perfTick.active) {
+        m_perfTick.path = PerfPath::CPU;
+        m_perfTick.canvasDivisor = 1;
+    }
     QImage canvas(m_projectOutputSize, QImage::Format_ARGB32_Premultiplied);
     canvas.fill(Qt::black);
 
@@ -4204,6 +4259,10 @@ void VideoPlayer::displayFrame(const QImage &image, bool overlaysAlreadyBaked,
     undotrace::log("displayFrame:enter");
     const qint64 timelineUsec =
         resolvedDisplayTimelineUsec(displayTimelineUsec);
+    if (m_perfTick.active && !image.isNull() && m_perfTick.decodeDivisor == 0)
+        m_perfTick.decodeDivisor = 1; // No proxy conversion ran in this tick.
+    if (m_perfTick.active && (m_perfTick.path == PerfPath::Cache || m_perfTick.path == PerfPath::GPU))
+        m_perfTick.size = image.size(); // Before display-only scaling and overlays.
     m_lastSourceFrame = image;
     m_lastSourceFrameHasBakedText = overlaysAlreadyBaked;
     m_lastSourceFrameV1StabBaked = v1StabBaked;
@@ -4376,6 +4435,8 @@ void VideoPlayer::presentDisplay(const QImage &composed, qint64 timelineUsec,
     // m_currentFrameImage / frameComposited / 合成キャッシュは上で確定済みであり、
     // renderFrameAt / Exporter もこの経路を通らないため書き出しには影響しない。
     display = compositeStillCompare(display);
+    if (m_perfTick.active && m_perfTick.path == PerfPath::Direct)
+        m_perfTick.size = display.size();
 
     if (m_useGL && m_glPreview) {
         m_glPreview->setDisplayAspectRatio(effectiveDisplayAspectRatio());
@@ -4422,15 +4483,19 @@ void VideoPlayer::presentDisplay(const QImage &composed, qint64 timelineUsec,
             display = display.convertToFormat(QImage::Format_ARGB32_Premultiplied);
         undotrace::log("displayFrame:beforeGL");
         emit aboutToDisplayGlFrame(timelineUsec);
-        m_glPreview->displayFrame(display);
+        m_glPreview->displayFrame(display, m_perfTick.active ? timelineUsec : -1);
         recordPresentation(timelineUsec);
         undotrace::log("displayFrame:afterGL");
     } else {
         const QSize targetSize = fittedDisplaySize(m_videoDisplay->size());
         const QPixmap pixmap = QPixmap::fromImage(display);
-        m_videoDisplay->setPixmap(pixmap.scaled(targetSize, Qt::IgnoreAspectRatio, Qt::SmoothTransformation));
+        const auto scaled = pixmap.scaled(targetSize, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+        m_videoDisplay->setPixmap(scaled);
+        if (m_perfTick.active && !scaled.isNull())
+            recordPerfPresentation(timelineUsec);
         recordPresentation(timelineUsec);
     }
+    changePerfStage(PerfStage::Other);
 }
 
 void VideoPlayer::setTextOverlays(const QVector<EnhancedTextOverlay> &overlays)
@@ -5377,6 +5442,8 @@ void VideoPlayer::setGpuEffectsEnabled(bool enabled)
 
 void VideoPlayer::setGLAcceleration(bool enabled)
 {
+    if (m_useGL != enabled)
+        resetPerfSession();
     m_useGL = enabled;
     auto *stack = qobject_cast<QStackedWidget*>(m_videoDisplay->parentWidget());
     if (stack)
@@ -5556,6 +5623,110 @@ bool VideoPlayer::timelineDrivenEntry() const
         || extgen::isExternalGeneratorFilePath(entry.filePath)
         || playbackEntryIsReversed(timeline, entry, &m_reverseStates)
         || timelineHasActiveReversedSequenceReference(timeline, m_timelinePositionUs);
+}
+
+int64_t VideoPlayer::perfNowNs()
+{
+    ++m_perfClockReads;
+    return playback::PlaybackDeadlineScheduler::nowNs();
+}
+
+void VideoPlayer::resetPerfSession()
+{
+    if (!m_stats)
+        return;
+    m_perfTick = {};
+    m_stats->resetSession();
+    m_glPreview->resetPerfHud();
+    if (m_submitHud)
+        m_submitHud->hide();
+}
+
+void VideoPlayer::recordPerfPresentation(qint64 timelineUs)
+{
+    if (!m_stats || !(m_playing || m_perfTick.active) || timelineUs < 0)
+        return;
+    const auto now = perfNowNs();
+    m_stats->recordPresented(now);
+    if (std::abs(m_playbackSpeed - 1.0) < 1e-6 && !m_muted && m_mixer && m_audioSequenceHadEntries) {
+        ++m_perfAudioReads;
+        const auto audio = m_mixer->audibleClockSnapshot(now);
+        if (m_avSync.inStartupGuard(now, audio))
+            m_stats->recordInvalidAudio(now, audio.generation);
+        else
+            m_stats->recordAudio(now, timelineUs, audio);
+    } else {
+        m_stats->invalidateAudio();
+    }
+}
+
+void VideoPlayer::recordPerfAudioIfInvalid()
+{
+    if (!m_stats || !m_mixer || !m_audioSequenceHadEntries || m_muted
+        || !(std::abs(m_playbackSpeed - 1.0) < 1e-6))
+        return;
+
+    const auto now = perfNowNs();
+    ++m_perfAudioReads;
+    const auto audio = m_mixer->audibleClockSnapshot(now);
+    if (!audio.validForSync || !audio.hasAudiblePosition || m_avSync.inStartupGuard(now, audio)
+        || m_stats->hasNewAudioGeneration(audio.generation))
+        m_stats->recordInvalidAudio(now, audio.generation);
+}
+
+// Only one GUI interval is live, including when decode calls into display.
+void VideoPlayer::changePerfStage(PerfStage stage)
+{
+    auto &t = m_perfTick;
+    if (!t.active || stage == t.stage)
+        return;
+    const auto now = perfNowNs();
+    if (t.stage != PerfStage::Other) {
+        auto &elapsed = t.stage == PerfStage::Decode ? t.decode : t.compose;
+        elapsed = std::max<int64_t>(0, elapsed) + (now - t.mark);
+    }
+    t.mark = now;
+    t.stage = stage;
+}
+
+void VideoPlayer::finishPerfTick()
+{
+    auto &t = m_perfTick;
+    if (!t.active)
+        return;
+    changePerfStage(PerfStage::Other);
+    t.active = false;
+    // A clip handoff can seek audio after submitting the frame.
+    recordPerfAudioIfInvalid();
+    const auto now = perfNowNs();
+    m_stats->recordTick(now, t.decode, t.compose, now - t.start, m_skippedThisTick,
+                        t.decodeDivisor, t.canvasDivisor, t.path, t.size.width(), t.size.height());
+    refreshPerfHud(now);
+}
+
+void VideoPlayer::refreshPerfHud(int64_t now)
+{
+    if (!m_stats->shouldRefreshHud(now))
+        return;
+    ++m_perfRefreshes;
+    const QString text = m_stats->snapshot(now).hudText(!m_useGL);
+    if (m_useGL) {
+        m_glPreview->setPerfHudText(text);
+    } else {
+        if (!m_submitHud) {
+            m_submitHud = new QLabel(m_videoDisplay);
+            m_submitHud->setAttribute(Qt::WA_TransparentForMouseEvents);
+            m_submitHud->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+            m_submitHud->setStyleSheet("background:rgba(0,0,0,175);color:white;font-size:12px;padding:5px;");
+        }
+        m_submitHud->setText(text);
+        m_submitHud->adjustSize();
+        const QSize video = fittedDisplaySize(m_videoDisplay->size());
+        const QPoint origin = m_videoDisplay->rect().center() - QRect(QPoint(), video).center();
+        m_submitHud->move(origin + QPoint(video.width() - m_submitHud->width() - 6, 6));
+        m_submitHud->setVisible(!m_videoDisplay->pixmap().isNull()
+            && video.width() >= m_submitHud->width() + 12 && video.height() >= m_submitHud->height() + 12);
+    }
 }
 
 void VideoPlayer::recordPresentation(int64_t timelineUs)
@@ -5766,6 +5937,9 @@ void VideoPlayer::updatePositionUi(double previousPeriodNs, double incomingPtsDe
 bool VideoPlayer::seekInternal(int64_t positionUs, bool displayFrame, bool precise,
                                bool decodeWithoutDisplay, SeekDisplayMode mode)
 {
+    const PerfStage prevStage = m_perfTick.stage;
+    changePerfStage(PerfStage::Decode);
+    const auto restorePerfStage = qScopeGuard([this, prevStage] { changePerfStage(prevStage); });
     undotrace::log("seek:enter");
     if (!m_formatCtx || !m_codecCtx || m_videoStreamIndex < 0)
         return false;
@@ -5834,6 +6008,7 @@ bool VideoPlayer::seekInternal(int64_t positionUs, bool displayFrame, bool preci
         const QImage image = frameToImage(displayable);
         if (image.isNull())
             return false;
+        changePerfStage(displayFrame ? PerfStage::Compose : PerfStage::Other);
         const Timeline *previewTimeline = this->previewTimeline();
         const bool activeReversed = sequenceActive()
             && m_activeEntry >= 0 && m_activeEntry < m_sequence.size()
@@ -6185,9 +6360,16 @@ bool VideoPlayer::presentDecodedFrame(AVFrame *frame, bool displayFrameRequested
                             << ref.width << "x" << ref.height << ")";
                     loggedFastPathEngage = true;
                 }
+                const auto pts = fileLocalToTimelineUs(m_activeEntry, positionUs);
+                if (m_perfTick.active) {
+                    changePerfStage(PerfStage::Compose);
+                    m_perfTick.decodeDivisor = 1;
+                    m_perfTick.size = QSize(ref.width, ref.height);
+                }
                 m_glPreview->displayD3D11Frame(ref.texture, ref.subresource,
-                                               ref.width, ref.height);
-                recordPresentation(fileLocalToTimelineUs(m_activeEntry, positionUs));
+                                               ref.width, ref.height, m_perfTick.active ? pts : -1);
+                recordPresentation(pts);
+                changePerfStage(PerfStage::Other);
                 updatePositionUi(previousPeriodNs, incomingPtsDeltaNs);
                 return true;
             }
@@ -6209,6 +6391,7 @@ bool VideoPlayer::presentDecodedFrame(AVFrame *frame, bool displayFrameRequested
         m_lastSourceFrameHasBakedText = false;
         m_lastSourceFrameV1StabBaked = false; // US-2203: a raw V1 frame
         if (!m_deferDisplayThisTick) {
+            changePerfStage(PerfStage::Compose);
             const qint64 displayTimelineUs =
                 sequenceActive()
                 && m_activeEntry >= 0
@@ -6321,6 +6504,8 @@ QImage VideoPlayer::frameToImage(const AVFrame *frame)
         qWarning() << "frameToImage: padded sws_scale failed";
         return {};
     }
+    if (m_perfTick.active)
+        m_perfTick.decodeDivisor = proxy;
     return image;
 }
 
@@ -6576,9 +6761,13 @@ void VideoPlayer::refreshDisplayedFrame()
         if (renderSize.isEmpty())
             renderSize = m_lastSourceFrame.size();
         if (previewTimeline && !renderSize.isEmpty()) {
-            const QImage refreshed = renderPreviewFrameCached(
+            const auto [refreshed, ssotPath] = renderPreviewFrameCached(
                 previewTimeline, m_timelinePositionUs, renderSize);
             if (!refreshed.isNull()) {
+                if (m_perfTick.active) {
+                    m_perfTick.path = ssotPath;
+                    m_perfTick.canvasDivisor = 1;
+                }
                 m_lastFrameOdtApplied = false;
                 m_lastFrameTransitionsApplied = true;
                 displayFrame(refreshed, true, m_timelinePositionUs, true);
@@ -6832,6 +7021,12 @@ void VideoPlayer::handlePlaybackTick()
         return;
 
     const QScopedValueRollback<bool> tickInProgress(m_playbackTickInProgress, true);
+    if (m_stats) {
+        m_perfTick = {};
+        m_perfTick.active = true;
+        m_perfTick.start = m_perfTick.mark = perfNowNs();
+    }
+    const auto finishStats = qScopeGuard([this] { finishPerfTick(); });
     const int previousEntry = m_monotonicEntry;
     const bool postSeek = m_postSeekResyncRequested;
     m_monotonicEntry = -1;
@@ -7099,7 +7294,10 @@ void VideoPlayer::handlePlaybackTick()
         QElapsedTimer waitTimer;
         if (stallTraceEnabled())
             waitTimer.start();
+        const auto previousStage = m_perfTick.stage;
+        changePerfStage(PerfStage::Decode);
         v2PrefetchFuture.waitForFinished();
+        changePerfStage(previousStage);
         if (stallTraceEnabled() && waitTimer.isValid()) {
             const qint64 elapsedMs = waitTimer.elapsed();
             if (elapsedMs >= kStallThresholdWaitMs) {
@@ -7159,6 +7357,7 @@ void VideoPlayer::handlePlaybackTick()
         } else {
             if (traceTick)
                 sectionMark = tickTimer.nsecsElapsed();
+            changePerfStage(PerfStage::Decode);
             const int64_t syncedUs = syncDecoderToPlayheadIfBehind(/*consumerDecodeFollows=*/true);
             QElapsedTimer decodeTimer;
             if (traceStall)
@@ -7208,6 +7407,7 @@ void VideoPlayer::handlePlaybackTick()
         if (traceTick)
             m_tickTraceDecodeNs += tickTimer.nsecsElapsed() - sectionMark;
     }
+    changePerfStage(PerfStage::Other);
     // Always clear the flag so any subsequent displayFrame call (boundary
     // jump, seekInternal in reverse, etc.) is unguarded.
     m_deferDisplayThisTick = false;
@@ -7226,17 +7426,22 @@ void VideoPlayer::handlePlaybackTick()
         && nestedSequencePreviewActive(previewTimeline, m_timelinePositionUs);
     if (advanced && willComposite && nestedSequenceActiveNow && previewTimeline) {
         waitForV2Prefetch("nested-sequence-ssot");
+        changePerfStage(PerfStage::Compose);
         QSize renderSize = m_projectOutputSize.isValid()
             ? m_projectOutputSize
             : QSize(m_canvasWidth, m_canvasHeight);
         if (renderSize.isEmpty() && !m_lastV1RawFrame.isNull())
             renderSize = m_lastV1RawFrame.size();
         if (!renderSize.isEmpty()) {
-            const QImage ssotFrame =
+            const auto [ssotFrame, ssotPath] =
                 renderPreviewFrameCached(previewTimeline,
                                          m_timelinePositionUs,
                                          renderSize);
             if (!ssotFrame.isNull()) {
+                if (m_perfTick.active) {
+                    m_perfTick.path = ssotPath;
+                    m_perfTick.canvasDivisor = 1;
+                }
                 if (m_glPreview)
                     setCompositeBakedModeForDisplay(true);
                 // US-2203: renderFrameAt has stabilized V1.
@@ -7260,6 +7465,7 @@ void VideoPlayer::handlePlaybackTick()
                 m_glPreview->setVideoSourceTransform(e.videoScale, e.videoDx, e.videoDy);
             }
         }
+        changePerfStage(PerfStage::Compose);
         displayFrame(m_lastV1RawFrame, false, m_timelinePositionUs, false);
         servedByNestedSequenceSsot = true;
     }
@@ -7268,6 +7474,7 @@ void VideoPlayer::handlePlaybackTick()
         // Phase 1e Win #6: wait for V2 prefetch to finish before the
         // compositor branch reads pool-decoder state.
         waitForV2Prefetch("compositor-entry");
+        changePerfStage(PerfStage::Compose);
         // ADAPTIVE-1: 合成キャッシュ参照。同一 (timelineRevision, playhead, size,
         // tier, useProxy) の最終合成が既にあれば再合成 (overlay decode + compose) を
         // スキップし、キャッシュ画像を 1 回だけ displayFrame する。prefetch-wait は
@@ -7298,6 +7505,10 @@ void VideoPlayer::handlePlaybackTick()
                 if (m_glPreview)
                     setCompositeBakedModeForDisplay(true);
                 // Cache hits can re-serve ODT-baked frames; without a cached baked flag, paused same-playhead hits can double-apply ACES.
+                if (m_perfTick.active) {
+                    m_perfTick.path = PerfPath::Cache;
+                    m_perfTick.canvasDivisor = cacheProxy;
+                }
                 displayFrame(cached, false, m_timelinePositionUs, cachedV1StabBaked);
                 servedFromCache = true;
             }
@@ -7489,11 +7700,13 @@ void VideoPlayer::handlePlaybackTick()
                 QElapsedTimer mapTimer;
                 if (stallTraceEnabled())
                     mapTimer.start();
+                changePerfStage(PerfStage::Decode);
                 QtConcurrent::blockingMap(overlayJobs, [this](OverlayJob &job) {
                     job.decodedOk = runOverlayDecodeForDecoder(
                         job.d, job.expectedFileLocalUs,
                         job.clipInUs, job.clipOutUs, job.reversed);
                 });
+                changePerfStage(PerfStage::Compose);
                 if (stallTraceEnabled() && mapTimer.isValid()) {
                     const qint64 elapsedMs = mapTimer.elapsed();
                     if (elapsedMs >= kStallThresholdWaitMs) {
@@ -7642,6 +7855,10 @@ void VideoPlayer::handlePlaybackTick()
                 && !hasDecodedSpecialBlend(layers);
             if (canTryGpuComposite)
                 composed = tryGpuComposeLayers(layers, canvasSize);
+            if (m_perfTick.active) {
+                m_perfTick.path = composed.isNull() ? PerfPath::CPU : PerfPath::GPU;
+                m_perfTick.canvasDivisor = canvasProxy;
+            }
             if (!composed.isNull()) {
                 if (adjustmentClipPresent && trackMattePresent)
                     composed = applyPreviewAdjustmentClipsAfterMatte(composed, activeAdjustments);
@@ -7698,6 +7915,8 @@ void VideoPlayer::handlePlaybackTick()
             }
             if (traceTick && !needsComposite)
                 m_tickTraceDecodeNs += tickTimer.nsecsElapsed() - sectionMark;
+            if (m_perfTick.active)
+                m_perfTick.path = PerfPath::Direct;
             QImage fallbackFrame = m_lastV1RawFrame;
             bool fallbackBaked = false;  // US-2204: clip-local CPU FX stabilized V1
             if (m_activeEntry >= 0 && m_activeEntry < m_sequence.size()) {
@@ -7718,6 +7937,7 @@ void VideoPlayer::handlePlaybackTick()
         }
       } // ADAPTIVE-1: close `if (!servedFromCache)`
     }
+    changePerfStage(PerfStage::Other);
 
     // Sequence mode: detect when we've crossed the active entry's outPoint or
     // run off the end of the file, and switch to the next entry.
@@ -7865,6 +8085,7 @@ void VideoPlayer::handlePlaybackTick()
                 const bool entersGap = !isOverlayRotation && nextE.timelineStart > cut / 1e6
                     && isTimelinePositionInGap(cut);
                 const bool continuousBoundary = std::abs(m_playbackSpeed - 1.0) < 1e-6;
+                // The tick is in Other here, so the gap seek closes its own decode interval.
                 const bool advanced = isOverlayRotation || entersGap
                     ? seekToTimelineUs(entersGap ? cut : boundaryUs, /*precise=*/true, continuousBoundary)
                     : advanceToEntry(nextIdx);
@@ -9240,8 +9461,11 @@ bool VideoPlayer::harvestOverlayLayer(const PlaybackEntry &e, int seqIdx, Decode
     } else {
         const int64_t clipInUs  = static_cast<int64_t>(e.clipIn  * AV_TIME_BASE);
         const int64_t clipOutUs = static_cast<int64_t>(e.clipOut * AV_TIME_BASE);
+        const auto previousStage = m_perfTick.stage;
+        changePerfStage(PerfStage::Decode);
         ok = runOverlayDecodeForDecoder(
             d, expectedFileLocalUs, clipInUs, clipOutUs, reversed);
+        changePerfStage(previousStage);
     }
     const bool finalized = finalizeOverlayFromDecoder(e, seqIdx, d, ok, out);
     if (finalized)
