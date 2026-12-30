@@ -74,18 +74,20 @@ struct Source {
             return failed("input texture or dimensions", E_INVALIDARG, in);
         auto *tex = static_cast<ID3D11Texture2D *>(in.texture);
         tex->GetDesc(&desc);
-        if (desc.Format != DXGI_FORMAT_NV12 || desc.Usage != D3D11_USAGE_DEFAULT
+        if ((desc.Format != DXGI_FORMAT_NV12 && desc.Format != DXGI_FORMAT_P010)
+            || desc.Usage != D3D11_USAGE_DEFAULT
             || desc.SampleDesc.Count != 1 || desc.MipLevels != 1
             || UINT(in.width) > desc.Width || UINT(in.height) > desc.Height
             || in.slice < 0 || std::uintptr_t(in.slice) >= desc.ArraySize)
-            return failed("NV12 descriptor or slice", E_INVALIDARG, in);
+            return failed("decoder descriptor or slice", E_INVALIDARG, in);
         tex->GetDevice(&device);
         if (!device || (device->GetCreationFlags() & D3D11_CREATE_DEVICE_SINGLETHREADED))
             return failed("device or threading flags", E_INVALIDARG, in);
         if (!in.frames) return true;
         auto *frames = static_cast<AVHWFramesContext *>(in.frames);
         auto *ctx = frames->device_ctx;
-        if (frames->format != AV_PIX_FMT_D3D11 || frames->sw_format != AV_PIX_FMT_NV12
+        if (frames->format != AV_PIX_FMT_D3D11
+            || frames->sw_format != (desc.Format == DXGI_FORMAT_P010 ? AV_PIX_FMT_P010 : AV_PIX_FMT_NV12)
             || !ctx || ctx->type != AV_HWDEVICE_TYPE_D3D11VA)
             return failed("AVHWFramesContext", E_INVALIDARG, in);
         hw = static_cast<AVD3D11VADeviceContext *>(ctx->hwctx);
@@ -112,16 +114,19 @@ struct D3D11Nv12Blitter::Impl {
     ComPtr<ID3D11Texture2D> texture;
     ComPtr<ID3D11VideoProcessorOutputView> view;
     D3D11_VIDEO_PROCESSOR_CONTENT_DESC content{};
+    DXGI_FORMAT sourceFormat = DXGI_FORMAT_UNKNOWN;
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
 
     bool matchesGeometry(const Source &src, const Nv12Input &in) const
     {
-        return content.InputWidth == src.desc.Width && content.InputHeight == src.desc.Height
+        return sourceFormat == src.desc.Format
+            && content.InputWidth == src.desc.Width && content.InputHeight == src.desc.Height
             && content.OutputWidth == UINT(in.width) && content.OutputHeight == UINT(in.height);
     }
 
-    bool create(const Source &src, const Nv12Input &in, DXGI_FORMAT fmt)
+    bool create(const Source &src, const Nv12Input &in, DXGI_FORMAT fmt, bool &unsupported)
     {
+        sourceFormat = src.desc.Format;
         dev = src.device;
         dev->GetImmediateContext(&immediate);
         if (!immediate) return failed("GetImmediateContext", E_POINTER, in);
@@ -147,14 +152,16 @@ struct D3D11Nv12Blitter::Impl {
         UINT input = 0, output = 0;
         hr = video->CreateVideoProcessorEnumerator(&content, &enumerator);
         if (FAILED(hr)) return failed("CreateVideoProcessorEnumerator", hr, in);
-        hr = enumerator->CheckVideoProcessorFormat(DXGI_FORMAT_NV12, &input);
-        if (FAILED(hr)) return failed("CheckVideoProcessorFormat(NV12)", hr, in);
-        if (!(input & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT))
-            return failed("NV12 input support", DXGI_ERROR_UNSUPPORTED, in);
-        hr = enumerator->CheckVideoProcessorFormat(format, &output);
-        if (FAILED(hr)) return failed("CheckVideoProcessorFormat(output)", hr, in);
-        if (!(output & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT))
-            return failed("output format support", DXGI_ERROR_UNSUPPORTED, in);
+        hr = enumerator->CheckVideoProcessorFormat(sourceFormat, &input);
+        if (SUCCEEDED(hr)) hr = enumerator->CheckVideoProcessorFormat(format, &output);
+        if (SUCCEEDED(hr) && (!(input & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT)
+                             || !(output & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT)))
+            hr = DXGI_ERROR_UNSUPPORTED;
+        if (FAILED(hr)) {
+            unsupported = sourceFormat == DXGI_FORMAT_P010
+                && (hr == DXGI_ERROR_UNSUPPORTED || hr == E_INVALIDARG || hr == E_NOTIMPL);
+            return failed("processor input/output support", hr, in);
+        }
         hr = video->CreateVideoProcessor(enumerator.Get(), 0, &processor);
         if (FAILED(hr)) return failed("CreateVideoProcessor", hr, in);
 
@@ -188,12 +195,18 @@ D3D11Nv12Blitter::Match D3D11Nv12Blitter::inspect(const Nv12Input &in) const
 
 bool D3D11Nv12Blitter::blit(const Nv12Input &in, bool flush, bool probeBgra)
 {
+    unsupported = false;
     Source src;
     if (!src.read(in)) return false;
+    const auto conversionFailure = [&](const char *stage, HRESULT hr) {
+        unsupported = src.desc.Format == DXGI_FORMAT_P010
+            && (hr == DXGI_ERROR_UNSUPPORTED || hr == E_INVALIDARG || hr == E_NOTIMPL);
+        return failed(stage, hr, in);
+    };
     const auto fmt = probeBgra ? DXGI_FORMAT_B8G8R8A8_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
     if (!impl) {
         auto next = std::make_unique<Impl>();
-        if (!next->create(src, in, fmt)) return false;
+        if (!next->create(src, in, fmt, unsupported)) return false;
         impl = std::move(next);
     }
     HRESULT hr = compareDevices(impl->dev.Get(), src.device.Get());
@@ -206,7 +219,7 @@ bool D3D11Nv12Blitter::blit(const Nv12Input &in, bool flush, bool probeBgra)
     ComPtr<ID3D11VideoProcessorInputView> input;
     hr = impl->video->CreateVideoProcessorInputView(
         static_cast<ID3D11Texture2D *>(in.texture), impl->enumerator.Get(), &vd, &input);
-    if (FAILED(hr)) return failed("CreateVideoProcessorInputView", hr, in);
+    if (FAILED(hr)) return conversionFailure("CreateVideoProcessorInputView", hr);
 
     ContextLock guard(src.hw, impl->mt.Get());
     auto *c = impl->context.Get();
@@ -229,7 +242,7 @@ bool D3D11Nv12Blitter::blit(const Nv12Input &in, bool flush, bool probeBgra)
     stream.Enable = TRUE;
     stream.pInputSurface = input.Get();
     hr = c->VideoProcessorBlt(p, impl->view.Get(), 0, 1, &stream);
-    if (FAILED(hr)) return failed("VideoProcessorBlt", hr, in);
+    if (FAILED(hr)) return conversionFailure("VideoProcessorBlt", hr);
     // NVIDIA's WGL lock synchronizes with the copy queue for the registered texture.
     impl->immediate->CopyResource(impl->texture.Get(), impl->vpTexture.Get());
     if (flush) impl->immediate->Flush();
@@ -250,5 +263,5 @@ void *D3D11Nv12Blitter::output() const { return nullptr; }
 
 D3D11Nv12Blitter::D3D11Nv12Blitter() = default;
 D3D11Nv12Blitter::~D3D11Nv12Blitter() = default;
-void D3D11Nv12Blitter::reset() { impl.reset(); }
+void D3D11Nv12Blitter::reset() { impl.reset(); unsupported = false; }
 } // namespace playback

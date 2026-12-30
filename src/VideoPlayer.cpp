@@ -67,6 +67,8 @@ extern "C" void *veditor_avHwDeviceCtxToD3D11Device(AVBufferRef *ref);
 #include <QPointer>
 #include <QTimer>
 #include <QElapsedTimer>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QtConcurrent>
 #include <QPainter>
 #include <QPainterPath>
@@ -77,7 +79,6 @@ extern "C" void *veditor_avHwDeviceCtxToD3D11Device(AVBufferRef *ref);
 #include <QFontMetrics>
 #include <atomic>
 #include <cmath>
-#include <cstring>
 #include <limits>
 #include <stdexcept>
 
@@ -1688,7 +1689,7 @@ void VideoPlayer::bindV1Format(AVCodecContext* codec, AVPixelFormat fmt, FormatB
         const auto preferred = *static_cast<const AVPixelFormat*>(ctx->opaque);
         for (auto p = formats; *p != AV_PIX_FMT_NONE; ++p)
             if (*p == preferred) return preferred;
-        return formats[0];
+        return ctx->codec_id == AV_CODEC_ID_AV1 ? AV_PIX_FMT_NONE : formats[0];
     };
     auto event = v1Event(V1TestPoint::FormatRebound);
     event.codec = codec;
@@ -1858,7 +1859,39 @@ bool VideoPlayer::readV1(bool display, bool* eof, AVFrame* raw)
     return raw || presentDecodedFrame(target, display);
 }
 
-bool VideoPlayer::seekV1(int64_t timestamp, bool tail)
+namespace {
+class SeekStage {
+    qint64 *duration;
+    QElapsedTimer timer;
+public:
+    SeekStage(VideoPlayer::SeekPerfSample *sample, qint64 VideoPlayer::SeekPerfSample::*field)
+        : duration(sample ? &(sample->*field) : nullptr)
+    {
+        if (duration) timer.start();
+    }
+    ~SeekStage()
+    {
+        if (duration) *duration = qMax<qint64>(0, *duration) + timer.nsecsElapsed();
+    }
+};
+
+void logSeek(const VideoPlayer::SeekPerfSample &s)
+{
+    const auto ms = [](qint64 ns) { return ns < 0 ? QJsonValue() : QJsonValue(ns / 1e6); };
+    const QJsonObject record{
+        {"requestId", qint64(s.requestId)}, {"precise", s.precise}, {"timeline", s.timeline},
+        {"requestedUs", s.requestedUs}, {"sourceUs", s.sourceUs < 0 ? QJsonValue() : QJsonValue(s.sourceUs)},
+        {"decodedUs", s.decodedUs == AV_NOPTS_VALUE ? QJsonValue() : QJsonValue(s.decodedUs)},
+        {"result", s.result}, {"route", s.route}, {"interopUsed", s.interopUsed},
+        {"fileSwitch", s.fileSwitch}, {"eofRetry", s.eofRetry}, {"seekCalls", s.seekCalls},
+        {"frames", s.frames}, {"transfers", s.transfers}, {"conversions", s.conversions},
+        {"seekMs", ms(s.seekNs)}, {"decodeMs", ms(s.decodeNs)}, {"imageMs", ms(s.imageNs)},
+        {"displayMs", ms(s.displayNs)}, {"totalMs", ms(s.totalNs)}};
+    qInfo().noquote() << "[seek-perf]" << QJsonDocument(record).toJson(QJsonDocument::Compact);
+}
+}
+
+bool VideoPlayer::seekV1(int64_t timestamp, bool tail, SeekPerfSample *sample)
 {
     if (m_v1Enabled) {
         discardV1();
@@ -1867,9 +1900,17 @@ bool VideoPlayer::seekV1(int64_t timestamp, bool tail)
     auto event = v1Event(V1TestPoint::BeforeSeek);
     event.tailSeek = tail;
     observeV1(event);
-    const int rc = m_v1Enabled && m_v1Options.seekFrame
-        ? m_v1Options.seekFrame(m_formatCtx, m_videoStreamIndex, timestamp, AVSEEK_FLAG_BACKWARD)
-        : av_seek_frame(m_formatCtx, m_videoStreamIndex, timestamp, AVSEEK_FLAG_BACKWARD);
+    int rc;
+    if (sample) {
+        ++sample->seekCalls;
+        sample->eofRetry |= tail;
+    }
+    {
+        SeekStage stage(sample, &SeekPerfSample::seekNs);
+        rc = m_v1Enabled && m_v1Options.seekFrame
+            ? m_v1Options.seekFrame(m_formatCtx, m_videoStreamIndex, timestamp, AVSEEK_FLAG_BACKWARD)
+            : av_seek_frame(m_formatCtx, m_videoStreamIndex, timestamp, AVSEEK_FLAG_BACKWARD);
+    }
     if (rc < 0) {
         if (m_v1Enabled) {
             m_v1Invalid = true;
@@ -2192,6 +2233,105 @@ void VideoPlayer::applyPlaybackQualityChanged()
     refreshDisplayedFrame();
 }
 
+namespace {
+bool offersD3D11(const AVCodec *codec)
+{
+    if (!codec) return false;
+    for (int i = 0; ; ++i) {
+        const auto *cfg = avcodec_get_hw_config(codec, i);
+        if (!cfg) return false;
+        if ((cfg->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX)
+            && cfg->device_type == AV_HWDEVICE_TYPE_D3D11VA && cfg->pix_fmt == AV_PIX_FMT_D3D11)
+            return true;
+    }
+}
+
+// Native AV1 can open successfully and fail on the first sequence header.
+// Probe this stream on this device without consuming the player's packets.
+bool probeAv1Surface(AVCodecContext *ctx, const char *url, int stream)
+{
+    AVFormatContext *input = nullptr;
+    if (!url || avformat_open_input(&input, url, nullptr, nullptr) < 0) return false;
+    AVPacket *packet = av_packet_alloc();
+    AVFrame *frame = av_frame_alloc();
+    const auto cleanup = qScopeGuard([&] {
+        av_frame_free(&frame);
+        av_packet_free(&packet);
+        avformat_close_input(&input);
+    });
+    if (!packet || !frame) return false;
+    for (int i = 0; i < 256 && av_read_frame(input, packet) >= 0; ++i) {
+        const bool video = packet->stream_index == stream;
+        const int sent = video ? avcodec_send_packet(ctx, packet) : 0;
+        av_packet_unref(packet);
+        if (!video) continue;
+        if (sent < 0) return false;
+        const int rc = avcodec_receive_frame(ctx, frame);
+        if (rc == AVERROR(EAGAIN)) continue;
+        if (rc < 0 || frame->format != AV_PIX_FMT_D3D11 || !frame->data[0]
+            || !frame->hw_frames_ctx || !frame->hw_frames_ctx->data) return false;
+        const auto *frames = reinterpret_cast<const AVHWFramesContext *>(frame->hw_frames_ctx->data);
+        return frames->sw_format == AV_PIX_FMT_NV12 || frames->sw_format == AV_PIX_FMT_P010;
+    }
+    return false;
+}
+}
+
+AVCodecContext *VideoPlayer::openPreviewDecoder(AVFormatContext *format, int stream,
+                                               AVBufferRef *device, AVPixelFormat &hwFormat,
+                                               FormatBinding *binding)
+{
+    const auto *par = format->streams[stream]->codecpar;
+    const bool av1 = par->codec_id == AV_CODEC_ID_AV1;
+    const bool hwReady = device && !m_v1Options.forceSoftware;
+    hwFormat = AV_PIX_FMT_NONE;
+    const auto open = [&](const AVCodec *codec, bool hw) -> AVCodecContext * {
+        if (!codec) return nullptr;
+        AVCodecContext *ctx = avcodec_alloc_context3(codec);
+        if (!ctx || avcodec_parameters_to_context(ctx, par) < 0) {
+            avcodec_free_context(&ctx);
+            return nullptr;
+        }
+        if (hw && (ctx->hw_device_ctx = av_buffer_ref(device))) {
+            hwFormat = AV_PIX_FMT_D3D11;
+            // Stateless across pool promotion, even with async decode disabled.
+            ctx->get_format = [](AVCodecContext *c, const AVPixelFormat *formats) {
+                for (auto p = formats; *p != AV_PIX_FMT_NONE; ++p)
+                    if (*p == AV_PIX_FMT_D3D11) return *p;
+                return c->codec_id == AV_CODEC_ID_AV1 ? AV_PIX_FMT_NONE : formats[0];
+            };
+        } else if (hw && av1) {
+            avcodec_free_context(&ctx);
+            return nullptr;
+        }
+        if (binding) bindV1Format(ctx, hwFormat, *binding);
+        if (avcodec_open2(ctx, codec, nullptr) < 0
+            || (av1 && hw && !probeAv1Surface(ctx, format->url, stream))) {
+            if (binding) closeV1Codec(ctx, *binding);
+            else avcodec_free_context(&ctx);
+            hwFormat = AV_PIX_FMT_NONE;
+            return nullptr;
+        }
+        if (av1 && hw) avcodec_flush_buffers(ctx);
+        return ctx;
+    };
+
+    if (av1 && hwReady && qgetenv("VEDITOR_AV1_HW_DECODE") != "0") {
+        const auto *native = avcodec_find_decoder_by_name("av1");
+        if (offersD3D11(native)) {
+            if (auto *ctx = open(native, true)) return ctx;
+            qInfo() << "AV1 D3D11VA probe failed, reopening in software";
+        }
+    }
+    const AVCodec *codec = nullptr;
+    if (av1) {
+        codec = avcodec_find_decoder_by_name("libdav1d");
+        if (!codec) codec = avcodec_find_decoder_by_name("libaom-av1");
+    }
+    if (!codec) codec = avcodec_find_decoder(par->codec_id);
+    return open(codec, !av1 && hwReady && offersD3D11(codec));
+}
+
 void VideoPlayer::loadFile(const QString &filePath)
 {
     invalidatePlayStart();
@@ -2253,14 +2393,6 @@ void VideoPlayer::loadFileInternal(const QString &filePath)
     }
 
     auto *codecpar = m_formatCtx->streams[m_videoStreamIndex]->codecpar;
-    const AVCodec *codec = avcodec_find_decoder(codecpar->codec_id);
-    if (!codec) {
-        resetDecoder();
-        m_videoDisplay->setText("Unsupported codec");
-        undotrace::log("loadFile:exit");
-        return;
-    }
-
     m_hdrInfo = {};
     m_hdrInfo.primaries = codecpar->color_primaries;
     m_hdrInfo.trc = codecpar->color_trc;
@@ -2273,56 +2405,17 @@ void VideoPlayer::loadFileInternal(const QString &filePath)
     m_hdrInfo.isHdr = (codecpar->color_trc == AVCOL_TRC_SMPTE2084
                        || codecpar->color_trc == AVCOL_TRC_ARIB_STD_B67);
 
-    m_codecCtx = avcodec_alloc_context3(codec);
-    if (!m_codecCtx || avcodec_parameters_to_context(m_codecCtx, codecpar) < 0) {
-        resetDecoder();
-        m_videoDisplay->setText("Failed to initialize codec");
-        undotrace::log("loadFile:exit");
-        return;
-    }
-
-    m_hwPixFmt = AV_PIX_FMT_NONE;
-    // Reuse the D3D11VA device context across loadFile calls — it is
-    // process-global and stateless between clips. Recreating it every
-    // switch added ~22 ms of main-thread block per loadFile (debugger
-    // breakdown of the 120 ms freeze on track switch).
     undotrace::log("loadFile:beforeHwDevice");
     const bool hwDeviceReady = !m_v1Options.forceSoftware && (m_hwDeviceCtx
         || av_hwdevice_ctx_create(&m_hwDeviceCtx, AV_HWDEVICE_TYPE_D3D11VA,
                                    nullptr, nullptr, 0) >= 0);
     undotrace::log("loadFile:afterHwDevice");
-    if (hwDeviceReady) {
-        for (int i = 0;; i++) {
-            const AVCodecHWConfig *cfg = avcodec_get_hw_config(codec, i);
-            if (!cfg)
-                break;
-            if ((cfg->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX) &&
-                cfg->device_type == AV_HWDEVICE_TYPE_D3D11VA) {
-                m_hwPixFmt = cfg->pix_fmt;
-                break;
-            }
-        }
-    }
-
-    if (m_hwPixFmt != AV_PIX_FMT_NONE && m_hwDeviceCtx) {
-        m_codecCtx->opaque = this;
-        m_codecCtx->get_format = &VideoPlayer::getHwFormatCallback;
-        m_codecCtx->hw_device_ctx = av_buffer_ref(m_hwDeviceCtx);
-        qInfo() << "  HW decode enabled via D3D11VA";
-        if (m_glPreview)
-            m_glPreview->setSharedD3D11Device(sharedD3D11Device());
-    } else {
-        if (m_hwDeviceCtx) {
-            av_buffer_unref(&m_hwDeviceCtx);
-            m_hwDeviceCtx = nullptr;
-        }
-        qInfo() << "  HW decode unavailable, using software decoding";
-        if (m_glPreview)
-            m_glPreview->setSharedD3D11Device(nullptr);
-    }
-
-    bindV1Format(m_codecCtx, m_hwPixFmt, m_v1Binding);
-    if (avcodec_open2(m_codecCtx, codec, nullptr) < 0) {
+    m_codecCtx = openPreviewDecoder(m_formatCtx, m_videoStreamIndex,
+                                    hwDeviceReady ? m_hwDeviceCtx : nullptr, m_hwPixFmt, &m_v1Binding);
+    if (m_hwPixFmt == AV_PIX_FMT_NONE) av_buffer_unref(&m_hwDeviceCtx);
+    if (m_glPreview)
+        m_glPreview->setSharedD3D11Device(m_hwDeviceCtx ? sharedD3D11Device() : nullptr);
+    if (!m_codecCtx) {
         resetDecoder();
         m_videoDisplay->setText("Failed to open codec");
         undotrace::log("loadFile:exit");
@@ -3079,7 +3172,8 @@ int VideoPlayer::sliderTimelinePosition(int64_t timelineUs) const
     return static_cast<int>(qMin<int64_t>(ms, std::numeric_limits<int>::max()));
 }
 
-bool VideoPlayer::seekToTimelineUs(int64_t timelineUs, bool precise, bool continuousBoundary)
+bool VideoPlayer::seekToTimelineUs(int64_t timelineUs, bool precise, bool continuousBoundary,
+                                   SeekPerfSample *sample)
 {
     const V1Lease exclusive(this);
     invalidatePlayStart();
@@ -3102,6 +3196,7 @@ bool VideoPlayer::seekToTimelineUs(int64_t timelineUs, bool precise, bool contin
     // Freeze UI updates across the loadFile → seek chain so the slider
     // doesn't flash back to 0 while the intermediate seekInternal(0) runs
     // inside loadFile. We explicitly call updatePositionUi at the end.
+    if (sample) sample->fileSwitch = needSwitch;
     const bool prevSuppress = m_suppressUiUpdates;
     m_suppressUiUpdates = needSwitch;
     const auto oldEntry = m_activeEntry;
@@ -3167,7 +3262,11 @@ bool VideoPlayer::seekToTimelineUs(int64_t timelineUs, bool precise, bool contin
         // Wave 39 (US-2403 G18 d3): seeking into a gap keeps the next entry's
         // decoder primed at its head without displaying its first frame, and
         // presents an empty frame matching tlrender::renderFrameAt.
-        ok = seekInternal(localUs, /*displayFrame=*/false, precise);
+        ok = seekInternal(localUs, false, precise, false, SeekDisplayMode::Timeline, sample);
+        SeekStage stage(sample, &SeekPerfSample::displayNs);
+        if (sample) sample->route = QStringLiteral("gap");
+        m_rawFrameStale = false;
+        m_frameCompositedStale = false;
         if (m_v1Invalid) return false;
         m_currentFrameImage = QImage();
         m_lastV1RawFrame = QImage();
@@ -3187,17 +3286,21 @@ bool VideoPlayer::seekToTimelineUs(int64_t timelineUs, bool precise, bool contin
         }
     } else {
         ok = seekInternal(localUs, !nestedSequencePreview, precise,
-                          nestedMode == NestedPreview::KeepDecoder, SeekDisplayMode::Timeline);
+                          nestedMode == NestedPreview::KeepDecoder, SeekDisplayMode::Timeline,
+                          sample, !nestedSequencePreview && !targetIsShapeClip);
         if (m_v1Invalid) return false;
-        nestedSequenceRendered = nestedSequencePreview
-            && displayNestedSequenceFrameAt(previewTimeline, timelineUs);
+        if (nestedSequencePreview) {
+            SeekStage stage(sample, &SeekPerfSample::displayNs);
+            nestedSequenceRendered = displayNestedSequenceFrameAt(previewTimeline, timelineUs);
+            if (sample && nestedSequenceRendered) sample->route = QStringLiteral("nested");
+        }
         if (nestedSequenceRendered)
             ok = true;
         if (nestedSequencePreview) {
             if (!nestedSequenceRendered) {
                 // Keep the historic flattened-frame fallback when the nested
                 // renderer cannot produce an image (missing/offline media).
-                ok = seekInternal(localUs, true, precise, false, SeekDisplayMode::Timeline);
+                ok = seekInternal(localUs, true, precise, false, SeekDisplayMode::Timeline, sample);
             }
         }
     }
@@ -3868,7 +3971,10 @@ void VideoPlayer::pause()
     // Populate CPU consumers without replacing the visible interop texture.
     // Leave stale set on failure so a later refresh can retry or seek.
     if (m_rawFrameStale && hasCurrentInteropFrame() && materializeInteropFrame()) {
-        m_currentFrameImage = m_lastSourceFrame;
+        m_frameCompositedStale = false;
+        emit frameComposited(m_currentFrameImage);
+    } else if (m_frameCompositedStale && !m_currentFrameImage.isNull()) {
+        m_frameCompositedStale = false;
         emit frameComposited(m_currentFrameImage);
     }
     updatePlayButton();
@@ -4472,55 +4578,210 @@ void *VideoPlayer::sharedD3D11Device() const noexcept
 void VideoPlayer::setScopesVisible(bool visible)
 {
     m_scopesVisible = visible;
-    if (visible && m_rawFrameStale) refreshDisplayedFrame();
+    if (!visible) return;
+    if (m_rawFrameStale) {
+        refreshDisplayedFrame();
+    } else if (m_frameCompositedStale && !m_currentFrameImage.isNull()) {
+        m_frameCompositedStale = false;
+        emit frameComposited(m_currentFrameImage);
+    }
 }
 
-bool VideoPlayer::interopEligible(qint64 timelineUs) const
+bool VideoPlayer::interopEligible(qint64 timelineUs, bool seek, bool p010,
+                                  QStringList *vetoes) const
 {
-    if (m_interopRejectedForDecoder || !m_playbackTickInProgress || !m_playing
-        || m_playbackSpeed <= 0 || m_v1Exclusive
-        || m_seekInProgress || m_pendingSeekMs >= 0 || m_decoderSyncing || m_stillImage
-        || !m_useGL || !m_glPreview || !m_glPreview->isVisible() || m_scopesVisible
-        || m_deferDisplayThisTick || m_projectOutputSize.isValid() || m_stillCompare.enabled
-        || m_previewMaxLongSide > 0 || !m_codecCtx || m_hwPixFmt != AV_PIX_FMT_D3D11
-        || !sharedD3D11Device() || m_hdrInfo.primaries == AVCOL_PRI_BT2020
-        || m_hdrInfo.colorspace == AVCOL_SPC_BT2020_NCL || m_hdrInfo.colorspace == AVCOL_SPC_BT2020_CL
-        || !m_glPreview->isInteropAvailable() || !m_glPreview->allowsInteropProcessing()
-        || clipidt::enabledFromEnv() || clipodt::enabledFromEnv()) return false;
+    // Playback short-circuits as usual. The selftest collects every applicable
+    // veto at the seek decision, before CPU presentation changes the state.
+    const auto initialVetoCount = vetoes ? vetoes->size() : 0;
+#define INTEROP_VETO(condition) \
+    if (condition) { \
+        if (!vetoes) return false; \
+        vetoes->append(QStringLiteral(#condition)); \
+    }
 
+    if (seek) {
+        INTEROP_VETO(!m_v1Exclusive);
+        INTEROP_VETO(!m_seekInProgress);
+        INTEROP_VETO(m_lastDisplayWasSpecial);
+        INTEROP_VETO(m_pendingSizeRefresh);
+    } else {
+        INTEROP_VETO(!m_playbackTickInProgress);
+        INTEROP_VETO(!m_playing);
+        INTEROP_VETO(m_v1Exclusive);
+        INTEROP_VETO(m_seekInProgress);
+        INTEROP_VETO(m_pendingSeekMs >= 0);
+    }
+    INTEROP_VETO(m_playbackSpeed <= 0);
+    INTEROP_VETO(m_interopRejectedForDecoder);
+    INTEROP_VETO(m_decoderSyncing);
+    INTEROP_VETO(m_stillImage);
+    INTEROP_VETO(!m_useGL);
+    INTEROP_VETO(!m_glPreview);
+    INTEROP_VETO(m_glPreview && !m_glPreview->isVisible());
+    INTEROP_VETO(m_scopesVisible);
+    INTEROP_VETO(m_deferDisplayThisTick);
+    INTEROP_VETO(m_projectOutputSize.isValid());
+    INTEROP_VETO(m_stillCompare.enabled);
+    INTEROP_VETO(m_previewMaxLongSide > 0);
+    INTEROP_VETO(!m_codecCtx);
+    INTEROP_VETO(m_hwPixFmt != AV_PIX_FMT_D3D11);
+    INTEROP_VETO(!sharedD3D11Device());
+    INTEROP_VETO(m_hdrInfo.primaries == AVCOL_PRI_BT2020);
+    INTEROP_VETO(m_hdrInfo.colorspace == AVCOL_SPC_BT2020_NCL);
+    INTEROP_VETO(m_hdrInfo.colorspace == AVCOL_SPC_BT2020_CL);
+    INTEROP_VETO(m_glPreview && !m_glPreview->isInteropAvailable());
+    if (m_glPreview && !m_glPreview->allowsInteropProcessing(vetoes) && !vetoes)
+        return false;
+    INTEROP_VETO(clipidt::enabledFromEnv());
+    INTEROP_VETO(clipodt::enabledFromEnv());
+
+    INTEROP_VETO(seek && m_specialCompositeProvider && !m_specialNeedsCpu);
+    INTEROP_VETO(m_specialNeedsCpu && m_specialNeedsCpu(timelineUs));
+    const auto plainColor = [seek, p010](const clipcolor::ColorMeta &meta) {
+        return meta.isDefault() || (seek && !meta.isHdr
+            && meta.primaries == clipcolor::Primaries::Rec709
+            && (meta.transfer == clipcolor::Transfer::sRGB || meta.transfer == clipcolor::Transfer::Rec709)
+            && (meta.bitDepth == 8 || (p010 && meta.bitDepth == 10)));
+    };
     DecodedLayer layer;
     const auto *timeline = previewTimeline();
     if (timeline) {
-        if (timeline->projectCameraAt(timelineUs / 1e6).trueProjection) return false;
-        for (const auto &a : timeline->adjustmentLayers())
-            if (timelineUs >= a.timelineStartUs && timelineUs < a.timelineEndUs) return false;
+        INTEROP_VETO(timeline->projectCameraAt(timelineUs / 1e6).trueProjection);
+        for (const auto &a : timeline->adjustmentLayers()) {
+            INTEROP_VETO(timelineUs >= a.timelineStartUs && timelineUs < a.timelineEndUs);
+        }
     }
     if (sequenceActive()) {
         const auto active = findActiveEntriesAt(timelineUs);
-        if (m_activeEntry < 0 || m_activeEntry >= m_sequence.size() || active.size() != 1
-            || active.front() != m_activeEntry || timelineDrivenEntry()
-            || nestedSequencePreviewActive(timeline, timelineUs) || hasClipLocalCpuFxAt(timelineUs))
-            return false;
+        const bool validEntry = m_activeEntry >= 0 && m_activeEntry < m_sequence.size();
+        INTEROP_VETO(!validEntry);
+        INTEROP_VETO(active.size() != 1);
+        INTEROP_VETO(active.size() == 1 && active.front() != m_activeEntry);
+        INTEROP_VETO(timelineDrivenEntry());
+        INTEROP_VETO(nestedSequencePreviewActive(timeline, timelineUs));
+        INTEROP_VETO(hasClipLocalCpuFxAt(timelineUs));
+        if (!validEntry) return false;
         const auto &e = m_sequence.at(m_activeEntry);
-        if (e.sourceTrack != 0 || e.speed <= 0 || e.opacity != 1 || e.blendMode != BlendMode::Normal
-            || e.videoScale != 1 || e.videoDx || e.videoDy || e.rotation2DDegrees
-            || !e.colorMeta.isDefault() || e.isVfxFootage
-            || (m_activeEntry < m_speedRamps.size() && !m_speedRamps.at(m_activeEntry).isIdentity()))
-            return false;
+        if (seek) {
+            INTEROP_VETO(isTimelinePositionInGap(timelineUs));
+            INTEROP_VETO(e.filePath != m_loadedFilePath);
+            INTEROP_VETO(extgen::isExternalGeneratorFilePath(e.filePath));
+            INTEROP_VETO(isShapeClipEntry(timeline, e));
+            INTEROP_VETO(playbackEntryIsReversed(timeline, e, &m_reverseStates));
+            INTEROP_VETO(timelineHasActiveReversedSequenceReference(timeline, timelineUs));
+            if (m_editTargetEntry >= 0 && m_editTargetEntry < m_sequence.size()) {
+                const auto &edit = m_sequence.at(m_editTargetEntry);
+                INTEROP_VETO(edit.videoScale != 1);
+                INTEROP_VETO(edit.videoDx);
+                INTEROP_VETO(edit.videoDy);
+                INTEROP_VETO(edit.rotation2DDegrees);
+            }
+        }
+        INTEROP_VETO(e.sourceTrack != 0);
+        INTEROP_VETO(e.speed <= 0);
+        INTEROP_VETO(e.opacity != 1);
+        INTEROP_VETO(e.blendMode != BlendMode::Normal);
+        INTEROP_VETO(e.videoScale != 1);
+        INTEROP_VETO(e.videoDx);
+        INTEROP_VETO(e.videoDy);
+        INTEROP_VETO(e.rotation2DDegrees);
+        INTEROP_VETO(!plainColor(e.colorMeta));
+        INTEROP_VETO(e.isVfxFootage);
+        INTEROP_VETO(m_activeEntry < m_speedRamps.size() && !m_speedRamps.at(m_activeEntry).isIdentity());
+        layer.colorMeta = e.colorMeta;
         populateLayerMetadata(timeline, e, m_activeEntry, &layer);
         if (const auto *clip = clipForPlaybackEntry(timeline, e)) {
             // Live edits can precede the debounced PlaybackEntry refresh.
-            if (!clip->visible || clip->videoScale != 1 || clip->videoDx || clip->videoDy
-                || clip->rotation2DDegrees || clip->opacity != 1 || clip->blendMode != BlendMode::Normal
-                || clip->isVfxFootage || clip->fitContain || clip->fitCover || !clip->colorMeta.isDefault()
-                || clip->leadIn.type != TransitionType::None || clip->trailOut.type != TransitionType::None
-                || clipanim::hasHslSecondaryKeyframes(*clip)
-                || clipanim::effectiveHslSecondaryAt(*clip, timelineUs / 1e6 - e.timelineStart).isActive())
-                return false;
+            INTEROP_VETO(!clip->visible);
+            INTEROP_VETO(clip->videoScale != 1);
+            INTEROP_VETO(clip->videoDx);
+            INTEROP_VETO(clip->videoDy);
+            INTEROP_VETO(clip->rotation2DDegrees);
+            INTEROP_VETO(clip->opacity != 1);
+            INTEROP_VETO(clip->blendMode != BlendMode::Normal);
+            INTEROP_VETO(clip->isVfxFootage);
+            INTEROP_VETO(clip->fitContain);
+            INTEROP_VETO(clip->fitCover);
+            INTEROP_VETO(!plainColor(clip->colorMeta));
+            INTEROP_VETO(extgen::isExternalGeneratorFilePath(clip->filePath));
+            INTEROP_VETO(!clip->layerStyle.isIdentity());
+            INTEROP_VETO(clip->leadIn.type != TransitionType::None);
+            INTEROP_VETO(clip->trailOut.type != TransitionType::None);
+            INTEROP_VETO(clipanim::hasHslSecondaryKeyframes(*clip));
+            INTEROP_VETO(clipanim::effectiveHslSecondaryAt(*clip, timelineUs / 1e6 - e.timelineStart).isActive());
         }
     }
     const auto c = playbackCanvasConditions(layer);
-    return c.playback && !c.text && !c.hdr && !c.matte && !c.pixelDependent;
+    const bool main10 = seek && p010 && !m_hdrInfo.isHdr && m_hdrInfo.bitDepth <= 10
+        && !layer.colorMeta.isHdr && layer.colorMeta.bitDepth <= 10;
+    INTEROP_VETO(!seek && !c.playback);
+    INTEROP_VETO(c.text);
+    INTEROP_VETO(c.hdr && !main10);
+    INTEROP_VETO(c.matte);
+    INTEROP_VETO(c.pixelDependent);
+#undef INTEROP_VETO
+    return !vetoes || vetoes->size() == initialVetoCount;
+}
+
+bool VideoPlayer::submitInteropFrame(AVFrame *frame, qint64 pts, qint64 logicalUs, bool seek)
+{
+    auto *vetoes = seek ? m_seekInteropVetoes : nullptr;
+    const auto reject = [vetoes](const char *reason) {
+        if (vetoes) vetoes->append(QString::fromLatin1(reason));
+        return false;
+    };
+    if (frame != m_frame || !frame || frame->format != AV_PIX_FMT_D3D11)
+        return reject("invalid D3D11 frame");
+    auto *frames = frame->hw_frames_ctx
+        ? reinterpret_cast<AVHWFramesContext *>(frame->hw_frames_ctx->data) : nullptr;
+    const bool p010 = frames && frames->sw_format == AV_PIX_FMT_P010;
+    if (p010 && (!seek || primaryWantsRgba64()))
+        return reject("P010 requires a seek and SDR output");
+    if (!interopEligible(pts, seek, p010, vetoes))
+        return reject("requested timeline position rejected");
+    if (seek) {
+        const auto mapped = sequenceActive()
+            ? fileLocalToTimelineUs(m_activeEntry, m_lastDecodedFramePtsUs) : m_lastDecodedFramePtsUs;
+        if (mapped != pts && !interopEligible(mapped, true, p010, vetoes))
+            return reject("decoded frame timeline position rejected");
+    }
+    playback::Nv12Input input;
+    if (!extractD3D11FrameRef(frame, input)) {
+        m_interopRejectedForDecoder = true;
+        return reject("extractD3D11FrameRef failed");
+    }
+    const auto sar = m_v1StreamSar.num > 0 && m_v1StreamSar.den > 0
+        ? m_v1StreamSar : frame->sample_aspect_ratio;
+    const double aspect = double(input.width) / qMax(1, input.height)
+        * (sar.num > 0 && sar.den > 0 ? av_q2d(sar) : 1.0);
+    changePerfStage(PerfStage::Compose);
+    if (m_glPreview->displayD3D11Frame(input, aspect, pts)) {
+        m_displayAspectRatio = aspect;
+        m_gpuCursor = m_v1Key;
+        m_gpuSourceUs = logicalUs;
+        m_gpuDecodedUs = m_lastDecodedFramePtsUs;
+        m_gpuTimestamp = m_lastFrameTimestamp;
+        m_rawFrameStale = true;
+        m_frameCompositedStale = true;
+        m_lastV1RawFrame = m_lastSourceFrame = m_currentFrameImage = {};
+        m_lastSourceFrameHasBakedText = m_lastSourceFrameV1StabBaked = false;
+        m_lastFrameOdtApplied = m_lastFrameTransitionsApplied = m_frameGeometryValid = false;
+        if (m_perfTick.active) {
+            m_perfTick.path = PerfPath::Direct;
+            m_perfTick.decodeDivisor = 1;
+            m_perfTick.size = QSize(input.width, input.height);
+        }
+        recordPresentation(pts);
+        changePerfStage(PerfStage::Other);
+        return true;
+    }
+    // Only recheck on failure. Invalid depends solely on the input,
+    // while setup, blit and registration failures must remain retryable.
+    using Blitter = playback::D3D11Nv12Blitter;
+    if (Blitter{}.inspect(input) == Blitter::Match::Invalid)
+        m_interopRejectedForDecoder = true;
+    changePerfStage(PerfStage::Decode);
+    return reject("displayD3D11Frame failed");
 }
 
 void VideoPlayer::displaySeekFrameConformed(const QImage &v1Image,
@@ -4816,6 +5077,7 @@ void VideoPlayer::displayFrame(const QImage &image, bool overlaysAlreadyBaked,
     if (m_perfTick.active && (m_perfTick.path == PerfPath::Cache || m_perfTick.path == PerfPath::GPU))
         m_perfTick.size = image.size(); // Before display-only scaling and overlays.
     m_rawFrameStale = false;
+    m_frameCompositedStale = false;
     m_lastSourceFrame = image;
     m_lastSourceFrameHasBakedText = overlaysAlreadyBaked;
     m_lastSourceFrameV1StabBaked = v1StabBaked;
@@ -5688,8 +5950,10 @@ QImage VideoPlayer::applyStillCompareForDisplay(const QImage &image,
     return compositeStillCompare(display);
 }
 
-void VideoPlayer::setSpecialCompositeProvider(SpecialCompositeProvider provider)
+void VideoPlayer::setSpecialCompositeProvider(SpecialCompositeProvider provider,
+                                              std::function<bool(qint64)> needsCpu)
 {
+    m_specialNeedsCpu = std::move(needsCpu);
     m_specialCompositeProvider = std::move(provider);
 }
 
@@ -6077,6 +6341,7 @@ void VideoPlayer::resetDecoder()
     m_v1Rate = {30, 1};
     m_v1TimeBase = {0, 1};
     m_rawFrameStale = false;
+    m_frameCompositedStale = false;
     m_interopRejectedForDecoder = false;
     m_v1StreamSar = {0, 1};
     m_v1Start = AV_NOPTS_VALUE;
@@ -6113,7 +6378,8 @@ void VideoPlayer::resetDecoder()
         m_currentFrameImage = QImage();
     m_pendingSeekMs = -1;
     m_pendingSeekPrecise = false;
-    m_seekInProgress = false;
+    // A committed cross-file request owns this flag through the load prime.
+    if (!m_retainLastFrameAcrossLoad) m_seekInProgress = false;
 
     m_swsBuffer.reset();
     m_frameGeometryValid = false;
@@ -6358,6 +6624,18 @@ void VideoPlayer::performPendingSeek()
 {
     if (m_seekInProgress || m_pendingSeekMs < 0)
         return;
+    QElapsedTimer total;
+    total.start();
+    SeekPerfSample sample;
+    sample.requestId = ++m_seekRequestId;
+    sample.requestedUs = qint64(m_pendingSeekMs) * 1000;
+    sample.precise = m_pendingSeekPrecise;
+    sample.timeline = sequenceActive();
+    const auto publish = qScopeGuard([&] {
+        sample.totalNs = total.nsecsElapsed();
+        m_lastSeekPerf = sample;
+        if (qgetenv("VEDITOR_SEEK_PERF_LOG") == "1") logSeek(sample);
+    });
     invalidatePlayStart();
 
     const bool seqMode = sequenceActive();
@@ -6389,17 +6667,20 @@ void VideoPlayer::performPendingSeek()
                 && m_sequence[idx].filePath != m_loadedFilePath
                 && m_formatCtx) {
                 qInfo() << "VideoPlayer: skipping preview file switch idx=" << idx;
+                sample.result = QStringLiteral("suppressed");
+                sample.sourceUs = entryLocalPositionUs(idx, clampedTimelineUs);
                 seekOk = false;
             } else {
-                seekOk = seekToTimelineUs(timelineUs, precise);
+                seekOk = seekToTimelineUs(timelineUs, precise, false, &sample);
             }
         } else {
-            seekOk = seekToTimelineUs(timelineUs, precise);
+            seekOk = seekToTimelineUs(timelineUs, precise, false, &sample);
         }
     } else {
         const int64_t targetUs = static_cast<int64_t>(requestedMs) * 1000;
-        seekOk = seekInternal(targetUs, true, precise);
+        seekOk = seekInternal(targetUs, true, precise, false, SeekDisplayMode::Default, &sample, true);
     }
+    if (seekOk) sample.result = QStringLiteral("ok");
 
     m_seekInProgress = false;
     // After a seek completes, V2+ pool decoders may still hold lastFrameRgb
@@ -6501,7 +6782,8 @@ void VideoPlayer::updatePositionUi(double previousPeriodNs, double incomingPtsDe
 }
 
 bool VideoPlayer::seekInternal(int64_t positionUs, bool displayFrame, bool precise,
-                               bool decodeWithoutDisplay, SeekDisplayMode mode)
+                               bool decodeWithoutDisplay, SeekDisplayMode mode,
+                               SeekPerfSample *sample, bool allowInterop)
 {
     const V1Lease exclusive(this);
     // Sequence reconciliation also seeks the decoder. The old preroll
@@ -6541,7 +6823,8 @@ bool VideoPlayer::seekInternal(int64_t positionUs, bool displayFrame, bool preci
         }
     });
     const int64_t targetUs = qMax<int64_t>(0, (m_durationUs > 0) ? qMin(positionUs, m_durationUs) : positionUs);
-    if (!seekV1(streamTimestampForPosition(targetUs), false)) return false;
+    if (sample) sample->sourceUs = targetUs;
+    if (!seekV1(streamTimestampForPosition(targetUs), false, sample)) return false;
     if (previous.frame) av_frame_move_ref(previous.frame.get(), m_frame);
     m_monotonicEntry = -1;
     m_currentPositionUs = targetUs;
@@ -6559,15 +6842,19 @@ bool VideoPlayer::seekInternal(int64_t positionUs, bool displayFrame, bool preci
 
     bool foundFrame = false;
     undotrace::log("seek:beforeDecodeLoop");
-    while (decodeNextFrame(false)) {
-        undotrace::log("seek:decodeIter");
-        foundFrame = true;
-        if (!precise || m_currentPositionUs >= targetUs)
-            break;
-    }
-    // Wave 25 (B2): seeking directly to EOF (e.g. an untrimmed ramp > 1 clip
-    // clamped at clipOut == duration) may yield no frame at targetUs; step back
-    // one frame to decode and hold the true tail frame instead of a stale frame.
+    const auto walk = [&](int64_t until, bool firstOnly) {
+        SeekStage stage(sample, &SeekPerfSample::decodeNs);
+        while (decodeNextFrame(false)) {
+            if (sample) {
+                ++sample->frames;
+                sample->decodedUs = m_lastDecodedFramePtsUs;
+            }
+            undotrace::log("seek:decodeIter");
+            foundFrame = true;
+            if (firstOnly || m_currentPositionUs >= until) break;
+        }
+    };
+    walk(targetUs, !precise);
     if (m_v1Read == playback::V1PollKind::Error) return false;
     if ((!foundFrame || !m_frame || !m_frame->data[0])
         && targetUs > 0 && m_durationUs > 0) {
@@ -6575,18 +6862,14 @@ bool VideoPlayer::seekInternal(int64_t positionUs, bool displayFrame, bool preci
         if (targetUs >= m_durationUs - stepBackUs) {
             const int64_t tailUs = qMax<int64_t>(0, m_durationUs - stepBackUs);
             const int64_t tailTs = streamTimestampForPosition(tailUs);
-            if (seekV1(tailTs, true)) {
+            if (seekV1(tailTs, true, sample)) {
                 m_lastFrameTimestamp = AV_NOPTS_VALUE;
                 m_lastDecodedFramePtsUs = AV_NOPTS_VALUE;
                 m_ptsPeriodNs = 0;
                 m_lastRawFrameDurationNs = 0;
                 m_currentPositionUs = tailUs;
                 m_deliveredPtsUs = -1;
-                while (decodeNextFrame(false)) {
-                    foundFrame = true;
-                    if (m_currentPositionUs >= tailUs)
-                        break;
-                }
+                walk(tailUs, false);
             }
         }
     }
@@ -6594,12 +6877,44 @@ bool VideoPlayer::seekInternal(int64_t positionUs, bool displayFrame, bool preci
     undotrace::log("seek:afterDecodeLoop");
 
     if (foundFrame && m_frame) {
-        AVFrame *displayable = ensureSwFrame(m_frame);
-        if (!displayable)
-            return false;
-        const QImage image = frameToImage(displayable);
-        if (image.isNull())
-            return false;
+        const auto finish = [&] {
+            m_currentPositionUs = targetUs;
+            completed = true;
+            updatePositionUi();
+            return true;
+        };
+        const auto displayUs = sequenceActive() ? m_timelinePositionUs : targetUs;
+        if (sample && allowInterop && displayFrame && !decodeWithoutDisplay && !sample->eofRetry
+            && m_frame->format == AV_PIX_FMT_D3D11 && m_lastDecodedFramePtsUs != AV_NOPTS_VALUE) {
+            {
+                SeekStage stage(sample, &SeekPerfSample::displayNs);
+                sample->interopUsed = submitInteropFrame(m_frame, displayUs, targetUs, true);
+            }
+            if (sample->interopUsed) {
+                sample->route = QStringLiteral("d3d11");
+                return finish();
+            }
+        } else if (sample && m_seekInteropVetoes) {
+            auto &vetoes = *m_seekInteropVetoes;
+            if (!allowInterop) vetoes.append(QStringLiteral("!allowInterop"));
+            if (!displayFrame) vetoes.append(QStringLiteral("!displayFrame"));
+            if (decodeWithoutDisplay) vetoes.append(QStringLiteral("decodeWithoutDisplay"));
+            if (sample->eofRetry) vetoes.append(QStringLiteral("eofRetry"));
+            if (m_frame->format != AV_PIX_FMT_D3D11)
+                vetoes.append(QStringLiteral("m_frame->format != AV_PIX_FMT_D3D11"));
+            if (m_lastDecodedFramePtsUs == AV_NOPTS_VALUE)
+                vetoes.append(QStringLiteral("m_lastDecodedFramePtsUs == AV_NOPTS_VALUE"));
+        }
+        AVFrame *displayable;
+        QImage image;
+        {
+            SeekStage stage(sample, &SeekPerfSample::imageNs);
+            displayable = ensureSwFrame(m_frame, sample);
+            if (!displayable) return false;
+            if (sample) ++sample->conversions;
+            image = frameToImage(displayable);
+            if (image.isNull()) return false;
+        }
         changePerfStage(displayFrame ? PerfStage::Compose : PerfStage::Other);
         const Timeline *previewTimeline = this->previewTimeline();
         const bool activeReversed = sequenceActive()
@@ -6620,6 +6935,7 @@ bool VideoPlayer::seekInternal(int64_t positionUs, bool displayFrame, bool preci
             // raw V1 cache so paused clip-local CPU FX redraws
             // (refreshPreviewClipCpuComposite) never compose a stale frame.
             m_rawFrameStale = false;
+            m_frameCompositedStale = false;
             m_lastV1RawFrame = image;
             m_lastSourceFrame = image;
             m_lastSourceFrameHasBakedText = false;
@@ -6628,6 +6944,8 @@ bool VideoPlayer::seekInternal(int64_t positionUs, bool displayFrame, bool preci
         // This path displays a non-baked frame (decodeWithoutDisplay: the
         // caller shows the frame through the nested-sequence SSOT instead).
         if (displayFrame) {
+            SeekStage stage(sample, &SeekPerfSample::displayNs);
+            if (sample) sample->route = QStringLiteral("cpu");
             QImage displayImage = image;
             if (sequenceActive()
                 && m_activeEntry >= 0
@@ -6645,10 +6963,7 @@ bool VideoPlayer::seekInternal(int64_t positionUs, bool displayFrame, bool preci
                     displayImage,
                     sequenceActive() ? m_timelinePositionUs : targetUs, mode, DisplayPurpose::Seek);
         }
-        m_currentPositionUs = targetUs;
-        completed = true;
-        updatePositionUi();
-        return true;
+        return finish();
     }
 
     if (!recovering && m_v1Read != playback::V1PollKind::Error) updatePositionUi();
@@ -6789,6 +7104,7 @@ int64_t VideoPlayer::syncDecoderToPlayheadIfBehind(bool consumerDecodeFollows, b
             const QImage image = frameToImage(displayable);
             if (!image.isNull()) {
                 m_rawFrameStale = false;
+                m_frameCompositedStale = false;
                 m_lastV1RawFrame = image;
                 m_lastSourceFrame = image;
                 m_lastSourceFrameHasBakedText = false;
@@ -7043,42 +7359,9 @@ bool VideoPlayer::presentDecodedFrame(AVFrame *frame, bool displayFrameRequested
         };
         const qint64 pts = sequenceActive() && m_activeEntry >= 0 && m_activeEntry < m_sequence.size()
             ? fileLocalToTimelineUs(m_activeEntry, positionUs) : positionUs;
-        playback::Nv12Input input;
-        const bool tryInterop = frame == m_frame && frame->format == AV_PIX_FMT_D3D11
-            && interopEligible(pts);
-        if (tryInterop && !extractD3D11FrameRef(frame, input)) {
-            m_interopRejectedForDecoder = true;
-        } else if (tryInterop) {
-            const auto sar = m_v1StreamSar.num > 0 && m_v1StreamSar.den > 0
-                ? m_v1StreamSar : frame->sample_aspect_ratio;
-            const double aspect = double(input.width) / qMax(1, input.height)
-                * (sar.num > 0 && sar.den > 0 ? av_q2d(sar) : 1.0);
-            changePerfStage(PerfStage::Compose);
-            if (m_glPreview->displayD3D11Frame(input, aspect, pts)) {
-                m_displayAspectRatio = aspect;
-                m_gpuCursor = m_v1Key;
-                m_gpuSourceUs = positionUs;
-                m_gpuTimestamp = frame->best_effort_timestamp;
-                m_rawFrameStale = true;
-                m_lastV1RawFrame = m_lastSourceFrame = m_currentFrameImage = {};
-                m_lastSourceFrameHasBakedText = m_lastSourceFrameV1StabBaked = false;
-                m_lastFrameOdtApplied = m_frameGeometryValid = false;
-                if (m_perfTick.active) {
-                    m_perfTick.path = PerfPath::Direct;
-                    m_perfTick.decodeDivisor = 1;
-                    m_perfTick.size = QSize(input.width, input.height);
-                }
-                recordPresentation(pts);
-                changePerfStage(PerfStage::Other);
-                presented();
-                return true;
-            }
-            // Only recheck on failure. Invalid depends solely on the input,
-            // while setup, blit and registration failures must remain retryable.
-            using Blitter = playback::D3D11Nv12Blitter;
-            if (Blitter{}.inspect(input) == Blitter::Match::Invalid)
-                m_interopRejectedForDecoder = true;
-            changePerfStage(PerfStage::Decode);
+        if (submitInteropFrame(frame, pts, positionUs, false)) {
+            presented();
+            return true;
         }
         AVFrame *displayable = ensureSwFrame(frame);
         if (!displayable)
@@ -7098,6 +7381,7 @@ bool VideoPlayer::presentDecodedFrame(AVFrame *frame, bool displayFrameRequested
             && frame->width == (m_v1Enabled ? m_v1Current.width : m_v1Width)
             && frame->height == (m_v1Enabled ? m_v1Current.height : m_v1Height);
         m_rawFrameStale = false;
+        m_frameCompositedStale = false;
         m_lastV1RawFrame = image;
         m_lastSourceFrame = image;
         m_lastSourceFrameHasBakedText = false;
@@ -7130,20 +7414,8 @@ bool VideoPlayer::presentDecodedFrame(AVFrame *frame, bool displayFrameRequested
     return true;
 }
 
-enum AVPixelFormat VideoPlayer::getHwFormatCallback(AVCodecContext *ctx, const enum AVPixelFormat *pixFmts)
-{
-    auto *self = static_cast<VideoPlayer*>(ctx->opaque);
-    if (!self || self->m_hwPixFmt == AV_PIX_FMT_NONE)
-        return pixFmts[0];
-    for (const enum AVPixelFormat *p = pixFmts; *p != AV_PIX_FMT_NONE; ++p) {
-        if (*p == self->m_hwPixFmt)
-            return *p;
-    }
-    qWarning() << "HW pixel format not offered by decoder, falling back to SW";
-    return pixFmts[0];
-}
 
-AVFrame *VideoPlayer::ensureSwFrame(AVFrame *frame)
+AVFrame *VideoPlayer::ensureSwFrame(AVFrame *frame, SeekPerfSample *sample)
 {
     if (!frame)
         return nullptr;
@@ -7154,7 +7426,9 @@ AVFrame *VideoPlayer::ensureSwFrame(AVFrame *frame)
 
     av_frame_unref(m_swFrame);
     observeV1(v1Event(V1TestPoint::BeforeTransfer));
-    if (av_hwframe_transfer_data(m_swFrame, frame, 0) < 0) {
+    if (sample) ++sample->transfers;
+    const auto &transfer = m_v1Options.transferFrame;
+    if ((transfer ? transfer(m_swFrame, frame, 0) : av_hwframe_transfer_data(m_swFrame, frame, 0)) < 0) {
         qWarning() << "av_hwframe_transfer_data failed";
         return nullptr;
     }
@@ -7412,8 +7686,18 @@ bool VideoPlayer::hasCurrentInteropFrame() const
 {
     return m_frame && m_frame->format == AV_PIX_FMT_D3D11 && m_hwPixFmt == AV_PIX_FMT_D3D11
         && m_frame->data[0] && m_frame->hw_frames_ctx && m_frame->hw_frames_ctx->data
+        && !m_v1Invalid && m_gpuDecodedUs == m_lastDecodedFramePtsUs
         && m_gpuCursor == m_v1Key && m_currentPositionUs == m_gpuSourceUs
-        && m_frame->best_effort_timestamp == m_gpuTimestamp;
+        && (m_frame->best_effort_timestamp != AV_NOPTS_VALUE
+            ? m_frame->best_effort_timestamp : m_frame->pts) == m_gpuTimestamp;
+}
+
+QImage VideoPlayer::currentPreviewPixels()
+{
+    if (m_rawFrameStale) {
+        if (!hasCurrentInteropFrame() || !materializeInteropFrame()) return {};
+    }
+    return m_currentFrameImage;
 }
 
 bool VideoPlayer::materializeInteropFrame()
@@ -7422,7 +7706,8 @@ bool VideoPlayer::materializeInteropFrame()
     if (!sw) return false;
     const auto image = frameToImage(sw);
     if (image.isNull()) return false;
-    m_lastSourceFrame = m_lastV1RawFrame = image;
+    m_currentFrameImage = m_lastSourceFrame = m_lastV1RawFrame = image;
+    // Consumers can read these pixels while a frameComposited notification is still pending.
     m_rawFrameStale = false;
     return true;
 }
@@ -7440,6 +7725,7 @@ void VideoPlayer::refreshDisplayedFrame()
     if (m_rawFrameStale) {
         if (!hasCurrentInteropFrame()) {
             m_rawFrameStale = false;
+            m_frameCompositedStale = false;
             if (m_codecCtx && !m_seekInProgress)
                 seekInternal(m_currentPositionUs, true, true);
             return;
@@ -9271,65 +9557,15 @@ VideoPlayer::TrackDecoder *VideoPlayer::openTrackDecoder(const PlaybackEntry &en
         return nullptr;
     }
 
-    auto *codecpar = d->formatCtx->streams[d->videoStreamIndex]->codecpar;
-    const AVCodec *codec = avcodec_find_decoder(codecpar->codec_id);
-    if (!codec) {
-        qWarning() << "openTrackDecoder: unsupported codec for" << entry.filePath;
-        closeTrackDecoder(d);
-        delete d;
-        return nullptr;
-    }
-
-    d->codecCtx = avcodec_alloc_context3(codec);
-    if (!d->codecCtx || avcodec_parameters_to_context(d->codecCtx, codecpar) < 0) {
-        qWarning() << "openTrackDecoder: codec context alloc failed for" << entry.filePath;
-        closeTrackDecoder(d);
-        delete d;
-        return nullptr;
-    }
-
-    // Lazily create the shared HW device context the first time a pool
-    // decoder actually needs HW. Subsequent decoders just bump its refcount.
-    // V1's m_hwDeviceCtx is intentionally separate so any V2 HW failure
-    // never destabilises V1's decoder.
-    d->hwPixFmt = AV_PIX_FMT_NONE;
     if (!m_v1Options.forceSoftware && !m_sharedPoolHwDeviceCtx) {
         AVBufferRef *fresh = nullptr;
         if (av_hwdevice_ctx_create(&fresh, AV_HWDEVICE_TYPE_D3D11VA, nullptr, nullptr, 0) >= 0) {
             m_sharedPoolHwDeviceCtx = fresh;
         }
     }
-    if (m_sharedPoolHwDeviceCtx) {
-        // Find the codec-specific HW pixel format for D3D11VA.
-        for (int i = 0;; ++i) {
-            const AVCodecHWConfig *cfg = avcodec_get_hw_config(codec, i);
-            if (!cfg)
-                break;
-            if ((cfg->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX)
-                && cfg->device_type == AV_HWDEVICE_TYPE_D3D11VA) {
-                d->hwPixFmt = cfg->pix_fmt;
-                break;
-            }
-        }
-        if (d->hwPixFmt != AV_PIX_FMT_NONE) {
-            // av_buffer_ref can fail (allocator OOM). Fall back to SW decode
-            // instead of trusting a null hw_device_ctx — the codec would
-            // otherwise crash inside avcodec_open2 / avcodec_send_packet.
-            AVBufferRef *hwRef = av_buffer_ref(m_sharedPoolHwDeviceCtx);
-            if (!hwRef) {
-                qWarning() << "openTrackDecoder: av_buffer_ref failed, falling back to SW";
-                d->hwPixFmt = AV_PIX_FMT_NONE;
-            } else {
-                d->codecCtx->opaque = d;
-                d->codecCtx->get_format = &VideoPlayer::poolGetHwFormatCallback;
-                d->codecCtx->hw_device_ctx = hwRef;
-            }
-        }
-    }
-    // Software fallback path: leave hwPixFmt = AV_PIX_FMT_NONE, no get_format
-    // hook, no hw_device_ctx. Decoder will emit SW frames directly.
-
-    if (avcodec_open2(d->codecCtx, codec, nullptr) < 0) {
+    d->codecCtx = openPreviewDecoder(d->formatCtx, d->videoStreamIndex, m_sharedPoolHwDeviceCtx,
+                                     d->hwPixFmt, nullptr);
+    if (!d->codecCtx) {
         qWarning() << "openTrackDecoder: avcodec_open2 failed for" << entry.filePath;
         closeTrackDecoder(d);
         delete d;
@@ -9453,18 +9689,6 @@ void VideoPlayer::closeTrackDecoder(TrackDecoder *d)
     // before the pointer is even handed to the caller.
 }
 
-enum AVPixelFormat VideoPlayer::poolGetHwFormatCallback(AVCodecContext *ctx, const enum AVPixelFormat *pixFmts)
-{
-    auto *d = static_cast<TrackDecoder*>(ctx->opaque);
-    if (!d || d->hwPixFmt == AV_PIX_FMT_NONE)
-        return pixFmts[0];
-    for (const enum AVPixelFormat *p = pixFmts; *p != AV_PIX_FMT_NONE; ++p) {
-        if (*p == d->hwPixFmt)
-            return *p;
-    }
-    qWarning() << "poolGetHwFormatCallback: HW pixel format not offered, falling back to SW";
-    return pixFmts[0];
-}
 
 // ---- Phase 1d software compositor ------------------------------------------
 //

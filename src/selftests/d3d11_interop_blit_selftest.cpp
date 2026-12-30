@@ -118,7 +118,7 @@ struct Pattern {
     std::vector<unsigned char> data[2];
     int w = 0, h = 0, coded = 0;
     bool make(Device &device, int width = 320, int height = 180, int padding = 12,
-              bool full = false)
+              bool full = false, bool p010 = false)
     {
         w = width;
         h = height;
@@ -126,7 +126,7 @@ struct Pattern {
         D3D11_TEXTURE2D_DESC d{};
         d.Width = w;
         d.Height = coded;
-        d.Format = DXGI_FORMAT_NV12;
+        d.Format = p010 ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12;
         d.SampleDesc.Count = d.MipLevels = 1;
         d.ArraySize = 2;
         d.Usage = D3D11_USAGE_DEFAULT;
@@ -144,7 +144,16 @@ struct Pattern {
                     v[c+1] = static_cast<unsigned char>(p.v);
                 }
             }
-            initial[i] = {v.data(), UINT(w), UINT(v.size())};
+            if (p010) {
+                // Ten significant bits, MSB-aligned in each little-endian word.
+                const auto bytes = v.size();
+                v.resize(bytes * 2);
+                for (size_t j = bytes; j-- > 0;) {
+                    v[2*j+1] = v[j];
+                    v[2*j] = 0;
+                }
+            }
+            initial[i] = {v.data(), UINT(w * (p010 ? 2 : 1)), UINT(v.size())};
         }
         texture.Reset();
         // Initial data on a decoder-bound NV12 array can hang the driver.
@@ -221,7 +230,7 @@ bool slices(Device &d)
     return true;
 }
 
-bool colors(Device &d)
+bool colors(Device &d, bool p010 = false)
 {
     playback::PlaybackSwsBuffer buffer;
     SwsContext *ctx = nullptr;
@@ -229,20 +238,20 @@ bool colors(Device &d)
     for (int i = 0; i < 6; ++i) {
         const Nv12Color color{bool(i&1), i == 2 || i == 3};
         Pattern p;
-        if (!p.make(d, 320, i == 5 ? 720 : 240, 0, color.full)) return false;
+        if (!p.make(d, 320, i == 5 ? 720 : 240, 0, color.full, p010)) return false;
         AVFrame f{};
         f.width = p.w;
         f.height = p.h;
-        f.format = AV_PIX_FMT_NV12;
+        f.format = p010 ? AV_PIX_FMT_P010 : AV_PIX_FMT_NV12;
         f.color_trc = AVCOL_TRC_UNSPECIFIED;
         f.color_primaries = AVCOL_PRI_UNSPECIFIED;
         f.colorspace = i >= 4 ? AVCOL_SPC_UNSPECIFIED
             : color.bt709 ? AVCOL_SPC_BT709 : AVCOL_SPC_SMPTE170M;
         f.color_range = i >= 4 ? AVCOL_RANGE_UNSPECIFIED
             : color.full ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
-        f.linesize[0] = f.linesize[1] = p.w;
+        f.linesize[0] = f.linesize[1] = p.w * (p010 ? 2 : 1);
         f.data[0] = p.data[0].data();
-        f.data[1] = f.data[0] + p.w*p.h;
+        f.data[1] = f.data[0] + f.linesize[0]*p.h;
         Nv12Color resolved;
         if (!playback::resolveNv12Color(f, resolved) || resolved.bt709 != color.bt709
             || resolved.full != color.full) return false;
@@ -254,9 +263,11 @@ bool colors(Device &d)
     return true;
 }
 
-// Small deterministic 8-bit H.264 fixture, no subprocess or media dependency.
+#endif
+
+// Shared with seek-perf-interop. Always run encoders on the fixture thread.
 bool writeClip(const QString &path, int w, int h, const AVCodec *encoder,
-               AVPixelFormat format, bool &opened)
+               AVPixelFormat format, bool &opened, bool seek = false)
 {
     auto *codec = avcodec_alloc_context3(encoder);
     auto *frame = av_frame_alloc();
@@ -280,10 +291,28 @@ bool writeClip(const QString &path, int w, int h, const AVCodec *encoder,
     codec->height = frame->height = h;
     codec->pix_fmt = format;
     frame->format = codec->pix_fmt;
-    codec->time_base = {1, 60};
-    codec->framerate = {60, 1};
-    codec->gop_size = 12;
-    codec->max_b_frames = 0;
+    const bool av1 = encoder->id == AV_CODEC_ID_AV1;
+    const int rate = seek ? 30 : 60;
+    const int count = !seek ? 90 : av1 ? 45 : 300;
+    codec->time_base = {1, rate};
+    codec->framerate = {rate, 1};
+    // Force I pictures every 120. Leave reordering room so MPEG-4 does not
+    // insert an extra closed GOP two pictures before each forced keyframe.
+    codec->gop_size = seek ? 123 : 12;
+    codec->max_b_frames = seek && !av1 ? 2 : 0;
+    if (seek) {
+        codec->color_range = AVCOL_RANGE_MPEG;
+        codec->colorspace = AVCOL_SPC_BT709;
+        codec->color_trc = AVCOL_TRC_BT709;
+        codec->color_primaries = AVCOL_PRI_BT709;
+        if (!av1) {
+            codec->thread_count = 1;
+            codec->flags |= AV_CODEC_FLAG_CLOSED_GOP;
+            av_dict_set(&opts, "sc_threshold", "1000000000", 0);
+        } else if (!std::strcmp(encoder->name, "libaom-av1")) {
+            av_dict_set(&opts, "cpu-used", "8", 0);
+        }
+    }
     codec->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
     const bool x264 = std::strcmp(encoder->name, "libx264") == 0;
     if (x264) {
@@ -292,7 +321,7 @@ bool writeClip(const QString &path, int w, int h, const AVCodec *encoder,
     } else {
         codec->bit_rate = 2000000;
     }
-    const int openResult = avcodec_open2(codec, encoder, x264 ? &opts : nullptr);
+    const int openResult = avcodec_open2(codec, encoder, &opts);
     if (openResult < 0) {
         qWarning() << "[interop] avcodec_open2 failed" << encoder->name << "format" << format << openResult;
         return false;
@@ -307,15 +336,23 @@ bool writeClip(const QString &path, int w, int h, const AVCodec *encoder,
         || avformat_write_header(mux, nullptr) < 0) return false;
     const int planes = format == AV_PIX_FMT_NV12 ? 2 : 3;
     int packets = 0;
-    for (int i = 0; i <= 90; ++i) {
-        if (i < 90) {
+    for (int i = 0; i <= count; ++i) {
+        if (i < count) {
             if (av_frame_make_writable(frame) < 0) return false;
             frame->pts = i;
             for (int j = 0; j < planes; ++j)
                 std::memset(frame->data[j], j ? 128 : (i%2 ? 180 : 80),
                             size_t(frame->linesize[j]) * (j ? h/2 : h));
+            if (seek) {
+                if (!av1 && i % 120 == 0) frame->pict_type = AV_PICTURE_TYPE_I;
+                else frame->pict_type = AV_PICTURE_TYPE_NONE;
+                for (int y = 0; y < h; ++y) {
+                    auto *row = frame->data[0] + y * frame->linesize[0];
+                    for (int x = 0; x < w; ++x) row[x] = 32 + ((x + y + i) % 176);
+                }
+            }
         }
-        if (avcodec_send_frame(codec, i == 90 ? nullptr : frame) < 0) return false;
+        if (avcodec_send_frame(codec, i == count ? nullptr : frame) < 0) return false;
         int rc;
         while ((rc = avcodec_receive_packet(codec, packet)) >= 0) {
             ++packets;
@@ -324,11 +361,12 @@ bool writeClip(const QString &path, int w, int h, const AVCodec *encoder,
             av_packet_rescale_ts(packet, codec->time_base, stream->time_base);
             if (av_interleaved_write_frame(mux, packet) < 0) return false;
         }
-        if (rc != (i == 90 ? AVERROR_EOF : AVERROR(EAGAIN))) return false;
+        if (rc != (i == count ? AVERROR_EOF : AVERROR(EAGAIN))) return false;
     }
-    return av_write_trailer(mux) >= 0 && avio_closep(&mux->pb) >= 0 && packets == 90;
+    return av_write_trailer(mux) >= 0 && avio_closep(&mux->pb) >= 0 && packets == count;
 }
 
+#ifdef _WIN32
 enum class Fixture { Written, Unavailable, Failed };
 
 Fixture makeClip(const QString &path, int w, int h)
@@ -390,6 +428,22 @@ bool upright(const QImage &image, int slice, double aspect)
 #endif
 } // namespace
 
+bool writeSeekFixture(const QString &path, bool av1)
+{
+    bool opened = false;
+    if (!av1) {
+        const auto *codec = avcodec_find_encoder(AV_CODEC_ID_MPEG4);
+        return codec && writeClip(path, 320, 192, codec, AV_PIX_FMT_YUV420P, opened, true);
+    }
+    for (const auto *name : {"libaom-av1", "libsvtav1", "av1_nvenc", "av1_qsv", "av1_amf", "av1_mf"}) {
+        const auto *codec = avcodec_find_encoder_by_name(name);
+        if (!codec) continue;
+        for (auto fmt : {AV_PIX_FMT_YUV420P, AV_PIX_FMT_NV12})
+            if (writeClip(path, 320, 192, codec, fmt, opened, true)) return true;
+    }
+    return false;
+}
+
 struct InteropProbe {
     using Fault = GLPreview::InteropFault;
     using Stats = GLPreview::InteropStats;
@@ -436,6 +490,19 @@ struct InteropProbe {
             << "releases" << s.releases << "draws" << s.draws << "uploads" << s.uploads
             << "ordered" << s.ordered;
         return false;
+    }
+
+    static bool changeFormat(Device &d, GLPreview &gl, Stats &s)
+    {
+        const auto before = s.registrations;
+        for (bool p010 : {false, true, false}) {
+            Pattern p;
+            if (!p.make(d, 320, 180, 12, false, p010)
+                || !gl.displayD3D11Frame(p.input(1), 16./9, 2000)
+                || !upright(gl.grabFramebuffer(), 1, 16./9)) return false;
+        }
+        gl.flushInteropCache();
+        return s.registrations == before + 3 && s.registrations == s.releases && s.ordered;
     }
 
     static bool draw(Device &d, GLPreview &gl, Stats &s)
@@ -946,14 +1013,15 @@ int runD3D11InteropBlitSelftest()
         return finish();
     }
     tally.gate(1, slices(d), "NV12 array and visible crop");
-    tally.gate(2, colors(d), "matrix and range parity");
+    tally.gate(2, colors(d) && (!strict || colors(d, true)), "matrix and range parity");
     InteropProbe::Stats stats;
     GLPreview gl;
     if (QApplication::platformName() != QStringLiteral("windows") || !InteropProbe::show(gl, stats)) {
         missing(3, 7, "desktop WGL_NV_DX_interop2 unavailable");
         return finish();
     }
-    tally.gate(3, InteropProbe::draw(d, gl, stats), "RGBA draw and HUD");
+    tally.gate(3, InteropProbe::draw(d, gl, stats)
+        && (!strict || InteropProbe::changeFormat(d, gl, stats)), "RGBA draw and HUD");
     tally.gate(4, InteropProbe::lifetime(d), "registration lifetime");
     QTemporaryDir dir;
     const auto path = dir.filePath("primary.mkv");

@@ -1550,20 +1550,48 @@ bool GLPreview::isInteropAvailable() const
             != gpuvendor::WglDxInteropMode::ForceSafeCpu;
 }
 
-bool GLPreview::allowsInteropProcessing() const
+bool GLPreview::allowsInteropProcessing(QStringList *vetoes) const
 {
-    return !hasPlaybackProcessing() && !m_hdrTransfer && !m_stabEnabled && m_stabKeyframes.isEmpty()
-        && !(m_surfaceTool && m_surfaceTool->isEnabled())
-        && !m_brushAnimation && m_solvePointOverlay.isEmpty() && !m_textToolActive
-        && !m_textToolHasRect && !m_videoTransformSelected && !m_compositeBakedMode
-        && m_videoSourceScale == 1 && !m_videoSourceDx && !m_videoSourceDy
-        && m_contentInsetFw == 1 && m_contentInsetFh == 1 && !m_projectCamera.hasAnimation()
-        && !m_sharpenAmount && !m_blurRadius && !m_lensDistortion && !m_vigAmount
-        && !m_glowEnabled && !m_bloomEnabled && !m_chromAbEnabled && !m_lightWrapEnabled
-        && m_wb == std::array<float, 3>{1, 1, 1} && m_offset == decltype(m_offset){}
-        && m_logWheels == decltype(m_logWheels){} && m_liftGammaGain[0] == std::array<double, 4>{}
-        && m_liftGammaGain[1] == std::array<double, 4>{1, 1, 1, 1}
-        && m_liftGammaGain[2] == m_liftGammaGain[1];
+    const auto initialVetoCount = vetoes ? vetoes->size() : 0;
+#define GL_INTEROP_VETO(...) \
+    if (__VA_ARGS__) { \
+        if (!vetoes) return false; \
+        vetoes->append(QStringLiteral("GLPreview: " #__VA_ARGS__)); \
+    }
+
+    GL_INTEROP_VETO(hasPlaybackProcessing());
+    GL_INTEROP_VETO(m_hdrTransfer);
+    GL_INTEROP_VETO(m_stabEnabled);
+    GL_INTEROP_VETO(!m_stabKeyframes.isEmpty());
+    GL_INTEROP_VETO(m_surfaceTool && m_surfaceTool->isEnabled());
+    GL_INTEROP_VETO(m_brushAnimation);
+    GL_INTEROP_VETO(!m_solvePointOverlay.isEmpty());
+    GL_INTEROP_VETO(m_textToolActive);
+    GL_INTEROP_VETO(m_textToolHasRect);
+    GL_INTEROP_VETO(m_videoTransformSelected);
+    GL_INTEROP_VETO(m_compositeBakedMode);
+    GL_INTEROP_VETO(m_videoSourceScale != 1);
+    GL_INTEROP_VETO(m_videoSourceDx);
+    GL_INTEROP_VETO(m_videoSourceDy);
+    GL_INTEROP_VETO(m_contentInsetFw != 1);
+    GL_INTEROP_VETO(m_contentInsetFh != 1);
+    GL_INTEROP_VETO(m_projectCamera.hasAnimation());
+    GL_INTEROP_VETO(m_sharpenAmount);
+    GL_INTEROP_VETO(m_blurRadius);
+    GL_INTEROP_VETO(m_lensDistortion);
+    GL_INTEROP_VETO(m_vigAmount);
+    GL_INTEROP_VETO(m_glowEnabled);
+    GL_INTEROP_VETO(m_bloomEnabled);
+    GL_INTEROP_VETO(m_chromAbEnabled);
+    GL_INTEROP_VETO(m_lightWrapEnabled);
+    GL_INTEROP_VETO(m_wb != std::array<float, 3>{1, 1, 1});
+    GL_INTEROP_VETO(m_offset != decltype(m_offset){});
+    GL_INTEROP_VETO(m_logWheels != decltype(m_logWheels){});
+    GL_INTEROP_VETO(m_liftGammaGain[0] != std::array<double, 4>{});
+    GL_INTEROP_VETO(m_liftGammaGain[1] != std::array<double, 4>{1, 1, 1, 1});
+    GL_INTEROP_VETO(m_liftGammaGain[2] != m_liftGammaGain[1]);
+#undef GL_INTEROP_VETO
+    return !vetoes || vetoes->size() == initialVetoCount;
 }
 
 void GLPreview::setSharedD3D11Device(void *device)
@@ -1658,7 +1686,7 @@ bool GLPreview::displayD3D11Frame(const playback::Nv12Input &input, double aspec
     using Match = playback::D3D11Nv12Blitter::Match;
     const auto match = d.blitter.inspect(input);
     if (match == Match::Invalid) {
-        if (m_probe) warnInteropFailure("inspect NV12 input");
+        if (m_probe) warnInteropFailure("inspect decoder input");
         return false;
     }
     CurrentScope scope(*this);
@@ -1684,9 +1712,14 @@ bool GLPreview::displayD3D11Frame(const playback::Nv12Input &input, double aspec
     if (fault == InteropFault::Setup) return fail("setup");
     QElapsedTimer timer;
     if (m_probe) timer.start();
-    if (fault == InteropFault::Blit || !d.blitter.blit(input, !m_probe || m_probe->flush,
-                                                       m_probe && m_probe->bgra))
-        return fail("NV12 blit");
+    if (fault == InteropFault::Blit) return fail("blit");
+    if (fault == InteropFault::Unsupported
+        || !d.blitter.blit(input, !m_probe || m_probe->flush, m_probe && m_probe->bgra)) {
+        if (fault != InteropFault::Unsupported && !d.blitter.unsupportedConversion())
+            return fail("blit");
+        retireInterop();
+        return false;
+    }
     if (m_probe) {
         ++m_probe->blits;
         m_probe->blitNs = timer.nsecsElapsed();

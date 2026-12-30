@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QStringList>
 #include <QWidget>
 #include <QPointer>
 #include <QLabel>
@@ -150,6 +151,19 @@ public:
     // exceeded; V1 (track 0) is protected so the main video never gets bumped.
     static constexpr int MAX_ACTIVE_DECODERS = 4;
 
+    struct SeekPerfSample {
+        quint64 requestId = 0;
+        bool precise = false, timeline = false, fileSwitch = false, eofRetry = false;
+        bool interopUsed = false;
+        qint64 requestedUs = -1, sourceUs = -1, decodedUs = AV_NOPTS_VALUE;
+        QString result = QStringLiteral("failed"), route = QStringLiteral("none");
+        int seekCalls = 0, frames = 0, transfers = 0, conversions = 0;
+        // Negative denotes a stage that was never entered.
+        qint64 seekNs = -1, decodeNs = -1, imageNs = -1, displayNs = -1, totalNs = -1;
+    };
+    SeekPerfSample lastSeekPerf() const { return m_lastSeekPerf; }
+    QImage currentPreviewPixels();
+
     explicit VideoPlayer(QWidget *parent = nullptr);
     ~VideoPlayer();
 
@@ -215,7 +229,8 @@ public:
     // one (refreshSpecialClipPreview / applyStillCompareConfig). The baked
     // state ends at the next ordinary displayFrame.
     using SpecialCompositeProvider = std::function<QImage(qint64 timelineUsec)>;
-    void setSpecialCompositeProvider(SpecialCompositeProvider provider);
+    void setSpecialCompositeProvider(SpecialCompositeProvider provider,
+                                     std::function<bool(qint64)> needsCpu = {});
     void displaySpecialComposite(const QImage &frame);
     void setPreviewEffectsPack(float sharpen, float blur, float lens);
     void setPreviewGlow(bool enabled, float threshold, float radius, float intensity);
@@ -560,6 +575,8 @@ private:
     } m_v1Current, m_v1Ahead;
     using FormatBinding = std::unique_ptr<AVPixelFormat>;
     FormatBinding m_v1Binding;
+    AVCodecContext *openPreviewDecoder(AVFormatContext *format, int stream, AVBufferRef *device,
+                                       AVPixelFormat &hwFormat, FormatBinding *binding);
     void bindV1Format(AVCodecContext*, AVPixelFormat, FormatBinding&);
     void closeV1Codec(AVCodecContext*&, FormatBinding&);
     void snapshotV1Stream();
@@ -567,7 +584,7 @@ private:
     void discardV1();
     void preserveV1();
     void admitV1();
-    bool seekV1(int64_t timestamp, bool tail);
+    bool seekV1(int64_t timestamp, bool tail, SeekPerfSample *sample);
     playback::V1PollResult pollV1(bool probe);
     bool readV1(bool displayFrame, bool* decoderEof, AVFrame* raw);
     void reportV1Error(const playback::V1DecodeError& error);
@@ -637,7 +654,8 @@ private:
     // target (and refresh the frame cache) without presenting the frame.
     bool seekInternal(int64_t positionUs, bool displayFrame, bool precise,
                       bool decodeWithoutDisplay = false,
-                      SeekDisplayMode mode = SeekDisplayMode::Default);
+                      SeekDisplayMode mode = SeekDisplayMode::Default,
+                      SeekPerfSample *sample = nullptr, bool allowInterop = false);
     bool decodeNextFrame(bool displayFrame, bool *decoderEof = nullptr, AVFrame *raw = nullptr, bool streaming = false);
     bool decodeCatchupFrame(bool *decoderEof);
     bool presentDecodedFrame(AVFrame *frame, bool displayFrame);
@@ -651,18 +669,23 @@ private:
     int64_t syncDecoderToPlayheadIfBehind(bool consumerDecodeFollows, bool streaming = false);
     void rememberUnreachedDecoderSync(int64_t targetUs);
     friend struct InteropProbe;
-    bool interopEligible(qint64 timelineUs) const;
+    friend struct SeekPerfProbe;
+    bool interopEligible(qint64 timelineUs, bool seek = false, bool p010 = false,
+                         QStringList *vetoes = nullptr) const;
+    bool submitInteropFrame(AVFrame *frame, qint64 pts, qint64 logicalUs, bool seek);
+    qint64 m_gpuDecodedUs = AV_NOPTS_VALUE;
     bool hasCurrentInteropFrame() const;
     bool materializeInteropFrame();
     bool m_interopRejectedForDecoder = false;
     bool m_scopesVisible = false;
+    QStringList *m_seekInteropVetoes = nullptr; // Optional selftest capture.
     bool m_inlineInterop = false;
     bool m_rawFrameStale = false;
+    bool m_frameCompositedStale = false;
     playback::V1CursorKey m_gpuCursor{};
     qint64 m_gpuSourceUs = -1, m_gpuTimestamp = -1;
     QImage frameToImage(const AVFrame *frame);
-    AVFrame *ensureSwFrame(AVFrame *frame);
-    static enum AVPixelFormat getHwFormatCallback(AVCodecContext *ctx, const enum AVPixelFormat *pixFmts);
+    AVFrame *ensureSwFrame(AVFrame *frame, SeekPerfSample *sample = nullptr);
     AVRational streamFrameRate() const;
     void updateStreamFrameRate();
     int64_t streamTimestampForPosition(int64_t positionUs) const;
@@ -700,7 +723,8 @@ private:
     int64_t fileLocalToTimelineUs(int entryIdx, int64_t fileLocalUs) const;
     bool displayNestedSequenceFrameAt(const Timeline *timeline,
                                       int64_t timelineUs);
-    bool seekToTimelineUs(int64_t timelineUs, bool precise, bool continuousBoundary = false);
+    bool seekToTimelineUs(int64_t timelineUs, bool precise, bool continuousBoundary = false,
+                          SeekPerfSample *sample = nullptr);
     bool advanceToEntry(int newEntryIdx, bool snapToEntryStart = false);
     // Phase 1e Win #16 (Iteration 9) — Premiere Pro-style decoder hot-swap.
     // When `m_sequence[newEntryIdx]` already has a warm TrackDecoder in
@@ -880,7 +904,6 @@ private:
     void tickEvictionGracePool();
     TrackDecoder *openTrackDecoder(const PlaybackEntry &entry);
     void closeTrackDecoder(TrackDecoder *d);
-    static enum AVPixelFormat poolGetHwFormatCallback(AVCodecContext *ctx, const enum AVPixelFormat *pixFmts);
 
     QLabel *m_timelineSkimDisplay = nullptr;
     QImage m_timelineSkimImage;
@@ -1100,6 +1123,9 @@ private:
     // special composite), cleared by setCompositeBakedModeForDisplay.
     bool m_lastDisplayWasSpecial = false;
     SpecialCompositeProvider m_specialCompositeProvider;
+    std::function<bool(qint64)> m_specialNeedsCpu;
+    SeekPerfSample m_lastSeekPerf;
+    quint64 m_seekRequestId = 0;
     bool m_inSpecialCompositeProvider = false;
     // Preview proxy divisor (1=Full, 2=1/2, 4=1/4, 8=1/8). Applied only when
     // CPU-path effects are active during playback, so heavy Sharpen/Mosaic/

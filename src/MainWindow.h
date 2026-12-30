@@ -275,6 +275,7 @@ class MainWindow : public QMainWindow
     friend int runMcpSelftest();
     friend int runExportCfgSelftest();
     friend int runLoudnessAutoSelftest();
+    friend struct SeekPerfProbe;
     friend int runSpecialCompositeSelftest();
     friend int runDeEsserSelftest();
     friend int runAudioTrackFxSelftest();
@@ -1010,6 +1011,7 @@ private:
     // US-2111: `*v1Stab` = the stabilizer sample its V1 layer was warped with,
     // `*v1StabSourceSize` = that layer's decoded frame size (the unit of dx / dy) and
     // `*v1StabClipId` = brushClipId of the V1 clip it was sampled from.
+    bool specialPreviewNeedsCpu(qint64 timelineUs) const;
     QImage buildSpecialClipComposite(double timelineSeconds, bool *drewBrush = nullptr,
                                      stabwarp::StabSample *v1Stab = nullptr,
                                      QSize *v1StabSourceSize = nullptr,

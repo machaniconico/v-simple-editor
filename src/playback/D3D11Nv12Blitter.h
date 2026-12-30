@@ -28,11 +28,13 @@ public:
     Match inspect(const Nv12Input &input) const;
     // A changed binding requires explicit retirement by the WGL owner first.
     bool blit(const Nv12Input &input, bool flush = true, bool probeBgra = false);
+    bool unsupportedConversion() const { return unsupported; }
     void *output() const;
     void *device() const;
     void reset();
 
 private:
+    bool unsupported = false;
     struct Impl;
     std::unique_ptr<Impl> impl;
 };

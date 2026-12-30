@@ -1,5 +1,7 @@
 #pragma once
 
+#include <QStringList>
+
 #include <QOpenGLWidget>
 #include <QOpenGLFunctions>
 #include <QOpenGLShaderProgram>
@@ -236,7 +238,7 @@ public:
                            double frameRate);
 
     bool isInteropAvailable() const;
-    bool allowsInteropProcessing() const;
+    bool allowsInteropProcessing(QStringList *vetoes = nullptr) const;
     void setSharedD3D11Device(void *device);
     void *interopDevice() const noexcept { return m_interopDevice; }
     bool displayD3D11Frame(const playback::Nv12Input &input, double aspect, qint64 playbackUs);
@@ -379,6 +381,7 @@ private:
     bool drawInterop();
     void invalidateInterop();
     friend struct InteropProbe;
+    friend struct SeekPerfProbe;
     friend int runPlaybackPerfHudSelftest();
     friend int runPlaybackPerfPreviewSelftest();
     struct Submission {
@@ -772,7 +775,7 @@ private:
     bool m_interopAvailable = false;
     bool m_interopVisible = false;
     quint64 m_displayGeneration = 0;
-    enum class InteropFault { None, Setup, Blit, Register, Lock, Unlock };
+    enum class InteropFault { None, Setup, Blit, Unsupported, Register, Lock, Unlock };
     struct InteropStats {
         InteropFault fault = InteropFault::None;
         bool flush = true, bgra = false;
