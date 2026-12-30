@@ -826,8 +826,8 @@
      ・キーヤー後の alpha の運搬 (US-1211) は tlrender の描画経路 (書き出しと CPU プレビュー) の変更です。
        Exporter::doExport が applyEffectStack を直接呼ぶ旧書き出し経路との一致は、Wave 11 の roto の alpha (US-1004)
        と同じ扱いで、揃えていません。
-       VideoPlayer がプレビューで applyEffectStack を直接呼ぶ経路 (調整レイヤーの適用 VideoPlayer.cpp:784 と、
-       プレビューの FX スタック VideoPlayer.cpp:4855) もキーヤー後の alpha の運搬は行わず、US-1004 と同じ扱いで
+       VideoPlayer がプレビューで applyEffectStack を直接呼ぶ経路 (調整レイヤーの適用 VideoPlayer.cpp:785 と、
+       プレビューの FX スタック VideoPlayer.cpp:5328) もキーヤー後の alpha の運搬は行わず、US-1004 と同じ扱いで
        揃えていません。
      ・MainWindow が位置で持つサイドカーのうち 3 種 (3D テキストの設定、タイムリマップ、ライブブラシのアニメーション) と
        ブラシのアニメーションの項目は、roto と同じ張り替え (編集 1 回につき 1 回) に乗り、undo / redo の各段でも追従しま
@@ -1130,8 +1130,8 @@
      ・プレビューのブラシは、通常のプレビューでは選択中のクリップ 1 本だけで、合成済みキャンバス (特殊合成) では全トラッ
        クの上に描かれます (HEAD の制限。書き出しは全クリップのブラシを素材段階で描くため異なります)。プ
        ロジェクトカメラの焼き込み (trueProjection) では、プレビューも書き出しと同じレンダラー (tlrender::renderFrameAt、
-       GLPreview.cpp:2421) で全クリップのブラシを素材段階で描き、選択中のクリップのブラシを重ねて描くことはしません
-       (GLPreview.cpp:1261。US-1708)。シェーダの grade と CPU の grade の画素一致は、平坦な入力での水準の確認
+       GLPreview.cpp:2337) で全クリップのブラシを素材段階で描き、選択中のクリップのブラシを重ねて描くことはしません
+       (GLPreview.cpp:1201。US-1708)。シェーダの grade と CPU の grade の画素一致は、平坦な入力での水準の確認
        (GradeKeyframeSelftest / offset_wheel_selftest) だけで、画素ごとの一致は確認していません。
        (Wave 18 で変更) 一時停止中は、条件を満たすタイムラインで特殊合成経路が全クリップのブラシを素材段階で描きます (条
        件と制限は Wave 18 の変更を参照。再生中は従来どおり選択クリップのみ。US-1805)。
@@ -1914,7 +1914,7 @@
     は通りません。変わるのは、ブラシを持つクリップに Echo / ローリングシャッター補正を掛けた書き出しと一時停止中のプレビ
     ューだけで、ブラシの無いクリップは変わりません (render-fixture 15 ファイルと audio-fixture 23 ファイルが
     IDENTICAL)。コストは、1 フレームあたり applyClipBrushSource が (1 + 標本数) 回走り、1080p で 1 回あたり約 5 ms
-    です。3D テキストは Echo の過去サンプルに写りません。再生中の VideoPlayer の Echo (VideoPlayer.cpp:4768)
+    です。3D テキストは Echo の過去サンプルに写りません。再生中の VideoPlayer の Echo (VideoPlayer.cpp:5241)
     は対象外で、再生中のブラシは従来どおり GL オーバーレイの選択クリップだけです (special-composite 18 → 20
     gates、G19-G20。brush-export の G2 の Echo の脚は新しい挙動に合わせて期待を書き換え、gate 数 17 は不変)。
   ❏ 解消 (US-2011。プレビューだけの変更で、書き出しは変わりません): 一時停止中のブラシのプレビューは、再生ヘッドが選択ク
@@ -2033,7 +2033,7 @@
     ますが評価されません。wiggle と式は 3D には掛かりません。「カメラへ自動回転」(autoOrientToCamera) はキー
     フレームした回転も静的な回転と同じく上書きします。ワールド X / Y のキーフレームの単位は静的な値と同じキ
     ャンバス px です。プレビューでは、一時停止中の GL プレビュー (静的な経路とカメラへ自動回転の経路。
-    GLPreview.cpp:161) と特殊合成のライティング入力 (MainWindow.cpp:10445) が評価値を使い、書き出しと一致
+    GLPreview.cpp:160) と特殊合成のライティング入力 (MainWindow.cpp:10445) が評価値を使い、書き出しと一致
     します (keyframe-anim-parity G12)。モーションセクションの位置 Z / 回転のツールチップは「プロジェクトカメ
     ラ (trueProjection) が ON の時だけ描画されます」です (MotionSectionWidget.cpp:108-111)。
   ❍ プレビュー (US-1910。書き出しは変わりません): プロジェクトカメラの真の透視投影 (trueProjection) が OFF
@@ -2249,7 +2249,7 @@
        ときは返さない) を返します。ツール数 57 は不変、既存ツールの required は不変、set は undo 1 段です (mcp G200。
        US-1815)。
      ・解析点群の表示 (表示メニュー「解析点群を表示」、既定 OFF): 特徴点のカメラ解析で保存した点群をプロジェクトカメラの
-       再生ヘッド時刻の姿勢で射影し、プレビューに十字で重ねます (プレビュー専用。GLPreview.cpp:3186。アップロードされる
+       再生ヘッド時刻の姿勢で射影し、プレビューに十字で重ねます (プレビュー専用。GLPreview.cpp:3088。アップロードされる
        フレームと書き出しには乗りません)。ピンホールの後ろの点は描きません。シーク / スクラブ / 再生 / カメラ同期で追従
        します。プラナー解析と旧 solve には点群が無いので何も出ません (solve-points G4-G6。US-1817)。
      ・3D ヌルの作成: 点群を表示中にプレビューの十字 (8 px 以内、最も近い点) を左クリックすると、その解析点のワールド X
@@ -4550,8 +4550,8 @@
      ・キーヤー後の alpha の運搬 (US-1211) は tlrender の描画経路 (書き出しと CPU プレビュー) の変更です。
        Exporter::doExport が applyEffectStack を直接呼ぶ旧書き出し経路との一致は、Wave 11 の roto の alpha (US-1004)
        と同じ扱いで、揃えていません。
-       VideoPlayer がプレビューで applyEffectStack を直接呼ぶ経路 (調整レイヤーの適用 VideoPlayer.cpp:784 と、
-       プレビューの FX スタック VideoPlayer.cpp:4855) もキーヤー後の alpha の運搬は行わず、US-1004 と同じ扱いで
+       VideoPlayer がプレビューで applyEffectStack を直接呼ぶ経路 (調整レイヤーの適用 VideoPlayer.cpp:785 と、
+       プレビューの FX スタック VideoPlayer.cpp:5328) もキーヤー後の alpha の運搬は行わず、US-1004 と同じ扱いで
        揃えていません。
      ・MainWindow が位置で持つサイドカーのうち 3 種 (3D テキストの設定、タイムリマップ、ライブブラシのアニメーション) と
        ブラシのアニメーションの項目は、roto と同じ張り替え (編集 1 回につき 1 回) に乗り、undo / redo の各段でも追従しま
