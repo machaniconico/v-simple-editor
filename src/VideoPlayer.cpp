@@ -9616,12 +9616,8 @@ void VideoPlayer::ensureGpuCompositeFlag()
     if (m_gpuCompositeChecked)
         return;
     m_gpuCompositeChecked = true;
-    const QByteArray env = qgetenv("VEDITOR_GPU_COMPOSITE");
     QSettings settings;
-    m_gpuCompositeEnabled = resolveGpuCompositeEnabled(
-        !env.isEmpty(),
-        env,
-        settings.value(QStringLiteral("gpuComposite"), false).toBool());
+    m_gpuCompositeEnabled = gpucomposite::effectiveEnabled(settings);
     const bool hdr16Setting = m_gpuCompositeEnabled && hdr16live::settingEnabled(settings);
     const auto resolveHdr16Flag = [hdr16Setting](const char *envName) {
         return resolveGpuCompositeEnabled(qEnvironmentVariableIsSet(envName),
@@ -9659,11 +9655,8 @@ QImage VideoPlayer::tryGpuComposeLayers(const QVector<DecodedLayer> &layers,
     //     消費されるため inputs に必ず残す必要があり、かつ matteSourceIndex は
     //     composite() が走査する vector のインデックスでなければならない
     //     (INDEX-SPACE 安全性)。よって 1:1 構築でインデックスを末端まで保つ。
-    //   GL 不可時 (isAvailable()==false) は null を返し CPU フォールバック
-    //   (matte-free) が走る。すなわちライブ・マットプレビューには GL が必須であり、
-    //   GL 不在環境ではフラグ ON でもマットは適用されない (= フラグ OFF と同等)。
-    //   これは実験的 opt-in フラグの許容される劣化であり、本タスクでは CPU 側の
-    //   ライブ・マット合成は追加しない。
+    //   GL 不可時や GPU 合成失敗時は null を返す。再生時も一時停止中も、
+    //   呼び出し側はトラックマットを適用しない CPU 合成へフォールバックする。
     const bool hasMatte = std::any_of(
         layers.cbegin(), layers.cend(),
         [](const DecodedLayer &L) { return L.matteType != TrackMatteType::None; });

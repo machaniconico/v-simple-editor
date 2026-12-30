@@ -1,11 +1,13 @@
 // gpu_composite_flag_selftest.cpp
-// Headless selftest for the pure VEDITOR_GPU_COMPOSITE/settings resolver.
+// Headless selftest for VEDITOR_GPU_COMPOSITE and saved preferences.
 // Run via: --selftest=gpu-composite-flag
 
 #include <cstdio>
+#include <optional>
 
-#include <QByteArray>
+#include <QTemporaryDir>
 
+#include "SelftestRegistry.h"
 #include "../gpucomposite_flag.h"
 
 int runGpuCompositeFlagSelftest()
@@ -13,34 +15,46 @@ int runGpuCompositeFlagSelftest()
     int passed = 0;
     int failed = 0;
 
-    auto check = [&](int g, const char* desc, bool ok) {
-        std::printf("[gpu-composite-flag] %s G%d %s\n",
-                    ok ? "PASS" : "FAIL", g, desc);
-        ok ? ++passed : ++failed;
+    const struct {
+        const char *description;
+        QByteArray envValue;
+        std::optional<bool> saved;
+        bool effective;
+    } cases[] = {
+        {"env absent, setting unset", {}, std::nullopt, true},
+        {"env absent, saved false", {}, false, false},
+        {"env absent, saved true", {}, true, true},
+        {"env 0, setting unset", QByteArray("0"), std::nullopt, false},
+        {"env 0, saved true", QByteArray("0"), true, false},
+        {"env 1, saved false", QByteArray("1"), false, true},
+        {"env empty, setting unset", QByteArray(""), std::nullopt, true},
+        {"env empty, saved false", QByteArray(""), false, false},
+        {"env empty, saved true", QByteArray(""), true, true},
+        {"env yes, saved true", QByteArray("yes"), true, false},
     };
 
-    check(1, "env absent + settings=false -> false",
-          !resolveGpuCompositeEnabled(false, QByteArray(), false));
-
-    check(2, "env absent + settings=true -> true",
-          resolveGpuCompositeEnabled(false, QByteArray(), true));
-
-    check(3, "env=1 overrides settings=false -> true",
-          resolveGpuCompositeEnabled(true, QByteArray("1"), false));
-
-    check(4, "env=0 overrides settings=true -> false",
-          !resolveGpuCompositeEnabled(true, QByteArray("0"), true));
-
-    {
-        const QByteArray emptyEnv;
-        check(5, "empty env is treated as absent by caller -> settings",
-              resolveGpuCompositeEnabled(!emptyEnv.isEmpty(), emptyEnv, true));
+    const QTemporaryDir dir;
+    const auto key = QLatin1String(gpucomposite::settingKey);
+    int gate = 0;
+    for (const auto &row : cases) {
+        ++gate;
+        bool ok = false;
+        if (dir.isValid()) {
+            QSettings settings(dir.filePath(QStringLiteral("flag-%1.ini").arg(gate)),
+                               QSettings::IniFormat);
+            if (row.saved.has_value())
+                gpucomposite::setSettingEnabled(settings, *row.saved);
+            ok = gpucomposite::settingEnabled(settings) == row.saved.value_or(true)
+                && gpucomposite::effectiveEnabled(settings, row.envValue) == row.effective
+                && settings.contains(key) == row.saved.has_value();
+        }
+        std::printf("[gpu-composite-flag] %s G%d %s\n",
+                    ok ? "PASS" : "FAIL", gate, row.description);
+        ok ? ++passed : ++failed;
     }
-
-    check(6, "env=yes is not 1 and overrides settings=true -> false",
-          !resolveGpuCompositeEnabled(true, QByteArray("yes"), true));
 
     std::printf("[gpu-composite-flag] summary: passed=%d failed=%d\n",
                 passed, failed);
+    selftests::reportTally(passed, failed, 0);
     return failed == 0 ? 0 : 1;
 }

@@ -28,6 +28,7 @@
 #include <QCoreApplication>
 #include <cstdio>
 #include "VideoPlayer.h"
+#include "gpucomposite_flag.h"
 #include "playback/hdr16live_settings.h"
 #include "Timeline.h"
 #include "UndoTrace.h"
@@ -6790,22 +6791,18 @@ void MainWindow::setupMenuBar()
         QStringLiteral("使いたい範囲の「終了位置」を今の再生位置に決めます（O キー）。")});
 
     auto *gpuCompositeAction =
-        playbackMenu->addAction(QStringLiteral("GPU合成プレビュー (実験的)"));
+        playbackMenu->addAction(QStringLiteral("GPU合成プレビュー"));
     gpuCompositeAction->setObjectName(QStringLiteral("action_gpu_composite"));
     gpuCompositeAction->setCheckable(true);
-    {
-        QSettings settings;
-        gpuCompositeAction->setChecked(
-            settings.value(QStringLiteral("gpuComposite"), false).toBool());
-    }
+    gpuCompositeAction->setChecked(gpucomposite::settingEnabled(QSettings()));
     connect(gpuCompositeAction, &QAction::toggled, this, [this](bool checked) {
         QSettings settings;
-        settings.setValue(QStringLiteral("gpuComposite"), checked);
+        gpucomposite::setSettingEnabled(settings, checked);
         m_player->reloadGpuCompositeSettings();
     });
     m_menuHelpEntries.append({gpuCompositeAction,
-        QStringLiteral("複数トラックのプレビューを GPU で合成します。切替は即時反映されます（既定 OFF）。"
-                       "VEDITOR_GPU_COMPOSITE が設定されている場合は環境変数が優先されます。")});
+        QStringLiteral("複数トラックのプレビューを GPU で合成します。切替は即時反映されます（既定 ON）。"
+                       "VEDITOR_GPU_COMPOSITE が空でない場合は環境変数が優先されます。")});
 
     auto *hdr16LiveCompositeAction =
         playbackMenu->addAction(QStringLiteral("HDR 16-bit ライブ合成プレビュー"));
