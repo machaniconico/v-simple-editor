@@ -9023,9 +9023,12 @@ void MainWindow::setupMenuBar()
     scopesDock->setObjectName("LumetriScopesDock");
     addDockWidget(Qt::RightDockWidgetArea, scopesDock);
     scopesDock->setVisible(false);
-    if (m_player)
+    if (m_player) {
+        connect(scopesDock, &QDockWidget::visibilityChanged,
+                m_player, &VideoPlayer::setScopesVisible);
         connect(m_player, &VideoPlayer::frameComposited,
                 scopes, &LumetriScopes::setFrame);
+    }
     auto *scopesAction = viewMenu->addAction("Lumetri Scopes(&L)");
     scopesAction->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_L));
     bindDockToggle(scopesAction, scopesDock);

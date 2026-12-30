@@ -1,6 +1,8 @@
 #pragma once
 
 #include <QImage>
+#include "../color/SwsColorParams.h"
+#include "D3D11Nv12Blitter.h"
 #include <cstring>
 extern "C" {
 #include <libavutil/frame.h>
@@ -11,16 +13,33 @@ extern "C" {
 
 namespace playback {
 
+inline bool resolveNv12Color(const AVFrame &f, Nv12Color &color)
+{
+    const auto cs = swscolor::resolveColorspace(f.colorspace, f.width, f.height);
+    const auto range = swscolor::resolveRange(f.color_range);
+    if ((cs != AVCOL_SPC_BT709 && cs != AVCOL_SPC_SMPTE170M && cs != AVCOL_SPC_BT470BG)
+        || (range != AVCOL_RANGE_MPEG && range != AVCOL_RANGE_JPEG)
+        || (f.color_primaries != AVCOL_PRI_UNSPECIFIED && f.color_primaries != AVCOL_PRI_BT709
+            && f.color_primaries != AVCOL_PRI_SMPTE170M && f.color_primaries != AVCOL_PRI_BT470BG)
+        || (f.color_trc != AVCOL_TRC_UNSPECIFIED && f.color_trc != AVCOL_TRC_BT709
+            && f.color_trc != AVCOL_TRC_SMPTE170M && f.color_trc != AVCOL_TRC_IEC61966_2_1))
+        return false;
+    color = {cs == AVCOL_SPC_BT709, range == AVCOL_RANGE_JPEG};
+    return true;
+}
+
 // Confined to one decoder. Only the copied QImage may outlive that decoder.
 class PlaybackSwsBuffer {
 public:
     PlaybackSwsBuffer() = default;
     PlaybackSwsBuffer(const PlaybackSwsBuffer &) = delete;
     PlaybackSwsBuffer &operator=(const PlaybackSwsBuffer &) = delete;
-    ~PlaybackSwsBuffer() { av_freep(&data_[0]); }
+    ~PlaybackSwsBuffer() { reset(); }
 
     void reset()
     {
+        sws_freeContext(nv12_);
+        nv12_ = nullptr;
         av_freep(&data_[0]);
         for (auto &slot : images_)
             slot = {};
@@ -29,7 +48,7 @@ public:
     quint64 allocCount() const { return allocations_; }
 
     QImage scaleFrameToQImagePadded(SwsContext *&ctx, const AVFrame *frame,
-                                   QSize size, AVPixelFormat format)
+                                   QSize size, AVPixelFormat format, bool d3d11 = false)
     {
         const auto imageFormat = format == AV_PIX_FMT_RGB24 ? QImage::Format_RGB888
             : format == AV_PIX_FMT_RGBA ? QImage::Format_RGBA8888
@@ -52,11 +71,6 @@ public:
         const int rowBytes = av_image_get_linesize(format, size.width(), 0);
         if (rowBytes <= 0)
             return {};
-        ctx = sws_getCachedContext(ctx, frame->width, frame->height, source,
-                                   size.width(), size.height(), format, SWS_BILINEAR,
-                                   nullptr, nullptr, nullptr);
-        if (!ctx)
-            return {};
         if (!data_[0] || size_ != size || format_ != format) {
             reset();
             if (av_image_alloc(data_, stride_, size.width(), size.height(), format, 64) < 0)
@@ -67,11 +81,28 @@ public:
         }
         if (!data_[0] || stride_[0] < rowBytes)
             return {};
-        if (sws_scale(ctx, frame->data, frame->linesize, 0, frame->height,
+        const auto cached = [&](SwsContext *old) {
+            return sws_getCachedContext(old, frame->width, frame->height, source,
+                size.width(), size.height(), format, SWS_BILINEAR, nullptr, nullptr, nullptr);
+        };
+        SwsContext **selected = &ctx;
+        Nv12Color color;
+        if (d3d11 && source == AV_PIX_FMT_NV12 && format == AV_PIX_FMT_RGB24
+            && resolveNv12Color(*frame, color)) {
+            nv12_ = cached(nv12_);
+            const auto *coeff = sws_getCoefficients(swscolor::swsCoeffsId(
+                color.bt709 ? AVCOL_SPC_BT709 : AVCOL_SPC_SMPTE170M));
+            if (nv12_ && coeff && sws_setColorspaceDetails(nv12_, coeff, color.full, coeff,
+                                                          1, 0, 1 << 16, 1 << 16) >= 0)
+                selected = &nv12_;
+        }
+        if (selected == &ctx) ctx = cached(ctx);
+        if (!*selected) return {};
+        if (sws_scale(*selected, frame->data, frame->linesize, 0, frame->height,
                       data_, stride_) != size.height()) {
             // Drop any partial slice state before the next frame.
-            sws_freeContext(ctx);
-            ctx = nullptr;
+            sws_freeContext(*selected);
+            *selected = nullptr;
             return {};
         }
 
@@ -95,6 +126,7 @@ public:
     }
 
 private:
+    SwsContext *nv12_ = nullptr;
     uint8_t *data_[4] = {};
     int stride_[4] = {};
     QSize size_;

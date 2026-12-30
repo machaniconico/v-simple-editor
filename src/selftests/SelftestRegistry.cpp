@@ -276,6 +276,7 @@ int runWave76ProjectHealthDialogSelftest();
 int runWave77SurroundBs1770LufsSelftest();
 int runWave78DngGpuE2eSelftest();
 int runWave79MainWindowHealthMenuSelftest();
+int runD3D11InteropBlitSelftest();
 int runWave80RealHwProbeSelftest();
 int runWave81GpuSettingsToggleSelftest();
 int runWave82SurroundLufsUiSelftest();
@@ -1105,6 +1106,9 @@ const ArgvSelftestEntry kArgvSelftests[] = {
       "Wave 38 A7 SSOT Decode Acceleration: persistent FFmpeg decoder session pool, sequential forward seek avoidance, reverse GOP AVFrame buffer, byte-budgeted LRU frame/interval cache, EOF/flush parity, file-change invalidation, thread-safety & renderFrameAt throughput (8 gates)" },
     { "av-sync-playback", "VEDITOR_AV_SYNC_PLAYBACK_SELFTEST", runAvSyncPlaybackSelftest, true,
       "Preview A/V sync guards, continuous cuts, bounded timer correction and overrun recovery" },
+    { "d3d11-interop-blit", "VEDITOR_D3D11_INTEROP_BLIT_SELFTEST",
+      runD3D11InteropBlitSelftest, true,
+      "D3D11 NV12 processor, WGL single-surface preview, fallback and playback (8 gates)" },
     { "v1-decode-prefetch", "VEDITOR_V1_DECODE_PREFETCH_SELFTEST",
       runV1DecodePrefetchSelftest, true,
       "V1 decode prefetch concurrency, FFmpeg results and playback parity (17 gates)" },

@@ -272,6 +272,7 @@ public:
     int proxyDivisor() const { return m_proxyDivisor; }
     void setProxyDivisor(int divisor);
     void applyPlaybackQualityChanged();
+    void setScopesVisible(bool visible);
     GLPreview *glPreview() const { return m_glPreview; }
     // Phase 1e — returns the ID3D11Device* the FFmpeg HW context owns so
     // GLPreview can hand it to wglDXOpenDeviceNV. nullptr when no D3D11VA
@@ -649,11 +650,16 @@ private:
     // the cached frame directly and must reach the first frame at-or-after target.
     int64_t syncDecoderToPlayheadIfBehind(bool consumerDecodeFollows, bool streaming = false);
     void rememberUnreachedDecoderSync(int64_t targetUs);
-    // Phase 1e — V1 fast path is opt-in via VEDITOR_GL_INTEROP=1 and limited
-    // to a narrow set of conditions: HW-decoded D3D11 frame, no overlays
-    // (text or V2+), no preview effects, no HDR, not deferred. Anything
-    // outside this set falls through to the legacy sws_scale + QImage path.
-    bool canUseInteropFastPath(const AVFrame *frame) const;
+    friend struct InteropProbe;
+    bool interopEligible(qint64 timelineUs) const;
+    bool hasCurrentInteropFrame() const;
+    bool materializeInteropFrame();
+    bool m_interopRejectedForDecoder = false;
+    bool m_scopesVisible = false;
+    bool m_inlineInterop = false;
+    bool m_rawFrameStale = false;
+    playback::V1CursorKey m_gpuCursor{};
+    qint64 m_gpuSourceUs = -1, m_gpuTimestamp = -1;
     QImage frameToImage(const AVFrame *frame);
     AVFrame *ensureSwFrame(AVFrame *frame);
     static enum AVPixelFormat getHwFormatCallback(AVCodecContext *ctx, const enum AVPixelFormat *pixFmts);

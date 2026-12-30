@@ -522,6 +522,7 @@ add_executable(${PROJECT_NAME} ${APP_EXECUTABLE_TYPE}
     src/selftests/competitor_gap_p2_selftest.cpp
     src/selftests/radeon_amf_selftest.cpp
     src/selftests/amd_gpu_support_selftest.cpp
+    src/selftests/d3d11_interop_blit_selftest.cpp
     src/selftests/qrhi_preview_selftest.cpp
     src/selftests/puppet_arap_selftest.cpp
     src/selftests/puppet_phase3_selftest.cpp
@@ -835,6 +836,8 @@ add_executable(${PROJECT_NAME} ${APP_EXECUTABLE_TYPE}
     src/AudioDuckingDialog.cpp
     src/GLPreview.cpp
     src/D3D11Bridge.cpp
+    src/playback/D3D11Nv12Blitter.h
+    src/playback/D3D11Nv12Blitter.cpp
     src/ShaderEffect.cpp
     src/WaveformGenerator.cpp
     src/AutoEdit.cpp

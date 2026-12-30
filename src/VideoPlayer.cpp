@@ -1352,25 +1352,27 @@ inline int canvasProxyDivisor()
     return qMax(1, playbackProxyDivisor());
 }
 
-// Phase 1e — opaque reference into FFmpeg's D3D11 frame pool. Only valid
-// while the originating AVFrame is held; we hand it to GLPreview which
-// registers it once via WGL_NV_DX_interop2 and caches by (texture, subres).
-struct D3D11FrameRef {
-    void *texture = nullptr;
-    int   subresource = 0;
-    int   width = 0;
-    int   height = 0;
-};
-
-bool extractD3D11FrameRef(const AVFrame *frame, D3D11FrameRef *out)
+bool extractD3D11FrameRef(const AVFrame *frame, playback::Nv12Input &input)
 {
-    if (!out || !frame || frame->format != AV_PIX_FMT_D3D11)
-        return false;
-    out->texture = reinterpret_cast<void*>(frame->data[0]);
-    out->subresource = static_cast<int>(reinterpret_cast<intptr_t>(frame->data[1]));
-    out->width = frame->width;
-    out->height = frame->height;
-    return out->texture != nullptr;
+    if (!frame || frame->format != AV_PIX_FMT_D3D11 || !frame->data[0] || !frame->buf[0]
+        || !frame->hw_frames_ctx || !frame->hw_frames_ctx->data
+        || frame->crop_left || frame->crop_right || frame->crop_top || frame->crop_bottom
+        || (frame->sample_aspect_ratio.num && frame->sample_aspect_ratio.num != frame->sample_aspect_ratio.den)
+        || av_frame_get_side_data(frame, AV_FRAME_DATA_DISPLAYMATRIX)
+        || av_frame_get_side_data(frame, AV_FRAME_DATA_MASTERING_DISPLAY_METADATA)
+        || av_frame_get_side_data(frame, AV_FRAME_DATA_CONTENT_LIGHT_LEVEL)
+#ifdef AV_FRAME_FLAG_INTERLACED
+        || (frame->flags & AV_FRAME_FLAG_INTERLACED)
+#else
+        || frame->interlaced_frame
+#endif
+        || !playback::resolveNv12Color(*frame, input.color)) return false;
+    input.texture = frame->data[0];
+    input.slice = reinterpret_cast<std::intptr_t>(frame->data[1]);
+    input.width = frame->width;
+    input.height = frame->height;
+    input.frames = frame->hw_frames_ctx->data;
+    return true;
 }
 
 // US-WIRE-3: transparent overlay for rubber-band region selection on the
@@ -1719,7 +1721,10 @@ void VideoPlayer::snapshotV1Stream()
 
 void VideoPlayer::resetV1Cursor(bool newDecoder)
 {
-    if (newDecoder) m_v1Key = {++m_v1Instance, 0};
+    if (newDecoder) {
+        m_v1Key = {++m_v1Instance, 0};
+        m_interopRejectedForDecoder = false; // Includes pool promotion without resetDecoder().
+    }
     if (newDecoder || !m_v1Enabled) ++m_v1Key.cursorRevision;
     m_v1Invalid = m_v1Reported = m_v1Eof = false;
     m_v1Read = playback::V1PollKind::Inactive;
@@ -1767,7 +1772,7 @@ void VideoPlayer::admitV1()
 {
     if (!m_v1Enabled || m_v1Epoch || m_v1Invalid || !m_v1Pump.codec || m_v1Exclusive
         || !m_playing || m_playbackSpeed <= 0 || m_pendingSeekMs >= 0 || m_seekInProgress
-        || m_stillImage || timelineDrivenEntry() || canUseInteropFastPath(m_frame)
+        || m_stillImage || timelineDrivenEntry() || !m_v1Pump.download || m_inlineInterop
         || playback::v1HardwareFrame(m_lookahead)
         || (sequenceActive() && (m_activeEntry < 0 || m_activeEntry >= m_sequence.size()
             || m_sequence[m_activeEntry].sourceTrack != 0 || isTimelinePositionInGap(m_timelinePositionUs))))
@@ -1816,6 +1821,10 @@ playback::V1PollResult VideoPlayer::pollV1(bool probe)
     for (;;) {
         auto item = m_v1Epoch ? m_v1Worker->tryPop(*m_v1Epoch) : m_v1Prefix.tryPop();
         if (!m_v1Epoch && item.kind == V1PollKind::WouldBlock) {
+            // Only the inline pump may retain a decoder surface. Prefix
+            // and lookahead above always drain before touching the cursor.
+            const QScopedValueRollback<bool> download(m_v1Pump.download,
+                m_inlineInterop && !m_v1Exclusive && !m_decoderSyncing ? false : m_v1Pump.download);
             item = v1Result(decodeV1Frame(m_v1Pump, V1CancelToken{}), 0);
             if (item.kind == V1PollKind::EndOfStream ||
                 (item.kind == V1PollKind::Error && !item.error.recoverable)) {
@@ -1974,9 +1983,6 @@ VideoPlayer::~VideoPlayer()
     // first decrements the refcount to 1 (held by VideoPlayer itself).
     clearAllPoolDecoders();
     if (m_glPreview) {
-        // Pool textures the cache might still reference are about to be
-        // freed alongside the device — drop them before that happens.
-        m_glPreview->flushInteropCache();
         m_glPreview->setSharedD3D11Device(nullptr);
     }
     if (m_sharedPoolHwDeviceCtx)
@@ -2006,6 +2012,9 @@ void VideoPlayer::setupUI()
     m_videoDisplay->setStyleSheet("background-color: #1a1a1a; color: #888; font-size: 16px;");
 
     m_glPreview = new GLPreview(this);
+    connect(m_glPreview, &GLPreview::interopRefreshRequested, this, [this] {
+        refreshDisplayedFrame();
+    });
     m_glPreview->setMinimumSize(240, 135);
     // PV-B: プレビュー右クリック → VideoPlayer 経由で MainWindow へ転送。
     connect(m_glPreview, &GLPreview::contextMenuRequested,
@@ -3584,21 +3593,9 @@ bool VideoPlayer::tryPromotePoolDecoderTo(int newEntryIdx)
             m_projectOutputSize.isValid() ? effectiveDisplayAspectRatio()
                                           : m_displayAspectRatio);
 #if defined(_WIN32)
-        // Architect NIT-1: route GLPreview to the device backing the NEW
-        // primary (pool D3D11Device*), not sharedD3D11Device()'s default
-        // preference for legacy m_hwDeviceCtx. Without this override the
-        // first ~5-10 post-swap frames see GLPreview's interop cache
-        // keyed on the wrong D3D11Device pointer and miss the GL_BGRA
-        // fast path. flushInteropCache drops stale texture handles bound
-        // to the legacy device so the next paint rebuilds against the
-        // pool device cleanly.
+        // The promoted decoder may use a different device from the legacy hint.
         void *poolDevice = veditor_avHwDeviceCtxToD3D11Device(m_sharedPoolHwDeviceCtx);
-        if (poolDevice) {
-            m_glPreview->flushInteropCache();
-            m_glPreview->setSharedD3D11Device(poolDevice);
-        } else {
-            m_glPreview->setSharedD3D11Device(sharedD3D11Device());
-        }
+        m_glPreview->setSharedD3D11Device(poolDevice ? poolDevice : sharedD3D11Device());
 #endif
     }
 
@@ -3623,7 +3620,7 @@ void VideoPlayer::setCanvasSize(int width, int height)
     m_videoDisplay->setMinimumSize(
         qMin(240, width / 2),
         qMin(135, height / 2));
-    if (m_currentFrameImage.isNull()) {
+    if (m_currentFrameImage.isNull() && !m_rawFrameStale) {
         QString orientation = (ar > 1.0) ? "Landscape" : (ar < 1.0) ? "Portrait" : "Square";
         m_videoDisplay->setText(QString("%1x%2 %3\nDrop a video file or use File > Open")
             .arg(width).arg(height).arg(orientation));
@@ -3868,6 +3865,12 @@ void VideoPlayer::pause()
         m_playbackTimer->stop();
 
     m_playing = false;
+    // Populate CPU consumers without replacing the visible interop texture.
+    // Leave stale set on failure so a later refresh can retry or seek.
+    if (m_rawFrameStale && hasCurrentInteropFrame() && materializeInteropFrame()) {
+        m_currentFrameImage = m_lastSourceFrame;
+        emit frameComposited(m_currentFrameImage);
+    }
     updatePlayButton();
     emit stateChanged(false);
 
@@ -4466,18 +4469,58 @@ void *VideoPlayer::sharedD3D11Device() const noexcept
 #endif
 }
 
-bool VideoPlayer::canUseInteropFastPath(const AVFrame *frame) const
+void VideoPlayer::setScopesVisible(bool visible)
 {
-    // Section C dual-register (Y as R8, UV as RG8 against the same
-    // ID3D11Texture2D) crashed the NVIDIA driver during wglDXRegisterObjectNV.
-    // Three independent reviews (architect/codex/gemini) agreed the WGL spec
-    // does not permit plane-split views; the production-proven path is a
-    // D3D11 NV12->RGBA blit (VideoProcessor or HLSL compute) followed by a
-    // single register. That work is Section D scope. Until then the fast
-    // path is hard-off — the surrounding infra (device open, AVFrame
-    // extraction, cache) stays so Section D can drop in.
-    Q_UNUSED(frame);
-    return false;
+    m_scopesVisible = visible;
+    if (visible && m_rawFrameStale) refreshDisplayedFrame();
+}
+
+bool VideoPlayer::interopEligible(qint64 timelineUs) const
+{
+    if (m_interopRejectedForDecoder || !m_playbackTickInProgress || !m_playing
+        || m_playbackSpeed <= 0 || m_v1Exclusive
+        || m_seekInProgress || m_pendingSeekMs >= 0 || m_decoderSyncing || m_stillImage
+        || !m_useGL || !m_glPreview || !m_glPreview->isVisible() || m_scopesVisible
+        || m_deferDisplayThisTick || m_projectOutputSize.isValid() || m_stillCompare.enabled
+        || m_previewMaxLongSide > 0 || !m_codecCtx || m_hwPixFmt != AV_PIX_FMT_D3D11
+        || !sharedD3D11Device() || m_hdrInfo.primaries == AVCOL_PRI_BT2020
+        || m_hdrInfo.colorspace == AVCOL_SPC_BT2020_NCL || m_hdrInfo.colorspace == AVCOL_SPC_BT2020_CL
+        || !m_glPreview->isInteropAvailable() || !m_glPreview->allowsInteropProcessing()
+        || clipidt::enabledFromEnv() || clipodt::enabledFromEnv()) return false;
+
+    DecodedLayer layer;
+    const auto *timeline = previewTimeline();
+    if (timeline) {
+        if (timeline->projectCameraAt(timelineUs / 1e6).trueProjection) return false;
+        for (const auto &a : timeline->adjustmentLayers())
+            if (timelineUs >= a.timelineStartUs && timelineUs < a.timelineEndUs) return false;
+    }
+    if (sequenceActive()) {
+        const auto active = findActiveEntriesAt(timelineUs);
+        if (m_activeEntry < 0 || m_activeEntry >= m_sequence.size() || active.size() != 1
+            || active.front() != m_activeEntry || timelineDrivenEntry()
+            || nestedSequencePreviewActive(timeline, timelineUs) || hasClipLocalCpuFxAt(timelineUs))
+            return false;
+        const auto &e = m_sequence.at(m_activeEntry);
+        if (e.sourceTrack != 0 || e.speed <= 0 || e.opacity != 1 || e.blendMode != BlendMode::Normal
+            || e.videoScale != 1 || e.videoDx || e.videoDy || e.rotation2DDegrees
+            || !e.colorMeta.isDefault() || e.isVfxFootage
+            || (m_activeEntry < m_speedRamps.size() && !m_speedRamps.at(m_activeEntry).isIdentity()))
+            return false;
+        populateLayerMetadata(timeline, e, m_activeEntry, &layer);
+        if (const auto *clip = clipForPlaybackEntry(timeline, e)) {
+            // Live edits can precede the debounced PlaybackEntry refresh.
+            if (!clip->visible || clip->videoScale != 1 || clip->videoDx || clip->videoDy
+                || clip->rotation2DDegrees || clip->opacity != 1 || clip->blendMode != BlendMode::Normal
+                || clip->isVfxFootage || clip->fitContain || clip->fitCover || !clip->colorMeta.isDefault()
+                || clip->leadIn.type != TransitionType::None || clip->trailOut.type != TransitionType::None
+                || clipanim::hasHslSecondaryKeyframes(*clip)
+                || clipanim::effectiveHslSecondaryAt(*clip, timelineUs / 1e6 - e.timelineStart).isActive())
+                return false;
+        }
+    }
+    const auto c = playbackCanvasConditions(layer);
+    return c.playback && !c.text && !c.hdr && !c.matte && !c.pixelDependent;
 }
 
 void VideoPlayer::displaySeekFrameConformed(const QImage &v1Image,
@@ -4772,6 +4815,7 @@ void VideoPlayer::displayFrame(const QImage &image, bool overlaysAlreadyBaked,
         m_perfTick.decodeDivisor = 1; // No proxy conversion ran in this tick.
     if (m_perfTick.active && (m_perfTick.path == PerfPath::Cache || m_perfTick.path == PerfPath::GPU))
         m_perfTick.size = image.size(); // Before display-only scaling and overlays.
+    m_rawFrameStale = false;
     m_lastSourceFrame = image;
     m_lastSourceFrameHasBakedText = overlaysAlreadyBaked;
     m_lastSourceFrameV1StabBaked = v1StabBaked;
@@ -5431,6 +5475,7 @@ void VideoPlayer::enterWbEyedropperMode(std::function<void(QColor)> callback)
 
     m_wbEyedropperCallback = std::move(callback);
     m_wbEyedropperActive = true;
+    if (m_rawFrameStale) refreshDisplayedFrame();
 
     QStackedWidget *stack = qobject_cast<QStackedWidget *>(m_glPreview->parentWidget());
     const QRect overlayGeo = stack ? stack->geometry() : m_glPreview->geometry();
@@ -6031,6 +6076,8 @@ void VideoPlayer::resetDecoder()
     m_v1Invalid = false;
     m_v1Rate = {30, 1};
     m_v1TimeBase = {0, 1};
+    m_rawFrameStale = false;
+    m_interopRejectedForDecoder = false;
     m_v1StreamSar = {0, 1};
     m_v1Start = AV_NOPTS_VALUE;
     m_v1Width = m_v1Height = 0;
@@ -6088,20 +6135,10 @@ void VideoPlayer::resetDecoder()
     // (see hwDeviceReady gate in loadFile). Final release happens in the
     // destructor after clearAllPoolDecoders. Skipping per-clip teardown
     // saves ~22 ms per track switch (avoid av_hwdevice_ctx_create rebuild)
-    // and also keeps the GL interop cache valid — the cache is keyed by
-    // the D3D11 device pointer, so destroying the ctx invalidates every
-    // cached pool texture handle.
+    // and lets GL reuse its owned output across compatible clip changes.
     m_hwPixFmt = AV_PIX_FMT_NONE;
-    // Skip interop cache flush when m_hwDeviceCtx survives the reset
-    // (the common case under Fix G). The cache is keyed on the D3D11
-    // device pointer, which we keep, so retaining it spares ~5-10 ms
-    // of texture re-register on the next paint after a clip switch.
-    // Only flush when the device is going away (HW failure path or
-    // never-opened state).
-    if (m_glPreview && !m_hwDeviceCtx) {
-        m_glPreview->flushInteropCache();
+    if (m_glPreview && !m_hwDeviceCtx)
         m_glPreview->setSharedD3D11Device(nullptr);
-    }
 
     // Drop the cached compositor base. Otherwise the next tick after a
     // clip switch (advanceToEntry → loadFile → resetDecoder → fresh
@@ -6582,6 +6619,7 @@ bool VideoPlayer::seekInternal(int64_t positionUs, bool displayFrame, bool preci
             // (CHANGE 3): KeepDecoder and plain display seeks also update the
             // raw V1 cache so paused clip-local CPU FX redraws
             // (refreshPreviewClipCpuComposite) never compose a stale frame.
+            m_rawFrameStale = false;
             m_lastV1RawFrame = image;
             m_lastSourceFrame = image;
             m_lastSourceFrameHasBakedText = false;
@@ -6750,6 +6788,7 @@ int64_t VideoPlayer::syncDecoderToPlayheadIfBehind(bool consumerDecodeFollows, b
         if (AVFrame *displayable = ensureSwFrame(m_frame)) {
             const QImage image = frameToImage(displayable);
             if (!image.isNull()) {
+                m_rawFrameStale = false;
                 m_lastV1RawFrame = image;
                 m_lastSourceFrame = image;
                 m_lastSourceFrameHasBakedText = false;
@@ -6993,37 +7032,53 @@ bool VideoPlayer::presentDecodedFrame(AVFrame *frame, bool displayFrameRequested
         m_unreachedSyncUs = -1;
 
     if (displayFrameRequested) {
-        // Phase 1e fast path — when the narrow set of preconditions holds
-        // we hand the FFmpeg D3D11 texture to GLPreview without an
-        // av_hwframe_transfer_data + sws_scale round-trip. m_lastSourceFrame
-        // is intentionally NOT updated here; pause/resize during fast path
-        // shows whatever was last cached by the legacy path. Acceptable for
-        // V1-only narrow conditions; revisit if user reports staleness.
-        if (!m_stillCompare.enabled
-            && canUseInteropFastPath(frame)
-            && !m_projectOutputSize.isValid()) {
-            D3D11FrameRef ref;
-            if (extractD3D11FrameRef(frame, &ref)) {
-                static bool loggedFastPathEngage = false;
-                if (!loggedFastPathEngage) {
-                    qInfo() << "[interop] fast path engaged for V1 (texture="
-                            << ref.texture << "subres=" << ref.subresource
-                            << ref.width << "x" << ref.height << ")";
-                    loggedFastPathEngage = true;
-                }
-                const auto pts = fileLocalToTimelineUs(m_activeEntry, positionUs);
+        const auto presented = [&] {
+            auto event = v1Event(V1TestPoint::Present);
+            event.sentinel = m_v1Current.sentinel;
+            event.epoch = m_v1Current.epoch;
+            event.width = m_v1Width;
+            event.height = m_v1Height;
+            observeV1(event);
+            updatePositionUi(previousPeriodNs, incomingPtsDeltaNs);
+        };
+        const qint64 pts = sequenceActive() && m_activeEntry >= 0 && m_activeEntry < m_sequence.size()
+            ? fileLocalToTimelineUs(m_activeEntry, positionUs) : positionUs;
+        playback::Nv12Input input;
+        const bool tryInterop = frame == m_frame && frame->format == AV_PIX_FMT_D3D11
+            && interopEligible(pts);
+        if (tryInterop && !extractD3D11FrameRef(frame, input)) {
+            m_interopRejectedForDecoder = true;
+        } else if (tryInterop) {
+            const auto sar = m_v1StreamSar.num > 0 && m_v1StreamSar.den > 0
+                ? m_v1StreamSar : frame->sample_aspect_ratio;
+            const double aspect = double(input.width) / qMax(1, input.height)
+                * (sar.num > 0 && sar.den > 0 ? av_q2d(sar) : 1.0);
+            changePerfStage(PerfStage::Compose);
+            if (m_glPreview->displayD3D11Frame(input, aspect, pts)) {
+                m_displayAspectRatio = aspect;
+                m_gpuCursor = m_v1Key;
+                m_gpuSourceUs = positionUs;
+                m_gpuTimestamp = frame->best_effort_timestamp;
+                m_rawFrameStale = true;
+                m_lastV1RawFrame = m_lastSourceFrame = m_currentFrameImage = {};
+                m_lastSourceFrameHasBakedText = m_lastSourceFrameV1StabBaked = false;
+                m_lastFrameOdtApplied = m_frameGeometryValid = false;
                 if (m_perfTick.active) {
-                    changePerfStage(PerfStage::Compose);
+                    m_perfTick.path = PerfPath::Direct;
                     m_perfTick.decodeDivisor = 1;
-                    m_perfTick.size = QSize(ref.width, ref.height);
+                    m_perfTick.size = QSize(input.width, input.height);
                 }
-                m_glPreview->displayD3D11Frame(ref.texture, ref.subresource,
-                                               ref.width, ref.height, m_perfTick.active ? pts : -1);
                 recordPresentation(pts);
                 changePerfStage(PerfStage::Other);
-                updatePositionUi(previousPeriodNs, incomingPtsDeltaNs);
+                presented();
                 return true;
             }
+            // Only recheck on failure. Invalid depends solely on the input,
+            // while setup, blit and registration failures must remain retryable.
+            using Blitter = playback::D3D11Nv12Blitter;
+            if (Blitter{}.inspect(input) == Blitter::Match::Invalid)
+                m_interopRejectedForDecoder = true;
+            changePerfStage(PerfStage::Decode);
         }
         AVFrame *displayable = ensureSwFrame(frame);
         if (!displayable)
@@ -7042,18 +7097,14 @@ bool VideoPlayer::presentDecodedFrame(AVFrame *frame, bool displayFrameRequested
             && !frame->crop_left && !frame->crop_right && !frame->crop_top && !frame->crop_bottom
             && frame->width == (m_v1Enabled ? m_v1Current.width : m_v1Width)
             && frame->height == (m_v1Enabled ? m_v1Current.height : m_v1Height);
+        m_rawFrameStale = false;
         m_lastV1RawFrame = image;
         m_lastSourceFrame = image;
         m_lastSourceFrameHasBakedText = false;
         m_lastSourceFrameV1StabBaked = false; // US-2203: a raw V1 frame
         if (!m_deferDisplayThisTick) {
             changePerfStage(PerfStage::Compose);
-            const qint64 displayTimelineUs =
-                sequenceActive()
-                && m_activeEntry >= 0
-                && m_activeEntry < m_sequence.size()
-                    ? fileLocalToTimelineUs(m_activeEntry, m_currentPositionUs)
-                    : m_currentPositionUs;
+            const qint64 displayTimelineUs = pts;
             QImage displayImage = image;
             if (sequenceActive()
                 && m_activeEntry >= 0
@@ -7073,13 +7124,7 @@ bool VideoPlayer::presentDecodedFrame(AVFrame *frame, bool displayFrameRequested
             displaySeekFrameConformed(displayImage, displayTimelineUs, SeekDisplayMode::Default,
                                       DisplayPurpose::Playback);
         }
-        auto event = v1Event(V1TestPoint::Present);
-        event.sentinel = m_v1Current.sentinel;
-        event.epoch = m_v1Current.epoch;
-        event.width = m_v1Width;
-        event.height = m_v1Height;
-        observeV1(event);
-        updatePositionUi(previousPeriodNs, incomingPtsDeltaNs);
+        presented();
     }
 
     return true;
@@ -7113,6 +7158,7 @@ AVFrame *VideoPlayer::ensureSwFrame(AVFrame *frame)
         qWarning() << "av_hwframe_transfer_data failed";
         return nullptr;
     }
+    if (av_frame_copy_props(m_swFrame, frame) < 0) return nullptr;
     m_swFrame->pts = frame->pts;
     m_swFrame->best_effort_timestamp = frame->best_effort_timestamp;
     return m_swFrame;
@@ -7138,7 +7184,8 @@ QImage VideoPlayer::frameToImage(const AVFrame *frame)
     const int dstH = qMax(2, frame->height / proxy);
 
     const QImage image = m_swsBuffer.scaleFrameToQImagePadded(
-        m_swsCtx, frame, QSize(dstW, dstH), dstPixFmt);
+        m_swsCtx, frame, QSize(dstW, dstH), dstPixFmt,
+        !hdr && m_hwPixFmt == AV_PIX_FMT_D3D11 && (frame == m_swFrame || m_v1Enabled));
     if (image.isNull()) {
         qWarning() << "frameToImage: padded sws_scale failed";
         return {};
@@ -7361,9 +7408,28 @@ bool VideoPlayer::refreshPreviewClipCpuComposite(bool settingsChanged)
     return true;
 }
 
+bool VideoPlayer::hasCurrentInteropFrame() const
+{
+    return m_frame && m_frame->format == AV_PIX_FMT_D3D11 && m_hwPixFmt == AV_PIX_FMT_D3D11
+        && m_frame->data[0] && m_frame->hw_frames_ctx && m_frame->hw_frames_ctx->data
+        && m_gpuCursor == m_v1Key && m_currentPositionUs == m_gpuSourceUs
+        && m_frame->best_effort_timestamp == m_gpuTimestamp;
+}
+
+bool VideoPlayer::materializeInteropFrame()
+{
+    auto *sw = ensureSwFrame(m_frame);
+    if (!sw) return false;
+    const auto image = frameToImage(sw);
+    if (image.isNull()) return false;
+    m_lastSourceFrame = m_lastV1RawFrame = image;
+    m_rawFrameStale = false;
+    return true;
+}
+
 void VideoPlayer::refreshDisplayedFrame()
 {
-    if (m_v1Enabled && (m_playbackTickInProgress || m_v1Exclusive)) {
+    if ((m_v1Enabled || m_rawFrameStale) && (m_playbackTickInProgress || m_v1Exclusive)) {
         m_v1DeferredRedraw = true;
         return;
     }
@@ -7371,6 +7437,15 @@ void VideoPlayer::refreshDisplayedFrame()
     const auto resume = qScopeGuard([&] { if (wake && !m_v1Ticket) armV1Retry(); });
     const V1Lease exclusive(this);
     undotrace::log("refresh:enter");
+    if (m_rawFrameStale) {
+        if (!hasCurrentInteropFrame()) {
+            m_rawFrameStale = false;
+            if (m_codecCtx && !m_seekInProgress)
+                seekInternal(m_currentPositionUs, true, true);
+            return;
+        }
+        if (!materializeInteropFrame()) return;
+    }
     // Use the raw source cache, NOT m_currentFrameImage — the latter is
     // already composited, so re-running composeFrameWithOverlays on it
     // would burn the overlays in twice (visible as duplicated text when
@@ -8095,7 +8170,8 @@ void VideoPlayer::handlePlaybackTick()
             if (traceTick)
                 sectionMark = tickTimer.nsecsElapsed();
             changePerfStage(PerfStage::Decode);
-            if (nestedSequenceActive || canUseInteropFastPath(m_frame)) {
+            const bool interop = interopEligible(sequenceActive() ? m_timelinePositionUs : m_currentPositionUs);
+            if (nestedSequenceActive || interop) {
                 if (m_v1Epoch) preserveV1();
             } else {
                 admitV1();
@@ -8106,6 +8182,7 @@ void VideoPlayer::handlePlaybackTick()
             QElapsedTimer decodeTimer;
             if (traceStall)
                 decodeTimer.start();
+            const QScopedValueRollback<bool> inlineMode(m_inlineInterop, interop);
             const auto previousPts = m_lastDecodedFramePtsUs;
             const auto previousTimeline = m_timelinePositionUs;
             const int entry = m_activeEntry;
