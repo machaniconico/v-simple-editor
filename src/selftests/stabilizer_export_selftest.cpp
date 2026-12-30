@@ -1664,7 +1664,9 @@ int runStabilizerExportSelftest()
                 player.m_timelinePositionUs = us(tEcho);
                 for (const QSize outSize : {QSize(), QSize(kSize, kSize)}) {
                     player.m_projectOutputSize = outSize;
-                    player.displaySeekFrameConformed(keyed.prepared, us(tEcho));
+                    player.displaySeekFrameConformed(keyed.prepared, us(tEcho),
+                                                     VideoPlayer::SeekDisplayMode::Default,
+                                                     VideoPlayer::DisplayPurpose::Seek);
                     const bool off = !view->stabEnabledForTest();
                     sd << " seek(" << (outSize.isValid() ? "set" : "auto") << ") glKeysOff=" << off;
                     seekOk = seekOk && off;
@@ -4829,6 +4831,47 @@ int runStabilizerExportSelftest()
               << " (c) non-overlap (4a) and G16 other legs unchanged pin (S0-3 (c)/(d))";
             tally.gate(19, ok19, d.str());
         }
+    }
+
+    {
+        GLPreview view;
+        const auto initial = view.aspectOrKeysUpdateCountForTest();
+        view.setDisplayAspectRatio(-1.0);
+        view.setStabilizerKeyframes({});
+        const bool emptyIdle = view.aspectOrKeysUpdateCountForTest() == initial;
+        view.setDisplayAspectRatio(1.5);
+        const auto aspect = view.aspectOrKeysUpdateCountForTest();
+        view.setDisplayAspectRatio(1.5);
+        view.setDisplayAspectRatio(1.5 + 1e-14);
+        const bool aspectIdle = aspect == initial + 1 && view.aspectOrKeysUpdateCountForTest() == aspect;
+
+        view.setStabilizerSourceSize(QSize(kSize, kSize));
+        QVector<StabilizerKeyframe> keys{key(0, 2), key(2, 6, 1, 0.1, 1.1)};
+        const auto matchesAt = [&](double seconds) {
+            view.setStabilizerSourceTimeUs(us(seconds));
+            const auto sample = stabwarp::sampleAt(keys, us(seconds));
+            return view.stabEnabledForTest()
+                && view.stabMatrixForTest() == stabwarp::inverseMatrixUv(sample, kSize, kSize);
+        };
+        view.setStabilizerKeyframes(keys);
+        const auto loaded = view.aspectOrKeysUpdateCountForTest();
+        const bool first = matchesAt(1.0);
+        view.setStabilizerKeyframes(keys);
+        keys.detach();
+        view.setStabilizerKeyframes(keys);
+        const bool keysIdle = loaded == aspect + 1 && view.aspectOrKeysUpdateCountForTest() == loaded;
+        keys[1].dy += 3;
+        view.setStabilizerKeyframes(keys);
+        const bool changed = view.aspectOrKeysUpdateCountForTest() == loaded + 1
+            && matchesAt(1.0) && matchesAt(2.0);
+        view.setStabilizerKeyframes({});
+        const auto cleared = view.aspectOrKeysUpdateCountForTest();
+        view.setStabilizerKeyframes({});
+        const bool reset = cleared == loaded + 2 && view.aspectOrKeysUpdateCountForTest() == cleared
+            && !view.stabEnabledForTest()
+            && matrixNear(view.stabMatrixForTest(), {1, 0, 0, 0, 1, 0, 0, 0, 1});
+        tally.gate(20, emptyIdle && aspectIdle && first && keysIdle && changed && reset,
+                   "GLPreview setter update counts and stabilizer matrix parity");
     }
 
     return tally.finish("stabilizer-export");

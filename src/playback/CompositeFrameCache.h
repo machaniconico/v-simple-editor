@@ -69,6 +69,11 @@ public:
     // already baked into it (the two-argument put stores false).
     void put(const CompositeFrameKey& key, const QImage& image, bool v1StabBaked);
 
+    // Returns the first compatible, exclusively owned LRU victim, or a null
+    // image. recycledOut must be distinct from the input image.
+    void put(const CompositeFrameKey& key, const QImage& image, bool v1StabBaked,
+             QImage *recycledOut);
+
     // Removes all entries whose timelineRevision differs from currentRevision.
     void invalidateRevision(quint64 currentRevision);
 
@@ -79,7 +84,9 @@ public:
     Stats stats() const;
 
 private:
-    void evictToFit(qint64 neededBytes);  // caller must hold m_mutex
+    // Caller must hold m_mutex.
+    void evictToFit(qint64 neededBytes, const QImage *incoming = nullptr,
+                    QImage *recycledOut = nullptr);
 
     mutable QMutex              m_mutex;
     qint64                      m_budgetBytes;

@@ -7,7 +7,7 @@ src/AudioExportMix.cpp:375	audio::clampClipGain(point.gain)
 src/AudioExportMix.cpp:389	audioexport::mergeDuckingEnvelope(
 src/AudioExportMix.cpp:551-559	const auto trackAudible = [&](int track)
 src/AudioExportMix.cpp:52	audio::clampClipGain(entry.volume)
-src/AudioMixer.cpp:935	double gain = audio::clampClipGain(clipGain);
+src/AudioMixer.cpp:1029	double gain = audio::clampClipGain(clipGain);
 src/AudioMixerDock.cpp:198-203	m_timeline->toggleMuteTrack(i);
 src/AutoSave.cpp:88-99	project_autosave_utc_%1_
 src/Camera3D.cpp:325	layer3D.isDefaultIgnoringWorld()
@@ -15,18 +15,18 @@ src/CameraMotionDialog.cpp:161-166	camera3d::horizontalFovDegrees(
 src/CameraMotionDialog.cpp:213-219	makeSpinBox(1.0, 100000.0, 1.0, 60.0)
 src/CameraMotionDialog.cpp:219	makeSpinBox(1.0, 100000.0, 1.0, 60.0)
 src/CameraSolver.cpp:302-373	applySolvedPosesToCamera(Camera3D& camera
-src/GLPreview.cpp:1259	if (m_brushAnimation && !cameraBaked && !specialCompositeHoldsBrush)
-src/GLPreview.cpp:159	clipanim::layer3DAt(clip, clipLocalSeconds)
-src/GLPreview.cpp:2267	m_projectCameraFrame = tlrender::renderFrameAt(
-src/GLPreview.cpp:3016	!m_solvePointOverlay.isEmpty()
-src/MainWindow.cpp:13732	400% = max
-src/MainWindow.cpp:17398	MainWindow::createNullAtSolvePoint(int index)
-src/MainWindow.cpp:18315-18318	applied.poses.cbegin(), applied.poses.cend()
+src/GLPreview.cpp:1261	if (m_brushAnimation && !cameraBaked && !specialCompositeHoldsBrush)
+src/GLPreview.cpp:161	clipanim::layer3DAt(clip, clipLocalSeconds)
+src/GLPreview.cpp:2421	m_projectCameraFrame = tlrender::renderFrameAt(
+src/GLPreview.cpp:3186	!m_solvePointOverlay.isEmpty()
+src/MainWindow.cpp:13739	400% = max
+src/MainWindow.cpp:17405	MainWindow::createNullAtSolvePoint(int index)
+src/MainWindow.cpp:18323-18326	applied.poses.cbegin(), applied.poses.cend()
 src/MainWindow.cpp:18336-18344	3D カメラ解析を適用できませんでした
-src/MainWindow.cpp:10037	preview/text3dProxyThreshold
-src/MainWindow.cpp:10441	active.layer.zOrder = trackIdx;
-src/MainWindow.cpp:10442	active.layer.layer3D = clipanim::layer3DAt(
-src/MainWindow.cpp:10484	activeLayers[a].layer.zOrder < activeLayers[b].layer.zOrder
+src/MainWindow.cpp:10040	preview/text3dProxyThreshold
+src/MainWindow.cpp:10444	active.layer.zOrder = trackIdx;
+src/MainWindow.cpp:10445	active.layer.layer3D = clipanim::layer3DAt(
+src/MainWindow.cpp:10487	activeLayers[a].layer.zOrder < activeLayers[b].layer.zOrder
 src/MainWindow.cpp:10531-10538	if (!hasTrackMatteLayer)
 src/PlanarTrackerDialog.cpp:920	m_cameraFovWarning->setText(
 src/ProjectFile.cpp:1725	clip.dynamicTimeOffsetSec != 0.0
@@ -41,17 +41,17 @@ src/Text3DExtrusionDialog.cpp:438-440	result->setTimeOffsetSec(timeOffset.toDoub
 src/Text3DLayer.cpp:382	kPreviewProxyLongEdge) / static_cast<double>(longDim)
 src/Text3DLayer.cpp:390	if (threshold <= 0 || !layer.extrudeEnabled())
 src/Text3DLayer.cpp:394	std::max(frameSize.width(), frameSize.height()) > threshold
-src/Timeline.cpp:2357	bool splitClipByConsumedSource(
-src/Timeline.cpp:2396	piece.timeRemapCurve = timeremap::TimeRemapCurve{};
-src/Timeline.cpp:2405	clip.timeRemapCurve.sliced(fromSec, toSec, mn)
-src/Timeline.cpp:2597-2600	secondHalf.timeRemapCurve = timeremap::TimeRemapCurve{};
-src/Timeline.cpp:2607	secondHalf.leadIn = Transition{};
-src/Timeline.cpp:2680	secondHalf.dynamicTimeOffsetSec += cutLocalSec;
+src/Timeline.cpp:2386	bool splitClipByConsumedSource(
+src/Timeline.cpp:2425	piece.timeRemapCurve = timeremap::TimeRemapCurve{};
+src/Timeline.cpp:2434	clip.timeRemapCurve.sliced(fromSec, toSec, mn)
+src/Timeline.cpp:2628-2631	secondHalf.timeRemapCurve = timeremap::TimeRemapCurve{};
+src/Timeline.cpp:2636	secondHalf.leadIn = Transition{};
+src/Timeline.cpp:2709	secondHalf.dynamicTimeOffsetSec += cutLocalSec;
 src/TimelineFrameRenderer.cpp:2366	bool timelineBrushWantsSpecialPath(
 src/TimelineFrameRenderer.cpp:2872-2875	hit.decodable = clipgeom::isNullObjectFilePath(
 src/TimelineFrameRenderer.cpp:4031	V1 base painted last
-src/VideoPlayer.cpp:4557	tlrender::EchoFrameProvider echoFrameProvider;
-src/VideoPlayer.cpp:4644	return VideoEffectProcessor::applyEffectStack(
+src/VideoPlayer.cpp:4768	tlrender::EchoFrameProvider echoFrameProvider;
+src/VideoPlayer.cpp:4855	return VideoEffectProcessor::applyEffectStack(
 src/clipanim/ClipAnim.cpp:712	Layer3DTransform layer3DAt(
 src/clipanim/ClipAnim.cpp:739	clipLocalSeconds + clip.dynamicTimeOffsetSec
 src/mcp/McpEditorTools.cpp:4887-4897	windowGuard->prepareExportAudioMix(

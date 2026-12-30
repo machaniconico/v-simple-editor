@@ -346,6 +346,7 @@ double exporter_loudnessGainDb();
 #include <QDir>
 #include <QThread>
 #include <algorithm>
+#include <tuple>
 #include <utility>
 #include <cmath>
 #include <array>
@@ -2996,8 +2997,11 @@ MainWindow::MainWindow(QWidget *parent)
     // restore, is re-synced; edits outside undo mark it explicitly.
     connect(m_timeline->undoManager(), &UndoManager::cleanChanged,
             this, &MainWindow::syncDirtyFromUndo);
-    connect(m_timeline, &Timeline::restoreStateFinished,
-            this, &MainWindow::syncDirtyFromUndo);
+    connect(m_timeline, &Timeline::restoreStateFinished, this, [this]() {
+        m_animatedHslCacheDirty = true;
+        m_hasLastAppliedAnimatedHsl = false;
+        syncDirtyFromUndo();
+    });
     // US-2005: the time-remap entries follow the active sequence like Timeline's sidecars.
     connect(m_timeline, &Timeline::activeSequenceChanged,
             this, &MainWindow::onActiveSequenceChanged);
@@ -4588,9 +4592,9 @@ void MainWindow::setupUI()
         }
     });
 
-    connect(m_player, &VideoPlayer::frameComposited, this, [this](const QImage &) {
-        pushAnimatedHslPreview(static_cast<double>(m_player->timelinePositionUs()) / 1000000.0);
-    });
+    connect(m_player, &VideoPlayer::aboutToDisplayGlFrame, this, [this](qint64 timelineUsec) {
+        pushAnimatedHslPreview(static_cast<double>(timelineUsec) / AV_TIME_BASE);
+    }, Qt::DirectConnection);
     connect(m_player, &VideoPlayer::positionChanged, this, [this](double seconds) {
         if (m_timeline) {
             m_timeline->setPlayheadPosition(seconds);
@@ -4601,13 +4605,11 @@ void MainWindow::setupUI()
         emit playheadSecondsChanged(seconds);
     });
     connect(m_timeline, &Timeline::scrubPositionChanged, this, [this](double seconds) {
-        pushAnimatedHslPreview(seconds);
         updateBrushPreviewProgress(seconds);
         refreshSolvePointOverlay(seconds);
         m_player->previewSeek(qRound(static_cast<double>(seconds) * 1000.0));
     });
     connect(m_timeline, &Timeline::positionChanged, this, [this](double seconds) {
-        pushAnimatedHslPreview(seconds);
         updateBrushPreviewProgress(seconds);
         refreshSolvePointOverlay(seconds);
         m_player->seek(qRound(static_cast<double>(seconds) * 1000.0));
@@ -4615,6 +4617,7 @@ void MainWindow::setupUI()
     // Multi-clip playback: forward Timeline's resolved schedule to VideoPlayer.
     // Apply proxy-path translation here so VideoPlayer stays unaware of proxies.
     connect(m_timeline, &Timeline::sequenceChanged, this, [this](const QVector<PlaybackEntry> &entries) {
+        updateAnimatedHslCache(entries);
         if (!m_player) return;
         QVector<PlaybackEntry> resolved = entries;
         QVector<bool> videoReversedFlags;
@@ -8236,7 +8239,6 @@ void MainWindow::setupMenuBar()
         m_timeline->remapCarriersAfterExternalMutation(snap);
         m_timeline->saveUndoState(QStringLiteral("グレードのキーフレーム追加"));
         m_timeline->refreshPlaybackSequence();
-        pushAnimatedHslPreview(m_timeline->playheadPosition());
     });
 
     connect(m_colorGradingPanel, &ColorGradingPanel::hueSatWarpChanged,
@@ -8449,6 +8451,7 @@ void MainWindow::setupMenuBar()
                          float gainR, float gainG, float gainB) {
         if (!m_player || !m_player->glPreview())
             return;
+        m_hasLastAppliedAnimatedHsl = false;
         m_player->glPreview()->setHslQualifier(enabled,
                                                hueCenter, hueRange,
                                                satMin, satMax,
@@ -11052,6 +11055,8 @@ void MainWindow::applyLoadedProjectData(const ProjectData &loadedData,
             : QSize());
     }
     if (m_timeline) {
+        m_animatedHslCacheDirty = true;
+        m_hasLastAppliedAnimatedHsl = false;
         m_timeline->restoreGeneratedCaptionOverlays(data.generatedCaptionOverlays);
         m_timeline->restoreFromProject(data.videoTracks, data.audioTracks,
                                        data.playheadPos, data.markIn,
@@ -11838,6 +11843,8 @@ void MainWindow::applySidecarState(const QJsonObject &state)
 
 void MainWindow::onActiveSequenceChanged(const QString &oldId, const QString &newId)
 {
+    m_animatedHslCacheDirty = true;
+    m_hasLastAppliedAnimatedHsl = false;
     if (!m_timeline->isRestoringState()) {
         m_timeRemapEntriesBySequence[oldId] = m_timeRemapClipEntries;
         m_timeRemapClipEntries = m_timeRemapEntriesBySequence.take(newId);
@@ -16009,7 +16016,7 @@ void MainWindow::openProxySettings()
             ? QStringLiteral("Proxy mode ON (low-res playback)")
             : QStringLiteral("Proxy mode OFF (original quality)"));
         if (m_timeline && m_player) {
-            const bool wasPlaying = m_player->isPlaying();
+            const bool wasPlaying = m_player->isPlaying() || m_player->hasPendingPlayStart();
             const int64_t posUs = m_player->timelinePositionUs();
             if (wasPlaying)
                 m_player->pause();
@@ -16037,7 +16044,7 @@ void MainWindow::toggleProxyMode()
     // file-local position to 0 and the decoder bootstraps from there —
     // the explicit seek after refresh forces the new decoder to land on
     // the same timeline position the user was watching.
-    const bool wasPlaying = m_player->isPlaying();
+    const bool wasPlaying = m_player->isPlaying() || m_player->hasPendingPlayStart();
     const int64_t posUs = m_player->timelinePositionUs();
     if (wasPlaying)
         m_player->pause();
@@ -16156,7 +16163,7 @@ void MainWindow::generateProxies()
         // file swap inside setSequence resets the decoder's file-local
         // position to 0, so we have to push the timeline position back
         // ourselves once the new entries are in place.
-        const bool wasPlaying = m_player->isPlaying();
+        const bool wasPlaying = m_player->isPlaying() || m_player->hasPendingPlayStart();
         const int64_t posUs = m_player->timelinePositionUs();
         if (wasPlaying)
             m_player->pause();
@@ -24914,33 +24921,68 @@ void MainWindow::onNodeSelected(int id)
     m_nodePropsPanel->setSelection(m_activeNodeGraph, id);
 }
 
+void MainWindow::updateAnimatedHslCache(const QVector<PlaybackEntry> &entries)
+{
+    if (m_hslPreviewCountsForTest) ++m_hslPreviewCountsForTest->rebuilds;
+    m_hasLastAppliedAnimatedHsl = false;
+    m_animatedHslEntries = entries;
+    m_hasAnyAnimatedHsl = false;
+    for (const auto &entry : entries) {
+        const auto *clip = videopreview::clipForPlaybackEntry(m_timeline, entry);
+        if (clip && clipanim::hasHslSecondaryKeyframes(*clip)) {
+            m_hasAnyAnimatedHsl = true;
+            break;
+        }
+    }
+    m_animatedHslSequenceGen = m_timeline->previewSequenceGeneration();
+    m_animatedHslCacheDirty = false;
+}
+
 // The same clip-local evaluator is used by gradeClipNativeFrame for export.
 void MainWindow::pushAnimatedHslPreview(double seconds)
 {
     if (!m_timeline || !m_player || !m_player->isGLAccelerated()) return;
     auto *gl = m_player->glPreview();
     if (!gl || gl->compositeBakedMode() || !gl->effectsEnabled()) return;
-    const auto entries = m_timeline->computePlaybackSequence();
+    // A clip edit can precede the debounced sequenceChanged notification.
+    if (m_animatedHslCacheDirty || m_animatedHslSequenceGen != m_timeline->previewSequenceGeneration())
+        updateAnimatedHslCache(m_timeline->computePlaybackSequence());
+    if (!m_hasAnyAnimatedHsl && !m_animatedHslPreview) return;
+
     const ClipInfo *active = nullptr;
     double localSec = 0.0;
-    for (const auto &entry : entries) {
+    if (m_hslPreviewCountsForTest) ++m_hslPreviewCountsForTest->scans;
+    for (const auto &entry : std::as_const(m_animatedHslEntries)) {
         if (seconds < entry.timelineStart || seconds >= entry.timelineEnd) continue;
-        const auto *track = m_timeline->videoTracks().value(entry.sourceTrack, nullptr);
-        if (!track || entry.sourceClipIndex < 0 || entry.sourceClipIndex >= track->clips().size()) continue;
-        active = &track->clips().at(entry.sourceClipIndex);
+        active = videopreview::clipForPlaybackEntry(m_timeline, entry);
+        if (!active) continue;
         localSec = qMax(0.0, seconds - entry.timelineStart);
         break;
     }
     const bool animated = active && clipanim::hasHslSecondaryKeyframes(*active);
-    // Restore static uniforms once on leaving an animated clip (including undo).
+    // Restore static or default uniforms once on leaving an animated clip.
     if (!animated && !m_animatedHslPreview) return;
+    if (m_hslPreviewCountsForTest && active) ++m_hslPreviewCountsForTest->evaluations;
     const HslSecondaryGrade hsl = active
         ? clipanim::effectiveHslSecondaryAt(*active, localSec) : HslSecondaryGrade{};
+    m_animatedHslPreview = animated;
+    const auto qualifierValues = [](const HslSecondaryGrade &grade) {
+        return std::tie(grade.enabled, grade.hueCenter, grade.hueRange,
+            grade.satMin, grade.satMax, grade.lumaMin, grade.lumaMax, grade.softness,
+            grade.liftR, grade.liftG, grade.liftB, grade.gammaR, grade.gammaG, grade.gammaB,
+            grade.gainR, grade.gainG, grade.gainB);
+    };
+    if (m_hasLastAppliedAnimatedHsl
+        && qualifierValues(hsl) == qualifierValues(m_lastAppliedAnimatedHsl))
+        return;
+
     gl->setHslQualifier(hsl.enabled, hsl.hueCenter, hsl.hueRange,
         hsl.satMin, hsl.satMax, hsl.lumaMin, hsl.lumaMax, hsl.softness,
         hsl.liftR, hsl.liftG, hsl.liftB, hsl.gammaR, hsl.gammaG, hsl.gammaB,
         hsl.gainR, hsl.gainG, hsl.gainB);
-    m_animatedHslPreview = animated;
+    m_lastAppliedAnimatedHsl = hsl;
+    m_hasLastAppliedAnimatedHsl = true;
+    if (m_hslPreviewCountsForTest) ++m_hslPreviewCountsForTest->writes;
 }
 
 bool MainWindow::noisePrintRange(TimelineTrack *track, int clipIndex,

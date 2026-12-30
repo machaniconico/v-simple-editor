@@ -3,6 +3,9 @@
 #include "../UndoManager.h"
 #include "../Timecode.h"
 #include <QApplication>
+#include <QMouseEvent>
+#include <QPaintEvent>
+#include <QRegion>
 #include <QScrollBar>
 
 #include <QSignalBlocker>
@@ -628,6 +631,81 @@ int runTimelineErgoSelftest()
         gate(12, ok && timeline.linkedSelectionEnabled()
                  && timeline.audioTracks()[0]->selectedClip() == 0
                  && timeline.undoManager()->saveSerial() == serial && !timeline.canUndo());
+    }
+    {
+        class PaintProbe : public PlayheadOverlay {
+        public:
+            using PlayheadOverlay::PlayheadOverlay;
+            int paints = 0;
+            QRegion painted;
+
+            void paintEvent(QPaintEvent *event) override
+            {
+                ++paints;
+                painted |= event->region();
+                PlayheadOverlay::paintEvent(event);
+            }
+        };
+        QWidget host;
+        host.resize(480, 40);
+        PaintProbe overlay(&host);
+        overlay.setGeometry(0, 0, 480, 15);
+        overlay.setPlayheadX(40);
+        host.show();
+        QApplication::processEvents();
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::UpdateRequest);
+        overlay.paints = 0;
+        overlay.painted = QRegion();
+
+        overlay.setPlayheadX(40);
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::UpdateRequest);
+        const bool idle = overlay.paints == 0;
+        overlay.setPlayheadX(420);
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::UpdateRequest);
+        const QRegion bands = QRegion(30, 0, 21, overlay.height())
+                            | QRect(410, 0, 21, overlay.height());
+        const bool separated = overlay.paints > 0 && overlay.painted == bands;
+
+        // Reapplying the expected X should cause no additional paint.
+        const auto follows = [&](QEvent::Type type, int x, int expected) {
+            const QPoint pos(x, 5);
+            QMouseEvent event(type, pos, overlay.mapToGlobal(pos),
+                              type == QEvent::MouseMove ? Qt::NoButton : Qt::LeftButton,
+                              type == QEvent::MouseButtonRelease ? Qt::NoButton : Qt::LeftButton,
+                              Qt::NoModifier);
+            QApplication::sendEvent(&overlay, &event);
+            QCoreApplication::sendPostedEvents(nullptr, QEvent::UpdateRequest);
+            const int count = overlay.paints;
+            overlay.setPlayheadX(expected);
+            QCoreApplication::sendPostedEvents(nullptr, QEvent::UpdateRequest);
+            return event.isAccepted() && overlay.paints == count;
+        };
+        const bool pressed = follows(QEvent::MouseButtonPress, 100, 100);
+        const bool dragged = follows(QEvent::MouseMove, -20, 0);
+        const bool released = follows(QEvent::MouseButtonRelease, 500, overlay.width());
+
+        // Observers record the signals without taking over position updates.
+        QVector<int> moves;
+        QVector<int> releases;
+        QObject::connect(&overlay, &PlayheadOverlay::playheadMoved, &overlay,
+                         [&](int x) { moves.append(x); });
+        QObject::connect(&overlay, &PlayheadOverlay::playheadReleased, &overlay,
+                         [&](int x) { releases.append(x); });
+        const bool observedPress = follows(QEvent::MouseButtonPress, 40, 40);
+        const bool observedMove = follows(QEvent::MouseMove, 100, 100);
+        const bool observedRelease = follows(QEvent::MouseButtonRelease, 200, 200);
+        const bool observed = observedPress && observedMove && observedRelease
+                           && moves == QVector<int>{40, 100} && releases == QVector<int>{200};
+
+        // The release clamps to the same X as the move and skips repainting.
+        const auto clampPosition = [&](int x) { overlay.setPlayheadX(qBound(60, x, 80)); };
+        QObject::connect(&overlay, &PlayheadOverlay::playheadMoved, &overlay, clampPosition);
+        QObject::connect(&overlay, &PlayheadOverlay::playheadReleased, &overlay, clampPosition);
+        const bool clampedPress = follows(QEvent::MouseButtonPress, 40, 60);
+        const bool clampedMove = follows(QEvent::MouseMove, 100, 80);
+        const bool clampedRelease = follows(QEvent::MouseButtonRelease, 200, 80);
+        gate(13, idle && separated && pressed && dragged && released && observed
+                 && clampedPress && clampedMove && clampedRelease);
     }
     std::fprintf(stderr, "[timeline-ergo] summary: %d PASS, %d FAIL\n", passed, failed);
     selftests::reportTally(passed, failed, 0);

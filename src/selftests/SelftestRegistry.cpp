@@ -228,6 +228,15 @@ int runSequenceSettingsSelftest();
 int runBladeMcpRippleSelftest();
 int runSpeedRampAudioSelftest();
 int runSsotDecodeCacheSelftest();
+int runAvSyncPlaybackSelftest();
+int runAudioAudibleClockSelftest();
+int runPlaybackDeadlineSelftest();
+int runPlaybackStatsSelftest();
+int runAudioPrerollPolicySelftest();
+int runAudioPrerollSelftest();
+int runPlaybackPerfPolicySelftest();
+int runPlaybackPerfPreviewSelftest();
+int runPlaybackPerfHudSelftest();
 int runRampPlaybackSyncSelftest();
 int runStreamingAuthHarnessSelftest();
 int runWave46CarryoverSelftest();
@@ -820,7 +829,7 @@ const ArgvSelftestEntry kArgvSelftests[] = {
     { "videostab-deshake", "VEDITOR_VIDEOSTAB_DESHAKE_SELFTEST",  runVideostabDeshakeSelftest,   false,
       "VideoStabilizer in-process deshake filter-graph + cancel UX (7 gates); source sections are numbered (1)-(5),(8),(9) with no (6)/(7)" },
     { "stabilizer-export", "VEDITOR_STABILIZER_EXPORT_SELFTEST",  runStabilizerExportSelftest,   true,
-      "stabilizer keyframes (StabilizerWarp) after the brush, before FX, on every layer that carries keys wherever renderFrameAt or the special composite draws it, a nested child at its source time, upper tracks: identity, translation, interpolation, edge fill, matrix, brush order and record, special composite, preview (19 gates)" },
+      "stabilizer keyframes (StabilizerWarp) after the brush, before FX, on every layer that carries keys wherever renderFrameAt or the special composite draws it, a nested child at its source time, upper tracks: identity, translation, interpolation, edge fill, matrix, brush order and record, special composite, preview and setter updates (20 gates)" },
     { "ramp-export",       "VEDITOR_RAMP_EXPORT_SELFTEST",        runRampExportSelftest,         true,
       "a top-level clip with a speed ramp maps its export source time through the ClipInfo mapper over its playback interval (the start and in point a transition borrowed, clamped to it) in renderFrameAt, its Echo samples, renderClipSourceAt and the special composite: ramped frames, ends, borrowed origin, consumers, unchanged cases, preview read-back (8 gates)" },
     { "cred-ttl",          "VEDITOR_CRED_TTL_SELFTEST",           runCredTtlSelftest,            false,
@@ -1052,7 +1061,7 @@ const ArgvSelftestEntry kArgvSelftests[] = {
     { "sns-cover",        "VEDITOR_SNS_COVER_SELFTEST",          runSnsCoverSelftest,           false,
       "snsfit::coverGeom/coverInAspectCanvas pure geometry (12 gates)" },
     { "composite-frame-cache", "VEDITOR_COMPOSITE_FRAME_CACHE_SELFTEST", runCompositeFrameCacheSelftest, false,
-      "CompositeFrameCache: LRU eviction + key hashing + hit/miss accounting" },
+      "CompositeFrameCache: LRU eviction + recycling + key hashing + hit/miss accounting (12 gates)" },
     { "playback-quality-policy", "VEDITOR_PLAYBACK_QUALITY_POLICY_SELFTEST", runPlaybackQualityPolicySelftest, false,
       "PlaybackQualityPolicy: adaptive quality level selection + drop-frame heuristics" },
     { "rightclick-pause-pref", "VEDITOR_RIGHTCLICK_PAUSE_PREF_SELFTEST", runRightclickPausePrefSelftest, false,
@@ -1091,6 +1100,24 @@ const ArgvSelftestEntry kArgvSelftests[] = {
       "Wave 37 Variable Speed-Ramp Audio Export & Preview Parity: 4-point Catmull-Rom cubic resampling, click/pitch timing on accel/decel ramps, source exhaustion cosine taper, MixPlan routing, end-to-end FFmpeg WAV export, timelineToSourceUs parity (8 gates)" },
     { "ssot-decode-cache", "VEDITOR_SSOT_DECODE_CACHE_SELFTEST", runSsotDecodeCacheSelftest, true,
       "Wave 38 A7 SSOT Decode Acceleration: persistent FFmpeg decoder session pool, sequential forward seek avoidance, reverse GOP AVFrame buffer, byte-budgeted LRU frame/interval cache, EOF/flush parity, file-change invalidation, thread-safety & renderFrameAt throughput (8 gates)" },
+    { "av-sync-playback", "VEDITOR_AV_SYNC_PLAYBACK_SELFTEST", runAvSyncPlaybackSelftest, true,
+      "Preview A/V sync guards, continuous cuts, bounded timer correction and overrun recovery" },
+    { "audio-audible-clock", "VEDITOR_AUDIO_AUDIBLE_CLOCK_SELFTEST", runAudioAudibleClockSelftest, false,
+      "Audible PCM queue timing, seek lifecycle and concurrent snapshot consistency" },
+    { "playback-stats", "VEDITOR_PLAYBACK_STATS_SELFTEST", runPlaybackStatsSelftest, false,
+      "Windowed playback FPS, stage timing, audio offsets and HUD throttling" },
+    { "audio-preroll-policy", "VEDITOR_AUDIO_PREROLL_POLICY_SELFTEST", runAudioPrerollPolicySelftest, false,
+      "Bounded audio preroll budget, mapped PCM coverage and cancellation" },
+    { "audio-preroll", "VEDITOR_AUDIO_PREROLL_SELFTEST", runAudioPrerollSelftest, true,
+      "Cold WAV playback, first pull, delayed refill and cancellation" },
+    { "playback-perf-policy", "VEDITOR_PLAYBACK_PERF_POLICY_SELFTEST", runPlaybackPerfPolicySelftest, false,
+      "Single V1 eligibility and playback canvas sizing" },
+    { "playback-perf-preview", "VEDITOR_PLAYBACK_PERF_PREVIEW_SELFTEST", runPlaybackPerfPreviewSelftest, true,
+      "Decoder surface reuse, single V1 presentation and playback canvas parity" },
+    { "playback-perf-hud", "VEDITOR_PLAYBACK_PERF_HUD_SELFTEST", runPlaybackPerfHudSelftest, true,
+      "Playback HUD gating, swap coalescing, overlay bounds and upload formats" },
+    { "playback-deadline", "VEDITOR_PLAYBACK_DEADLINE_SELFTEST", runPlaybackDeadlineSelftest, false,
+      "Preview deadlines: 24h rational CFR, ramps, VFR, timer rounding, lifecycle and stalls" },
     { "ramp-playback-sync", "VEDITOR_RAMP_PLAYBACK_SYNC_SELFTEST", runRampPlaybackSyncSelftest, true,
       "Wave 40 Speed-Ramp Real-Time Playback Pacing & A/V Clamp SSOT: clampedTimelineToSourceUs/clampedSourceToTimelineUs [0.1,10.0] parity across ClipInfo/AudioExportMix/VideoPlayer, effectiveClipSourceSpeedAt, and real-time 1.5x/0.5x wall-clock pacing (7 gates)" },
     { "streaming-auth-harness", "VEDITOR_STREAMING_AUTH_HARNESS_SELFTEST", runStreamingAuthHarnessSelftest, true,
@@ -1284,11 +1311,11 @@ const ArgvSelftestEntry kArgvSelftests[] = {
     { "grade-wheel-wiring", "VEDITOR_GRADE_WHEEL_WIRING_SELFTEST", runGradeWheelWiringSelftest, true,
       "LGG wheels + WB -> per-clip ColorCorrection wiring: value mapping, restore, render reflection" },
     { "grade-keyframe-ext", "VEDITOR_GRADE_KEYFRAME_EXT_SELFTEST", runGradeKeyframeExtSelftest, true,
-      "HSL secondary and color warper keyframes: interpolation, static identity, and project roundtrip (5 gates)" },
+      "HSL secondary and color warper keyframes: interpolation, static identity, project roundtrip, GL preview caching, gap and explicit-resolution seeks, track visibility, scan-free gaps after key removal, and fractional cut frame steps (13 gates)" },
     { "grade-keyframe", "VEDITOR_GRADE_KEYFRAME_SELFTEST", runGradeKeyframeSelftest, true,
       "ColorCorrection grade.* keyframes: render evaluation, byte identity, undo, and roundtrip (12 gates)" },
     { "graph-editor", "VEDITOR_GRAPH_EDITOR_SELFTEST", runGraphEditorSelftest, true,
-      "GraphEditor edit/undo, per-track Loop Out UI, ProjectFile persistence, and ClipAnim evaluation parity" },
+      "GraphEditor edit/undo, per-track Loop Out UI, ProjectFile persistence, ClipAnim evaluation parity and playhead updates (16 gates)" },
     { "seq-from-clip", "VEDITOR_SEQ_FROM_CLIP_SELFTEST", runSeqFromClipSelftest, true,
       "Sequence from clip: placement, AV links, notification, undo, reference preservation, nested menus, audio-only media and generated clip menus (8 gates)" },
     { "sequence-dock", "VEDITOR_SEQUENCE_DOCK_SELFTEST", runSequenceDockSelftest, true,
@@ -1306,7 +1333,7 @@ const ArgvSelftestEntry kArgvSelftests[] = {
     { "timeline-skim", "VEDITOR_TIMELINE_SKIM_SELFTEST", runTimelineSkimSelftest, true,
       "Timeline hover skimming: default off, shared cache mapping, preview restoration and no undo (4 gates)" },
     { "timeline-ergo", "VEDITOR_TIMELINE_ERGO_SELFTEST", runTimelineErgoSelftest, true,
-      "Timeline selection, blade, gaps, duplicate, nudge, marquee, zoom, timecode, playhead moves, labels and linked selection (12 gates)" },
+      "Timeline selection, blade, gaps, duplicate, nudge, marquee, zoom, timecode, playhead moves, labels, linked selection and overlay paint regions (13 gates)" },
     { "ripple-delete", "VEDITOR_RIPPLE_DELETE_SELFTEST", runRippleDeleteSelftest, true,
       "Ripple delete and gap close: all-track time-range ripple, one-step undo, and no-selection no-op" },
     { "roto", "VEDITOR_ROTO_SELFTEST", runRotoSelftest, true,

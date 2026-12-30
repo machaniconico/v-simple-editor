@@ -381,6 +381,15 @@ add_executable(${PROJECT_NAME} ${APP_EXECUTABLE_TYPE}
     src/selftests/blade_mcp_ripple_selftest.cpp
     src/selftests/speed_ramp_audio_selftest.cpp
     src/selftests/ssot_decode_cache_selftest.cpp
+    src/selftests/av_sync_playback_selftest.cpp
+    src/selftests/audio_audible_clock_selftest.cpp
+    src/selftests/playback_deadline_selftest.cpp
+    src/selftests/playback_stats_selftest.cpp
+    src/selftests/audio_preroll_policy_selftest.cpp
+    src/selftests/audio_preroll_selftest.cpp
+    src/selftests/playback_perf_policy_selftest.cpp
+    src/selftests/playback_perf_preview_selftest.cpp
+    src/selftests/playback_perf_hud_selftest.cpp
     src/selftests/ramp_playback_sync_selftest.cpp
     src/selftests/streaming_auth_harness_selftest.cpp
     src/selftests/wave46_carryover_selftest.cpp
@@ -669,6 +678,17 @@ add_executable(${PROJECT_NAME} ${APP_EXECUTABLE_TYPE}
     src/selftests/clip_odt_selftest.cpp
     src/selftests/sws_color_selftest.cpp
     # Playback quality/cache (マルチトラック再生強化): CompositeFrameCache + PlaybackQualityPolicy。
+    src/playback/AvSyncController.h
+    src/playback/AvSyncController.cpp
+    src/playback/AudibleClockTracker.h
+    src/playback/AudibleClockTracker.cpp
+    src/playback/PlaybackDeadlineScheduler.h
+    src/playback/PlaybackDeadlineScheduler.cpp
+    src/playback/AudioPrerollPolicy.h
+    src/playback/PlaybackPerfPolicy.h
+    src/playback/PlaybackSwsBuffer.h
+    src/playback/PlaybackStatsTracker.h
+    src/playback/PlaybackStatsTracker.cpp
     src/playback/CompositeFrameCache.h
     src/playback/CompositeFrameCache.cpp
     src/playback/PlaybackQualityPolicy.h

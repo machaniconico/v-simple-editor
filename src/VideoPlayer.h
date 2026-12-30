@@ -4,6 +4,8 @@
 #include <QLabel>
 #include <QImage>
 #include <QColor>
+#include "playback/PlaybackSwsBuffer.h"
+#include "playback/PlaybackPerfPolicy.h"
 #include <QPushButton>
 #include <QSlider>
 #include <QTimer>
@@ -28,6 +30,9 @@
 #include "SafeZone.h"      // SAFE-ZONE: SNS セーフゾーンオーバーレイ (プレビュー表示専用)
 #include "OnionSkin.h"     // ONION-SKIN: 前後フレーム半透明オーバーレイ (プレビュー表示専用)
 #include "StillCompare.h"  // STILLS-WIPE: 保存スチル比較 (プレビュー表示専用)
+#include "playback/PlaybackDeadlineScheduler.h"
+#include "playback/PlaybackStatsTracker.h"
+#include "playback/AvSyncController.h"
 #include "playback/CompositeFrameCache.h"     // ADAPTIVE-1: 合成フレーム LRU キャッシュ
 #include "playback/PlaybackQualityPolicy.h"   // ADAPTIVE-1: 再生品質ヒステリシスポリシー
 #include "playback/GpuLayerCompositor.h"      // STAGE3-GPU: マルチトラック GPU 合成 (既定 OFF)
@@ -93,6 +98,7 @@ class QResizeEvent;
 struct ClipInfo;
 
 namespace videopreview {
+const ClipInfo *clipForPlaybackEntry(const Timeline *timeline, const PlaybackEntry &entry);
 // The GL preview implements only a small effect subset. If an enabled stack
 // contains anything outside that subset (or a timed effect), the complete
 // ordered stack must run on the clip before mask/transform/composition.
@@ -239,6 +245,7 @@ public:
     // visible rewind + speed-up when the path resolution changed underneath
     // an active playback.
     bool isPlaying() const { return m_playing; }
+    bool hasPendingPlayStart() const;
 
     // Temporary thumbnail display; the playhead frame and decoder stay untouched.
     void showTimelineSkim(const QImage &image);
@@ -440,6 +447,8 @@ signals:
     // (called from each frame tick), so consumers must rate-limit if they
     // do non-trivial work — e.g. LumetriScopes throttles to ~10 fps.
     void frameComposited(const QImage &frame);
+    // Synchronous GL uniform updates after display bypasses have been resolved.
+    void aboutToDisplayGlFrame(qint64 timelineUsec);
     // Emitted when the user clicks the seekbar-left proxy button. MainWindow
     // owns the settings dialog so it can drive both the file-level proxy
     // mode (ProxyManager) and the preview divisor (VideoPlayer) through
@@ -471,10 +480,39 @@ private:
     void refreshDisplayedFrame();
     bool refreshPreviewClipCpuComposite(bool settingsChanged = false);
     void setupUI();
+    void loadFileInternal(const QString &filePath);
     void resetDecoder();
-    void scheduleNextFrame();
+    void restartPlaybackDeadline();
+    friend int runAvSyncPlaybackSelftest();
+    friend int runPlaybackPerfHudSelftest();
+    friend int runPlaybackPerfPreviewSelftest();
+    static int exchangeProxyForTest(int value);
+    using PerfPath = playback::PlaybackStatsTracker::PathKind;
+    enum class PerfStage { Other, Decode, Compose };
+    struct PerfTick {
+        bool active = false;
+        PerfStage stage = PerfStage::Other;
+        int64_t start = 0, mark = 0, decode = -1, compose = -1;
+        PerfPath path = PerfPath::Direct;
+        int decodeDivisor = 0, canvasDivisor = 1;
+        QSize size;
+    };
+    std::unique_ptr<playback::PlaybackStatsTracker> m_stats;
+    PerfTick m_perfTick;
+    QLabel *m_submitHud = nullptr;
+    uint64_t m_perfClockReads = 0, m_perfAudioReads = 0, m_perfRefreshes = 0;
+    int64_t perfNowNs();
+    void resetPerfSession();
+    void changePerfStage(PerfStage stage);
+    void finishPerfTick();
+    void refreshPerfHud(int64_t now);
+    void recordPerfPresentation(qint64 timelineUs);
+    void recordPerfAudioIfInvalid();
+    void recordPresentation(int64_t timelineUs);
+    void scheduleNextFrame(bool walking = false);
+    bool timelineDrivenEntry() const;
     void performPendingSeek();
-    void updatePositionUi();
+    void updatePositionUi(double previousPeriodNs = 0, double incomingPtsDeltaNs = 0);
     bool pushActiveClipColorCorrectionToGlPreview();
     // Like updatePositionUi() but does NOT reproject m_timelinePositionUs
     // from m_currentPositionUs. Used by stepForward/Backward when they need
@@ -483,11 +521,14 @@ private:
     // would otherwise snap the playhead back to the active entry's
     // file-local PTS, undoing the step).
     void forceTimelineUiToCurrent();
+    enum class SeekDisplayMode { Default, Timeline };
     // decodeWithoutDisplay (US-2302): with displayFrame false, still decode to the
     // target (and refresh the frame cache) without presenting the frame.
     bool seekInternal(int64_t positionUs, bool displayFrame, bool precise,
-                      bool decodeWithoutDisplay = false);
-    bool decodeNextFrame(bool displayFrame);
+                      bool decodeWithoutDisplay = false,
+                      SeekDisplayMode mode = SeekDisplayMode::Default);
+    bool decodeNextFrame(bool displayFrame, bool *decoderEof = nullptr, AVFrame *raw = nullptr);
+    bool decodeCatchupFrame(bool *decoderEof);
     bool presentDecodedFrame(AVFrame *frame, bool displayFrame);
     // US-2400: where the nested-sequence SSOT shows the frame and the decoder is
     // only the clock, decodes (without displaying) the decoder up to the
@@ -506,7 +547,8 @@ private:
     QImage frameToImage(const AVFrame *frame);
     AVFrame *ensureSwFrame(AVFrame *frame);
     static enum AVPixelFormat getHwFormatCallback(AVCodecContext *ctx, const enum AVPixelFormat *pixFmts);
-    int64_t streamFrameDurationUs() const;
+    AVRational streamFrameRate() const;
+    void updateStreamFrameRate();
     int64_t streamTimestampForPosition(int64_t positionUs) const;
     int64_t positionFromStreamTimestamp(int64_t timestamp) const;
     int sliderPositionForUs(int64_t positionUs) const;
@@ -521,8 +563,10 @@ private:
     // renderFrameAt; US-2301: on any track), so the GL warps nothing.
     void displayFrame(const QImage &image, bool overlaysAlreadyBaked,
                       qint64 displayTimelineUsec, bool v1StabBaked);
+    enum class DisplayPurpose { Seek, Playback };
     void displaySeekFrameConformed(const QImage &v1Image,
-                                   qint64 displayTimelineUsec);
+                                   qint64 displayTimelineUsec,
+                                   SeekDisplayMode mode, DisplayPurpose purpose);
 
     // Sequence helpers (Phase A/B). When m_sequence is empty, the player runs
     // in single-file legacy mode and these are unused.
@@ -540,8 +584,8 @@ private:
     int64_t fileLocalToTimelineUs(int entryIdx, int64_t fileLocalUs) const;
     bool displayNestedSequenceFrameAt(const Timeline *timeline,
                                       int64_t timelineUs);
-    bool seekToTimelineUs(int64_t timelineUs, bool precise);
-    bool advanceToEntry(int newEntryIdx);
+    bool seekToTimelineUs(int64_t timelineUs, bool precise, bool continuousBoundary = false);
+    bool advanceToEntry(int newEntryIdx, bool snapToEntryStart = false);
     // Phase 1e Win #16 (Iteration 9) — Premiere Pro-style decoder hot-swap.
     // When `m_sequence[newEntryIdx]` already has a warm TrackDecoder in
     // m_trackDecoders (typically prerolled by handlePlaybackTick before the
@@ -556,12 +600,6 @@ private:
     bool tryPromotePoolDecoderTo(int newEntryIdx);
     void applySequenceSliderRange();
     int sliderTimelinePosition(int64_t timelineUs) const;
-    // A/V drift correction: pace video against the AudioMixer master clock
-    // file as the active video entry, treat the audio clock as master and
-    // skip-decode extra video frames if the video PTS has fallen behind.
-    // No-op for J-cut/L-cut (audio file != video file) and for reverse
-    // playback. Returns the number of extra frames actually skip-decoded.
-    int correctVideoDriftAgainstAudioClock();
 
     // ---- Per-clip decoder pool ----------------------------------------------
     // The legacy single decoder (m_formatCtx/m_codecCtx/m_frame/...) owns
@@ -580,6 +618,8 @@ private:
         AVFormatContext *formatCtx = nullptr;
         AVCodecContext *codecCtx = nullptr;
         SwsContext *swsCtx = nullptr;
+        playback::PlaybackSwsBuffer swsBuffer;
+        bool conversionFailed = false;
         AVFrame *frame = nullptr;
         AVFrame *swFrame = nullptr;
         AVPacket *packet = nullptr;
@@ -667,6 +707,7 @@ public:
                                     const QVector<DecodedLayer> &layers,
                                     const QVector<PlaybackEntry> &seq, int activeEntry,
                                     qint64 tlUs);
+    friend int runGradeKeyframeExtSelftest();
     // US-2203 G10 (f) drives the nested-sequence SSOT present
     // (displayNestedSequenceFrameAt) on its own player.
     friend int runStabilizerExportSelftest();
@@ -749,7 +790,10 @@ private:
     AVFormatContext *m_formatCtx = nullptr;
     AVCodecContext *m_codecCtx = nullptr;
     SwsContext *m_swsCtx = nullptr;
+    playback::PlaybackSwsBuffer m_swsBuffer;
+    bool m_frameGeometryValid = false;
     AVFrame *m_frame = nullptr;
+    AVFrame *m_lookahead = nullptr; // uncommitted successor, consumed before the next packet
     AVFrame *m_swFrame = nullptr;
     AVPacket *m_packet = nullptr;
     AVBufferRef *m_hwDeviceCtx = nullptr;
@@ -757,14 +801,31 @@ private:
     HdrInfo m_hdrInfo;
     int m_videoStreamIndex = -1;
     bool m_playing = false;
+    uint64_t m_startGeneration = 0;
+    bool m_retryPlayStart = false;
+    void invalidatePlayStart();
+    void queuePlayStartRetry();
+    void startPlayback(bool bypassDebounce);
+    void finishPlayStart(uint64_t generation);
     int64_t m_durationUs = 0;
     int64_t m_currentPositionUs = 0;
     int64_t m_frameDurationUs = 0;
     double m_displayAspectRatio = 0.0;
     bool m_loggedCullState = false;
-    QElapsedTimer m_tickWallStart;
-    // Phase 1e Win #12 — Fix J: per-call play() debounce. scheduleNextFrame's
-    // !advanced safety-net (VideoPlayer.cpp:2911-2923) calls pause() +
+    playback::PlaybackDeadlineScheduler m_deadline;
+    playback::AvSyncController m_avSync;
+    int m_skippedThisTick = 0;
+    int m_monotonicEntry = -1;
+    int64_t m_lastPresentedMonoNs = -1;
+    int64_t m_lastPresentedTimelineUs = -1;
+    uint64_t m_timerToken = 0;
+    double m_ptsPeriodNs = 0;
+    double m_lastRawFrameDurationNs = 0;
+    int64_t m_lastFrameTimestamp = AV_NOPTS_VALUE;
+    int64_t m_lastDecodedFramePtsUs = AV_NOPTS_VALUE;
+    bool m_stillImage = false;
+    // Phase 1e Win #12 — Fix J: per-call play() debounce. The playback
+    // tick's !advanced safety-net calls pause() +
     // m_mixer->stop() the moment a tick can't decode/advance, which can fire
     // on the very first tick after play() during a cold-open. The UI sees
     // m_playing flip false→true→false and the user's single click can land
@@ -897,12 +958,12 @@ private:
     // dedicated field instead so multi-track ticks never paint overlays
     // on top of a previously-composited frame.
     QImage m_lastV1RawFrame;
-    // Persistent canvas-sized scratch buffer for the compositor.
-    // Re-allocated only on canvas size / format change; refilled with
-    // black every compositor tick. Avoids ~8MB ARGB allocations per tick
-    // at 1080p which under playback cadence (60fps) translated to
-    // hundreds of MB/s of allocator pressure.
+    // GUI thread only. Display/cache consumers may still share either buffer.
     QImage m_canvasBase;
+    QImage m_canvasSpare;
+    playback::PlaybackPerfPolicy::Canvas playbackCanvasConditions(const DecodedLayer &layer) const;
+    bool canPresentDirect(const DecodedLayer &layer, QSize target, int activeCount) const;
+    bool prepareCpuCanvas(const QSize &size);
     // Overlay index to skip during compose (-1 = none), toggled by
     // GLPreview edit-started/ended signals.
     int m_hiddenTextOverlayIndex = -1;
@@ -1009,7 +1070,8 @@ private:
     // ADAPTIVE-1: 合成済みプレビューフレームを現在の (timelineRevision, playhead,
     // size, tier) キーでキャッシュへ put する純ヘルパー。displayFrame は呼ばない。
     // m_adaptivePreviewEnabled=false 時は no-op。
-    void cachePreviewComposite(const QImage &composed, bool v1StabBaked);
+    void cachePreviewComposite(const QImage &composed, bool v1StabBaked,
+                               QImage *recycledOut = nullptr);
 
     // GUI-thread live composite settings, refreshed by the playback menu.
     bool m_gpuCompositeChecked = false;
@@ -1102,8 +1164,6 @@ private:
     qint64 m_tickTraceWorkNs = 0;
     qint64 m_tickTraceDecodeNs = 0;
     qint64 m_tickTraceComposeNs = 0;
-    qint64 m_tickTraceDriftNs = 0;
-    int m_tickTraceSkipped = 0;
     int m_tickTraceCount = 0;
     void recordTickTrace(qint64 workNs);
 };

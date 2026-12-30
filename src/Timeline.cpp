@@ -14,6 +14,7 @@
 #include "Timeline.h"
 #include "TimelineClipBadges.h"
 #include <QPainterPath>
+#include <QRegion>
 #include "TimelineFrameRenderer.h"
 #include "AudioKeyframes.h"
 #include "EnvelopeGeometry.h"
@@ -1926,7 +1927,20 @@ PlayheadOverlay::PlayheadOverlay(QWidget *parent) : QWidget(parent)
     setMouseTracking(true);
 }
 
-void PlayheadOverlay::setPlayheadX(int x) { m_playheadX = x; update(); }
+void PlayheadOverlay::setPlayheadX(int x)
+{
+    // A synchronous handler may clamp the drag to the current position.
+    m_positionUpdatedDuringEmit = true;
+    if (m_playheadX == x)
+        return;
+
+    const auto band = [this](int px) {
+        return QRect(px - 10, 0, 21, height()).intersected(rect());
+    };
+    const QRegion dirty = QRegion(band(m_playheadX)) | band(x);
+    m_playheadX = x;
+    update(dirty);
+}
 
 void PlayheadOverlay::paintEvent(QPaintEvent *)
 {
@@ -1948,11 +1962,13 @@ void PlayheadOverlay::mousePressEvent(QMouseEvent *event)
     }
 
     m_dragging = true;
-    m_playheadX = qBound(0, event->pos().x(), width());
+    const int x = qBound(0, event->pos().x(), width());
     grabMouse();
-    emit playheadMoved(m_playheadX);
+    m_positionUpdatedDuringEmit = false;
+    emit playheadMoved(x);
+    if (!m_positionUpdatedDuringEmit)
+        setPlayheadX(x);
     event->accept();
-    update();
 }
 
 void PlayheadOverlay::mouseMoveEvent(QMouseEvent *event)
@@ -1962,10 +1978,12 @@ void PlayheadOverlay::mouseMoveEvent(QMouseEvent *event)
         return;
     }
 
-    m_playheadX = qBound(0, event->pos().x(), width());
-    emit playheadMoved(m_playheadX);
+    const int x = qBound(0, event->pos().x(), width());
+    m_positionUpdatedDuringEmit = false;
+    emit playheadMoved(x);
+    if (!m_positionUpdatedDuringEmit)
+        setPlayheadX(x);
     event->accept();
-    update();
 }
 
 void PlayheadOverlay::mouseReleaseEvent(QMouseEvent *event)
@@ -1977,10 +1995,12 @@ void PlayheadOverlay::mouseReleaseEvent(QMouseEvent *event)
 
     m_dragging = false;
     releaseMouse();
-    m_playheadX = qBound(0, event->pos().x(), width());
-    emit playheadReleased(m_playheadX);
+    const int x = qBound(0, event->pos().x(), width());
+    m_positionUpdatedDuringEmit = false;
+    emit playheadReleased(x);
+    if (!m_positionUpdatedDuringEmit)
+        setPlayheadX(x);
     event->accept();
-    update();
 }
 
 // --- TimeRuler ---
@@ -2287,6 +2307,15 @@ void TimelineTrack::setRowHeight(int h)
 void TimelineTrack::ensureUid(ClipInfo &clip)
 {
     if (clip.uid.isEmpty()) clip.uid = QUuid::createUuid().toString(QUuid::WithoutBraces);
+}
+
+void TimelineTrack::setHidden(bool hidden)
+{
+    if (m_hidden == hidden) return;
+    m_hidden = hidden;
+    // trackFlagsChanged observers can present a frame before scheduling.
+    if (m_timeline) ++m_timeline->m_previewSequenceGeneration;
+    update();
 }
 
 QVector<ClipInfo> &TimelineTrack::mutableClips()
@@ -5482,6 +5511,7 @@ Timeline::Timeline(QWidget *parent) : QWidget(parent)
 
 void Timeline::scheduleEmitSequenceChanged()
 {
+    ++m_previewSequenceGeneration;
     if (m_emitSequenceTimer)
         m_emitSequenceTimer->start();
 }
@@ -6126,7 +6156,6 @@ QWidget *Timeline::createTrackHeader(TimelineTrack *track, const QString &name, 
                     ? QString::fromUtf8("\xE2\x8A\x98")    // ⊘
                     : QString::fromUtf8("\xE2\x97\x89")); // ◉
             }
-            scheduleEmitSequenceChanged();
             scheduleEmitSequenceChanged();
         });
     }

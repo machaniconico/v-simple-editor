@@ -15,9 +15,12 @@
 #include "SpeedRampData.h"
 #include <array>
 #include <atomic>
+#include <functional>
+#include "playback/AudioPrerollPolicy.h"
 #include <cstdint>
 
 #include "PlaybackTypes.h"
+#include "playback/AudibleClockTracker.h"
 #include "AudioEQ.h"
 #include "AudioTrackFx.h"
 #include "AudioBusRouting.h"
@@ -38,7 +41,7 @@
 //   * AudioDecodeRunner runs on a dedicated QThread, periodically taking
 //     m_controlMutex to refill ring buffers ahead of the audio sink.
 //
-// Master clock contract: m_writeCursorUs is the audible timeline-space
+// Master clock contract: m_writeCursorUs is the timeline-space write
 // position. The audio callback publishes updates with release semantics;
 // VideoPlayer's scheduling code reads with acquire. The clock never
 // rewinds except on an explicit seekTo.
@@ -146,23 +149,25 @@ public:
     QVector<speedramp::SpeedRamp> speedRampsForTest() const;
     QVector<bool> atempoFlagsForTest() const;
 
-    // Jump the audible playhead. Resyncs FFmpeg seek inside every active
-    // entry (lazily on next refill) and flushes ring buffers so the next
-    // sample read is at the new position.
-    void seekTo(int64_t timelineUs);
+    using SeekKind = playback::AudibleClockTracker::Seek;
+    using AudibleClockSnapshot = playback::AudibleClockSnapshot;
+    void seekTo(int64_t timelineUs, SeekKind kind = SeekKind::Committed);
 
-    // Master clock — position the mixer has DELIVERED samples to the OS
-    // audio buffer through. Note this runs ahead of what the user actually
-    // hears by sink->bufferSize() (≈200 ms): the difference is samples sat
-    // in the hardware buffer, not yet played. VideoPlayer pace/drift code
-    // can use audibleClockUs() to compensate when sub-frame accuracy
-    // matters.
+    // End of delivered PCM. The audible position trails this by the queue.
     int64_t masterClockUs() const {
         return m_writeCursorUs.load(std::memory_order_acquire);
     }
+    AudibleClockSnapshot audibleClockSnapshot(int64_t nowMonoNs) const;
+    AudibleClockSnapshot audibleClockSnapshot() const;
     int64_t audibleClockUs() const;
 
     // Transport
+    using PrerollResult = playback::preroll::Result;
+    // GUI thread. Completion runs inline or, for outstanding I/O, queued.
+    void prerollBounded(std::function<void(PrerollResult)> completion,
+                        int maxPasses = 6, int budgetMs = 20);
+    void cancelPreroll();
+    bool prerollPending() const { return m_pendingStart.load() != 0; }
     void play();
     void pause();
     void stop();
@@ -409,6 +414,7 @@ signals:
 
 private:
     friend class MixerIODevice;
+    friend int runAvSyncPlaybackSelftest();
     friend class AudioDecodeRunner;
 
 public:
@@ -444,7 +450,22 @@ public:
     };
 private:
 
-    bool ensureSinkLocked();              // m_controlMutex must be held
+    friend int runAudioPrerollSelftest();
+    bool ensureSink(); // GUI only, outside m_controlMutex
+    double routeGainLocked(int track) const;
+    playback::preroll::Window prerollWindowLocked(QSet<AudioDecoderEntry *> *targets) const;
+    PrerollResult runPreroll(playback::preroll::Request request);
+    void finishPreroll(playback::preroll::Request request, PrerollResult result);
+    uint64_t m_startSerial = 0;
+    std::atomic<uint64_t> m_pendingStart{0};
+    std::function<void(PrerollResult)> m_onPreroll;
+    uint64_t m_callbackEpoch = 0; // guarded by m_controlMutex
+    std::function<void(QIODevice *, bool reset)> m_mockPull;
+    std::function<void()> m_afterQueueObservationForTest;
+    QAudio::State m_mockState = QAudio::StoppedState;
+    std::atomic<bool> m_manualRefillForTest{false};
+    int m_passDelayForTest = 0;
+    bool refillRingsLocked(const QSet<AudioDecoderEntry *> *targets);
     void recomputeEffectiveGainsLocked(); // m_controlMutex must be held
     void releaseAllEntriesLocked();       // m_controlMutex must be held
     bool openEntry(AudioDecoderEntry *e);
@@ -584,26 +605,9 @@ private:
 
     mutable QMutex m_controlMutex;
     std::atomic<int64_t> m_writeCursorUs{0};
-    // Phase 1e Win #13 — Fix K: time-based scrub dedup for seekTo. The
-    // existing us-equality + Active + playing early-return (Fix C/F) only
-    // skips identical re-seeks. During slider scrub or post-loadFile
-    // settling the timeline position changes monotonically every 35-40 ms,
-    // so each call wins the dedup but still pays a synchronous QAudioSink
-    // stop/start cycle (~15 ms on the main thread). Empirical log
-    // veditor_20260501_103732.log @ 10:39:39.673-983 captured 8 such calls
-    // in 310 ms, monopolising the GUI thread for ~120 ms and slipping
-    // scheduleNextFrame into !advanced auto-pause. The cascade then
-    // multiplied via Fix J's 200 ms window (which only catches play()
-    // bursts, not seek bursts). Within a 50 ms window we update the cursor,
-    // reset the per-entry ring, and wake the decode runner — but skip the
-    // sink stop/start. The next seekTo outside the window will run the
-    // full path; cursor never lags more than one window.
     QElapsedTimer m_lastSeekToCallTimer;
-    // OS-buffered samples in microseconds, published by MixerIODevice::readData
-    // so audibleClockUs() is lock-free. Reading m_sink->bytesFree() from the
-    // GUI thread under m_controlMutex caused starvation of the audio worker
-    // thread (called audibleClockUs every video tick).
-    std::atomic<int64_t> m_audibleLagUs{0};
+    playback::AudibleClockTracker m_audibleClock;
+    bool m_resettingSink = false;
     // Consecutive readData callbacks that wanted to mix an active entry but
     // found its ring empty. Drives the cursor-stall logic so cursor doesn't
     // race past unfilled rings while still self-healing if the decoder is

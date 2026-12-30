@@ -31,6 +31,8 @@
 #include <QKeyEvent>
 #include <QFocusEvent>
 #include <QFontMetrics>
+#include <QFontDatabase>
+#include <utility>
 
 #if defined(Q_OS_WIN)
 #define WIN32_LEAN_AND_MEAN
@@ -1404,6 +1406,7 @@ bool GLPreview::makePreviewContextCurrent()
 
 void GLPreview::cleanupGL()
 {
+    m_uploadedSubmission = m_drawnSubmission = {};
     const bool alreadyCurrent = hasCurrentContext();
     const bool current = alreadyCurrent || makePreviewContextCurrent();
     closeInteropDevice(current);
@@ -1606,7 +1609,7 @@ void GLPreview::setSharedD3D11Device(void *d3d11Device)
 #endif
 }
 
-void GLPreview::displayD3D11Frame(void *d3d11Texture, int subresource, int width, int height)
+void GLPreview::displayD3D11Frame(void *d3d11Texture, int subresource, int width, int height, qint64 playbackUs)
 {
 #if defined(Q_OS_WIN)
     if (!m_interopAvailable || !d3d11Texture || width <= 0 || height <= 0)
@@ -1616,8 +1619,11 @@ void GLPreview::displayD3D11Frame(void *d3d11Texture, int subresource, int width
     m_pendingD3D11Subresource = subresource;
     m_pendingD3D11Width = width;
     m_pendingD3D11Height = height;
+    if (m_perfHudEnabled)
+        submitVideo(playbackUs, true);
     update();
 #else
+    Q_UNUSED(playbackUs);
     Q_UNUSED(d3d11Texture);
     Q_UNUSED(subresource);
     Q_UNUSED(width);
@@ -1907,7 +1913,143 @@ void GLPreview::setProjectCamera(const Camera3D &camera)
     update();
 }
 
-void GLPreview::displayFrame(const QImage &frame)
+void GLPreview::enablePerfHud()
+{
+    if (m_perfHudEnabled)
+        return;
+    m_perfHudEnabled = true;
+    connect(this, &QOpenGLWidget::frameSwapped, this, &GLPreview::consumeVideoSwap);
+}
+
+void GLPreview::requestHudUpdate()
+{
+    ++m_hudUpdateCount;
+    update();
+}
+
+void GLPreview::resetPerfHud()
+{
+    m_submittedFrame = m_uploadedSubmission = m_drawnSubmission = {};
+    if (!m_hudImage.isNull()) {
+        m_hudImage = {};
+        requestHudUpdate();
+    }
+}
+
+void GLPreview::hideEvent(QHideEvent *event)
+{
+    m_submittedFrame = m_uploadedSubmission = m_drawnSubmission = {};
+    QOpenGLWidget::hideEvent(event);
+}
+
+void GLPreview::submitVideo(qint64 timelineUs, bool interop)
+{
+    m_submittedFrame = {};
+    if (timelineUs >= 0 && isVisible()) {
+        if (++m_submissionSerial == 0)
+            ++m_submissionSerial;
+        m_submittedFrame = {m_submissionSerial, timelineUs, interop};
+    }
+}
+
+void GLPreview::consumeVideoSwap()
+{
+    if (!isVisible() || m_drawnSubmission.serial <= m_presentedFrameSeq)
+        return;
+    m_presentedFrameSeq = m_drawnSubmission.serial;
+    emit playbackPresented(m_drawnSubmission.timelineUs);
+}
+
+// Rasterize at refresh rate. The video upload and snapshot buffers stay untouched.
+QImage GLPreview::makeHudImage(const QString &text, qreal dpr)
+{
+    QFont font = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+    font.setPixelSize(12);
+    constexpr int flags = Qt::AlignLeft | Qt::AlignTop;
+    const QSize size = QFontMetrics(font).boundingRect(QRect(), flags, text).size() + QSize(14, 10);
+    QImage image((QSizeF(size) * dpr).toSize(), QImage::Format_ARGB32_Premultiplied);
+    image.setDevicePixelRatio(dpr);
+    image.fill(QColor(0, 0, 0, 175));
+    QPainter painter(&image);
+    painter.setFont(font);
+    painter.setPen(Qt::white);
+    painter.drawText(QRect(QPoint(7, 5), size), flags, text);
+    return image;
+}
+
+void GLPreview::setPerfHudText(const QString &text)
+{
+    if (!m_perfHudEnabled)
+        return;
+    m_hudImage = makeHudImage(text, devicePixelRatioF());
+    requestHudUpdate();
+}
+
+QRectF GLPreview::hudRect(const QRectF &video) const
+{
+    if (m_hudImage.isNull() || (m_surfaceTool && m_surfaceTool->isEnabled()))
+        return {};
+    const auto &tc = m_timecodeBurnInRenderer.settings();
+    const QRectF area = video.adjusted(6, 6, -6, -6);
+    const QSizeF size = QSizeF(m_hudImage.size()) / m_hudImage.devicePixelRatio();
+    if (area.width() < size.width() || area.height() < size.height())
+        return {};
+    const QRect edit = m_textToolMode == TextToolCreating
+        ? QRect(m_textToolPressPos, m_textToolCurrentPos).normalized() : m_textToolRect;
+    for (bool bottom : {false, true}) {
+        if (tc.enabled && bottom == (tc.position >= TimecodeBurnInSettings::BottomLeft))
+            continue;
+        for (bool left : {false, true}) {
+            const QRectF r(left ? area.left() : area.right() - size.width(),
+                           bottom ? area.bottom() - size.height() : area.top(),
+                           size.width(), size.height());
+            if (m_textToolActive && (m_textToolHasRect || m_textToolMode != TextToolIdle)
+                && r.intersects(edit.adjusted(-6, -6, 6, 6)))
+                continue;
+            if (!m_textToolActive && m_videoTransformSelected) {
+                const QRectF selection = videoDisplayRect();
+                if (r.intersects(selection.adjusted(-6, -6, 6, 6))
+                    && !selection.adjusted(6, 6, -6, -6).contains(r))
+                    continue;
+            }
+            return r;
+        }
+    }
+    return {};
+}
+
+void GLPreview::beginVideoDraw()
+{
+    // A failed paint cannot be presented. Re-uploading the same source
+    // (e.g. after a camera change) still belongs to its original submission.
+    if (m_perfHudEnabled)
+        m_drawnSubmission = {};
+}
+
+void GLPreview::finishVideoUpload(bool uploaded)
+{
+    m_needsUpload = false;
+    if (m_perfHudEnabled && uploaded)
+        m_uploadedSubmission = m_submittedFrame.interop ? Submission{} : m_submittedFrame;
+}
+
+void GLPreview::finishVideoDraw(bool interop)
+{
+    if (!m_perfHudEnabled)
+        return;
+    if (interop)
+        m_uploadedSubmission = m_submittedFrame.interop ? m_submittedFrame : Submission{};
+    if (m_uploadedSubmission.interop == interop)
+        m_drawnSubmission = m_uploadedSubmission;
+    const QRectF target = hudRect(letterboxRect());
+    if (!target.isEmpty()) {
+        QPainter painter(this);
+        painter.drawImage(target.topLeft(), m_hudImage);
+        ++m_hudPaintCount;
+    }
+}
+
+void GLPreview::displayFrame(const QImage &frame, qint64 playbackUs)
 {
     undotrace::log("gl:displayFrame:enter");
     if (frame.isNull()) {
@@ -1977,14 +2119,19 @@ void GLPreview::displayFrame(const QImage &frame)
     if (m_displayAspectRatio <= 0.0 && m_currentFrame.height() > 0)
         m_displayAspectRatio = static_cast<double>(m_currentFrame.width()) / m_currentFrame.height();
     m_needsUpload = true;
+    if (m_perfHudEnabled)
+        submitVideo(playbackUs, false);
     update();
     undotrace::log("gl:displayFrame:exit");
 }
 
 void GLPreview::setDisplayAspectRatio(double aspectRatio)
 {
-    m_displayAspectRatio = (aspectRatio > 0.0) ? aspectRatio : 0.0;
-    update();
+    const double normalized = (aspectRatio > 0.0) ? aspectRatio : 0.0;
+    if (normalized == m_displayAspectRatio || qFuzzyCompare(normalized, m_displayAspectRatio))
+        return;
+    m_displayAspectRatio = normalized;
+    requestAspectOrKeysUpdate();
 }
 
 void GLPreview::setColorCorrection(const ColorCorrection &cc)
@@ -2178,7 +2325,7 @@ void GLPreview::renderPendingD3D11Frame()
     }
     glViewport(viewportX, viewportY, viewportW, viewportH);
 
-    m_nv12Program->bind();
+    const bool bound = m_nv12Program->bind();
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, r.glTexY);
     m_nv12Program->setUniformValue(m_locNv12TexY, 0);
@@ -2190,7 +2337,13 @@ void GLPreview::renderPendingD3D11Frame()
     m_vao.release();
     m_nv12Program->release();
 
-    gWglDXUnlockObjectsNV(static_cast<HANDLE>(m_interopDevice), 2, handles);
+    const bool unlocked = gWglDXUnlockObjectsNV(static_cast<HANDLE>(m_interopDevice), 2, handles);
+    if (m_perfHudEnabled) {
+        glActiveTexture(GL_TEXTURE0);
+        glViewport(0, 0, physW, physH);
+        if (bound && unlocked && glGetError() == GL_NO_ERROR)
+            finishVideoDraw(true);
+    }
 #endif
 }
 
@@ -2211,6 +2364,7 @@ double GLPreview::resolveCameraSeconds() const
 
 void GLPreview::paintGL()
 {
+    beginVideoDraw();
     if (!hasCurrentContext())
         return;
     undotrace::log("gl:paintGL:enter");
@@ -2401,7 +2555,12 @@ void GLPreview::paintGL()
             || m_texture->height() != fh
             || m_textureFormat != frameFmt;
 
+        // Check the allocation and upload independently of earlier GL work.
+        if (m_perfHudEnabled) {
+            while (glGetError() != GL_NO_ERROR) {}
+        }
         if (sizeChanged) {
+            m_uploadedSubmission = {};
             if (m_texture) {
                 delete m_texture;
                 m_texture = nullptr;
@@ -2460,7 +2619,16 @@ void GLPreview::paintGL()
         m_texture->setData(0, 0, upPixFormat, upPixType,
                            static_cast<const void*>(uploadFrame.constBits()));
         undotrace::log("gl:afterUpload");
-        m_needsUpload = false;
+        const bool uploaded = !m_perfHudEnabled || glGetError() == GL_NO_ERROR;
+        finishVideoUpload(uploaded);
+        if (!uploaded) {
+            if (sizeChanged) {
+                delete m_texture;
+                m_texture = nullptr;
+            }
+            undotrace::log("gl:paintGL:exit");
+            return;
+        }
     }
 
     if (!m_texture || !m_program) {
@@ -2476,7 +2644,7 @@ void GLPreview::paintGL()
         m_frameTextureFilterDirty = false;
     }
 
-    m_program->bind();
+    const bool bound = m_program->bind();
     m_texture->bind();
     glViewport(viewportX, viewportY, viewportW, viewportH);
 
@@ -2886,6 +3054,8 @@ void GLPreview::paintGL()
     m_texture->release();
     m_program->release();
     glViewport(0, 0, physW, physH);
+    if (m_perfHudEnabled && bound && glGetError() == GL_NO_ERROR)
+        finishVideoDraw(false);
 
     if (m_timecodeBurnInRenderer.settings().enabled)
         paintTimecodeBurnInOverlay();
@@ -4227,6 +4397,17 @@ void GLPreview::setRotation3D(float xDeg, float yDeg, float zDeg, float perspect
 // frame-decode order which is monotonic). Empty vector disables the stage.
 void GLPreview::setStabilizerKeyframes(const QVector<StabilizerKeyframe> &kfs)
 {
+    if (kfs.size() == m_stabKeyframes.size()) {
+        if (kfs.isEmpty() || kfs.constData() == m_stabKeyframes.constData())
+            return;
+        if (std::equal(kfs.cbegin(), kfs.cend(), m_stabKeyframes.cbegin(),
+                       [](const StabilizerKeyframe &a, const StabilizerKeyframe &b) {
+                           return a.timeUs == b.timeUs && a.dx == b.dx && a.dy == b.dy
+                               && a.theta == b.theta && a.scale == b.scale;
+                       }))
+            return;
+    }
+
     m_stabKeyframes = kfs;
     if (m_stabKeyframes.isEmpty()) {
         m_stabEnabled = false;
@@ -4234,7 +4415,7 @@ void GLPreview::setStabilizerKeyframes(const QVector<StabilizerKeyframe> &kfs)
         m_stabMatrix[3] = 0.0f; m_stabMatrix[4] = 1.0f; m_stabMatrix[5] = 0.0f;
         m_stabMatrix[6] = 0.0f; m_stabMatrix[7] = 0.0f; m_stabMatrix[8] = 1.0f;
     }
-    update();
+    requestAspectOrKeysUpdate();
 }
 
 // US-INT-4: per-frame source-time hook. stabwarp::sampleAt picks the active

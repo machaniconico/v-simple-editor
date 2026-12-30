@@ -1,3 +1,4 @@
+#include "SelftestRegistry.h"
 #include "../GraphEditorPanel.h"
 #include "../ProjectFile.h"
 #include "../Timeline.h"
@@ -634,6 +635,40 @@ int runGraphEditorSelftest()
            QStringLiteral("empty Graph Editor left Loop Out editable or stale"),
            passed, failed);
 
+    panel.hide();
+    QApplication::processEvents();
+    const auto before = panel.curveStateForTest();
+    for (int i = 1; i <= 300; ++i)
+        panel.setPlayheadSeconds(i / 150.0);
+    QApplication::processEvents();
+    const auto hidden = panel.curveStateForTest();
+    panel.show();
+    QApplication::processEvents();
+    const auto shown = panel.curveStateForTest();
+    const bool selected = selectFirstScaleKeyframe(findCurveWidget(panel));
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::UpdateRequest);
+    const auto ready = panel.curveStateForTest();
+    panel.setPlayheadSeconds(2.000001);
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::UpdateRequest);
+    const auto samePixel = panel.curveStateForTest();
+    panel.setPlayheadSeconds(0.5);
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::UpdateRequest);
+    const auto moved = panel.curveStateForTest();
+    expect(hidden.paintCount == before.paintCount
+               && hidden.setCurvesCount == before.setCurvesCount
+               && nearlyEqual(hidden.localSeconds, before.localSeconds)
+               && nearlyEqual(shown.localSeconds, 2.0)
+               && selected && ready.selectedCurve == 0 && ready.selectedKey == 0
+               && samePixel.paintCount == ready.paintCount
+               && nearlyEqual(samePixel.localSeconds, 2.000001)
+               && moved.paintCount > samePixel.paintCount
+               && moved.setCurvesCount == ready.setCurvesCount
+               && moved.selectedCurve == ready.selectedCurve && moved.selectedKey == ready.selectedKey,
+           "G13 hidden and visible playhead updates preserve curves and selection",
+           QStringLiteral("unexpected curve rebuild, paint, stale time or lost key selection"),
+           passed, failed);
+
+    selftests::reportTally(passed, failed, 0);
     qInfo().noquote()
         << QStringLiteral("[graph-editor] summary: %1 passed, %2 failed")
                .arg(passed)

@@ -64,6 +64,14 @@ void CompositeFrameCache::put(const CompositeFrameKey& key, const QImage& image)
 void CompositeFrameCache::put(const CompositeFrameKey& key, const QImage& image,
                               bool v1StabBaked)
 {
+    put(key, image, v1StabBaked, nullptr);
+}
+
+void CompositeFrameCache::put(const CompositeFrameKey& key, const QImage& image,
+                              bool v1StabBaked, QImage *recycledOut)
+{
+    if (recycledOut)
+        *recycledOut = QImage();
     QMutexLocker locker(&m_mutex);
 
     if (m_budgetBytes == 0 || image.isNull()) {
@@ -89,7 +97,7 @@ void CompositeFrameCache::put(const CompositeFrameKey& key, const QImage& image,
     }
 
     // Evict LRU entries until there is room.
-    evictToFit(frameBytes);
+    evictToFit(frameBytes, &image, recycledOut);
     if (m_currentBytes > m_budgetBytes - frameBytes) {
         return;
     }
@@ -144,7 +152,8 @@ CompositeFrameCache::Stats CompositeFrameCache::stats() const
 // Private helpers (caller must hold m_mutex)
 // ---------------------------------------------------------------------------
 
-void CompositeFrameCache::evictToFit(qint64 neededBytes)
+void CompositeFrameCache::evictToFit(qint64 neededBytes, const QImage *incoming,
+                                     QImage *recycledOut)
 {
     // Evict from the front (LRU) until budget accommodates neededBytes.
     const qint64 safeNeeded = qMax<qint64>(0, neededBytes);
@@ -156,7 +165,13 @@ void CompositeFrameCache::evictToFit(qint64 neededBytes)
     {
         auto cit = m_cache.find(m_lruOrder.front());
         if (cit != m_cache.end()) {
-            m_currentBytes -= static_cast<qint64>(cit.value().image.sizeInBytes());
+            QImage &victim = cit.value().image;
+            m_currentBytes -= static_cast<qint64>(victim.sizeInBytes());
+            if (recycledOut && incoming && victim.size() == incoming->size()
+                && victim.format() == incoming->format() && victim.isDetached()) {
+                *recycledOut = std::move(victim);
+                recycledOut = nullptr; // Only the first eligible LRU victim.
+            }
             m_cache.erase(cit);
         }
         m_lruOrder.pop_front();

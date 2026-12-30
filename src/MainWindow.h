@@ -288,6 +288,7 @@ class MainWindow : public QMainWindow
     friend int runMediaRelinkSelftest();
     friend int runMainWindowLifecycleSelftest();
     friend int runBrushExportSelftest();
+    friend int runGradeKeyframeExtSelftest();
     friend int runKeyframeAnimParitySelftest();
     friend int runUnsavedPromptSelftest();
     friend int runProjectPersistSelftest();
@@ -802,8 +803,22 @@ private:
     int m_noisePrintMenuClip = -1;
     bool noisePrintRange(TimelineTrack *track, int clipIndex, double *start, double *end) const;
     void processNoisePrint(TimelineTrack *track, int clipIndex, bool captureOnly);
+    void updateAnimatedHslCache(const QVector<PlaybackEntry> &entries);
     void pushAnimatedHslPreview(double seconds);
+    QVector<PlaybackEntry> m_animatedHslEntries;
+    bool m_hasAnyAnimatedHsl = false;
+    bool m_animatedHslCacheDirty = true;
+    quint64 m_animatedHslSequenceGen = 0;
+    struct HslPreviewCounts {
+        int rebuilds = 0;
+        int scans = 0;
+        int evaluations = 0;
+        int writes = 0;
+    };
+    HslPreviewCounts *m_hslPreviewCountsForTest = nullptr;
     bool m_animatedHslPreview = false;
+    HslSecondaryGrade m_lastAppliedAnimatedHsl;
+    bool m_hasLastAppliedAnimatedHsl = false;
     void setupMenuBar();
     // Beginner-friendly Japanese hover help for menu items. Iterates
     // m_menuHelpEntries and either sets each QAction's tooltip to its

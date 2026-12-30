@@ -21,7 +21,9 @@
 #include <QPainter>
 #include <QPainterPath>
 #include <QPushButton>
+#include <QRegion>
 #include <QScrollArea>
+#include <QShowEvent>
 #include <QSignalBlocker>
 #include <QSplitter>
 #include <QVBoxLayout>
@@ -439,6 +441,7 @@ public:
                    double clipDurationSeconds,
                    double localPlayheadSeconds)
     {
+        ++m_setCurvesCount;
         m_curves = curves;
         m_durationSeconds = curveDurationFor(m_curves, clipDurationSeconds);
         m_localPlayheadSeconds = localPlayheadSeconds;
@@ -453,6 +456,27 @@ public:
         update();
     }
 
+    void setPlayheadSeconds(double localSeconds)
+    {
+        const int oldX = markerX();
+        m_localPlayheadSeconds = localSeconds;
+        const int newX = markerX();
+        if (m_curves.isEmpty() || oldX == newX)
+            return;
+
+        // The triangle extends five pixels either side of the line.
+        const auto band = [this](int x) {
+            return QRect(x - 6, 0, 13, height()).intersected(rect());
+        };
+        update(QRegion(band(oldX)) | band(newX));
+    }
+
+    GraphEditorPanel::CurveStateForTest stateForTest() const
+    {
+        return {m_setCurvesCount, m_paintCount, m_localPlayheadSeconds,
+                m_selectedCurveIndex, m_selectedKeyframeIndex};
+    }
+
     QSize sizeHint() const override
     {
         return {720, qMax(220, 38 + static_cast<int>(m_curves.size()) * 94)};
@@ -461,6 +485,7 @@ public:
 protected:
     void paintEvent(QPaintEvent *) override
     {
+        ++m_paintCount;
         QPainter painter(this);
         painter.setRenderHint(QPainter::Antialiasing, true);
         painter.fillRect(rect(), palette().color(QPalette::Base));
@@ -486,9 +511,6 @@ protected:
                          m_graphMode == GraphMode::Speed
                              ? QStringLiteral("Speed Graph")
                              : QStringLiteral("Value Graph"));
-
-        const int playheadX = kGraphLeft + qRound(qBound(0.0, m_localPlayheadSeconds, duration)
-                                           / duration * graphWidth);
 
         for (int i = 0; i < m_curves.size(); ++i) {
             const auto &curve = m_curves[i];
@@ -612,6 +634,7 @@ protected:
         }
 
         painter.setPen(QPen(QColor(QStringLiteral("#ff4d4f")), 1.5));
+        const int playheadX = markerX();
         painter.drawLine(playheadX, kGraphTop - 10, playheadX,
                          kGraphTop + m_curves.size() * (kLaneHeight + kLaneGap) - kLaneGap + 8);
         painter.setBrush(QColor(QStringLiteral("#ff4d4f")));
@@ -809,10 +832,20 @@ private:
         return metrics.minValue + normalized * metrics.valueSpan;
     }
 
+    static int xForTime(int left, int width, double duration, double time)
+    {
+        return left + qRound(qBound(0.0, time, duration) / duration * width);
+    }
+
     int xForTime(const LaneMetrics &metrics, double time) const
     {
-        return metrics.laneRect.left()
-            + qRound(qBound(0.0, time, metrics.duration) / metrics.duration * metrics.laneRect.width());
+        return xForTime(metrics.laneRect.left(), metrics.laneRect.width(), metrics.duration, time);
+    }
+
+    int markerX() const
+    {
+        return xForTime(kGraphLeft, qMax(1, width() - kGraphLeft - kGraphRight),
+                        qMax(1.0, m_durationSeconds), m_localPlayheadSeconds);
     }
 
     int yForValue(const LaneMetrics &metrics, double value) const
@@ -1185,6 +1218,8 @@ private:
         setCursor(Qt::ArrowCursor);
     }
 
+    quint64 m_setCurvesCount = 0;
+    quint64 m_paintCount = 0;
     EditCallback m_editCallback;
     QVector<GraphEditorCurveTrack> m_curves;
     double m_durationSeconds = 1.0;
@@ -1439,14 +1474,28 @@ void GraphEditorPanel::setSelectedClip(int trackIdx, int clipIdx)
     rebuildForSelection();
 }
 
+GraphEditorPanel::CurveStateForTest GraphEditorPanel::curveStateForTest() const
+{
+    return m_curveView->stateForTest();
+}
+
+double GraphEditorPanel::localPlayheadSeconds() const
+{
+    return qBound(0.0, m_playheadSeconds - m_clipStartSeconds, qMax(0.0, m_clipDurationSeconds));
+}
+
 void GraphEditorPanel::setPlayheadSeconds(double seconds)
 {
     m_playheadSeconds = qMax(0.0, seconds);
-    const double local = qBound(0.0,
-                                m_playheadSeconds - m_clipStartSeconds,
-                                qMax(0.0, m_clipDurationSeconds));
-    if (m_curveView)
-        m_curveView->setCurves(m_tracks, m_clipDurationSeconds, local);
+    if (!isVisible())
+        return;
+    m_curveView->setPlayheadSeconds(localPlayheadSeconds());
+}
+
+void GraphEditorPanel::showEvent(QShowEvent *event)
+{
+    QDockWidget::showEvent(event);
+    m_curveView->setPlayheadSeconds(localPlayheadSeconds());
 }
 
 void GraphEditorPanel::refreshFromTimeline()
@@ -1563,7 +1612,7 @@ void GraphEditorPanel::rebuildForSelection()
                                .arg(m_clipIdx + 1)
                                .arg(m_tracks.size())
                                .arg(m_clipDurationSeconds, 0, 'f', 2));
-    setPlayheadSeconds(m_playheadSeconds);
+    m_curveView->setCurves(m_tracks, m_clipDurationSeconds, localPlayheadSeconds());
 }
 
 void GraphEditorPanel::showEmptyState(const QString &message)
