@@ -1622,6 +1622,16 @@ bool VideoPlayer::waitForV1ReadyForTest(playback::V1Epoch epoch, std::size_t n,
     return m_v1Worker->waitReady(epoch, n, terminal, watchdog);
 }
 
+bool VideoPlayer::deliverAsyncSeekForTest(std::uint64_t, int)
+{
+    return false;
+}
+
+bool VideoPlayer::expireAsyncSeekFirstReadyForTest()
+{
+    return false;
+}
+
 void VideoPlayer::driveV1TickForTest(V1TestTick kind, std::uint64_t ticket)
 {
     if (kind == V1TestTick::PendingSeekWindow) {

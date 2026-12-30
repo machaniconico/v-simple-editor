@@ -8,6 +8,7 @@ extern "C" {
 
 namespace playback {
 std::atomic_bool legacySelftest{false};
+std::atomic_bool legacyAsyncSeekSelftest{false};
 
 bool V1CancelToken::discardRequested() const noexcept { return control == Discard; }
 bool V1CancelToken::preserveRequested() const noexcept { return control == Preserve; }

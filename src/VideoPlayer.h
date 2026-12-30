@@ -503,9 +503,43 @@ private:
     void restartPlaybackDeadline();
     friend int runAvSyncPlaybackSelftest();
     friend int runV1DecodePrefetchSelftest();
+    friend int runAsyncSeekPhase5bSelftest();
     enum class V1TestTick { Regular, Retry, PendingSeekWindow };
     using V1TestPoint = playback::V1TracePoint;
     using V1TestEvent = playback::V1TraceEvent;
+    enum class AsyncSeekTestState { Idle, Pending, Retiring, Seeking, Delivering, Warming };
+    enum class AsyncSeekTestOp { None, Seek, Flush, Read, Send, Receive, Transfer, CopyProps, Retry };
+    enum class AsyncSeekTestPoint {
+        Revoke, Acquire, Acknowledge, Dispatch, BeforeCall, EnterCall, ExitCall,
+        ResetCursor, Consume, Selected, Enqueue, Drop, BeforeSubmit, Submit, Draw, Failed, Cancelled,
+        WarmReserve, SeedPush, SeedAdopt, SeedPop, SeedTerminal, SeedDiscard, FirstReadyTimeout,
+        Pause, Preserve, MixerPause, MixerSeek, MixerStop, Preroll, PrerollDone, MixerPlay,
+        PlayAccepted, Deadline, PlaybackTick, SeekInternal, Conversion, Upload, Blit,
+        Register, Unregister, DeviceOpen, DeviceClose, FrameRetain, FrameRelease,
+        FfmpegLock, DeviceLock, WglLock, QueueLock, Wait, Veto, PoolExhausted, PoolRetry, CodecClose
+    };
+    struct AsyncSeekTestEvent {
+        AsyncSeekTestPoint point;
+        AsyncSeekTestOp operation = AsyncSeekTestOp::None;
+        playback::V1CursorKey cursor{};
+        std::uint64_t generation = 0, serial = 0, epoch = 0, sentinel = 0;
+        std::int64_t ptsUs = AV_NOPTS_VALUE, positionUs = -1, timeNs = -1, durationNs = -1;
+        int stage = 0, code = 0; // Stage 0 denotes work outside the seek presentations.
+        playback::V1ErrorStage errorStage{};
+        // Frame buffer/slice or lock identity, as applicable.
+        std::uintptr_t identity = 0;
+        const void* packetIdentity = nullptr;
+        const void* bindingIdentity = nullptr;
+        bool hardware = false, warm = false, precise = false, busy = false, drain = false;
+        bool guiHeld = false;
+    };
+    enum class AsyncSeekTestFault {
+        Admission, CursorAdapter, Flush, EnsureSwFrame, FrameToImage, Present, Materialize,
+        SeedWorkerBusy, SeedOversize, SeedWorkerKey, SeedEpochExhausted, WarmAdmission, InlineConsumer,
+        InteropVeto, InteropSetup, InteropRegister,
+        InteropBlit, DeviceStatus, PoolHeadroom, PoolCapacity, MappingIdentity, DecoderIdentity,
+        RetainCommittedDisplay
+    };
     struct V1TestOptions {
         std::size_t capacity = 3;
         int uiRetryMs = 2;
@@ -524,6 +558,14 @@ private:
         std::function<int(AVFrame*, const AVFrame*)> copyFrameProps;
         std::function<int(AVFormatContext*, int, std::int64_t, int)> seekFrame;
         std::function<std::optional<AVPixelFormat>(const AVCodecContext*)> formatForBinding;
+        std::function<int(AVCodecContext*)> flushBuffers;
+        bool asyncSeekOptIn = false;
+        bool manualSeekDispatch = false, manualSeekDelivery = false;
+        std::uint64_t initialAsyncSeekGeneration = 0;
+        std::function<void(const AsyncSeekTestEvent&)> observeAsyncSeek;
+        // An unset override uses the normal result of the operation.
+        std::function<std::optional<int>(AsyncSeekTestFault)> asyncSeekFault;
+        std::function<void(std::function<void(AudioMixer::PrerollResult)>)> asyncSeekPreroll;
     };
     struct V1TestSnapshot {
         playback::V1DecodeState state;
@@ -536,6 +578,10 @@ private:
         std::uint64_t retryTicket, deadlineToken;
         std::int64_t deadlineNs, lastSyncAdjustNs, sourceUs, timelineUs, unreachedSyncUs;
         int activeEntry, skippedThisTick, presentationWidth, presentationHeight;
+        AsyncSeekTestState asyncSeekState = AsyncSeekTestState::Idle;
+        bool asyncSeekBusy = false, asyncCursorDirty = false, playStartPending = false;
+        std::uint64_t asyncSeekGeneration = 0, displaySerial = 0;
+        std::size_t pendingAsyncRequests = 0, stagePayloads = 0, guiHwRefs = 0, workerHwRefs = 0;
     };
 
     VideoPlayer(QWidget* parent, const V1TestOptions& options);
@@ -543,6 +589,8 @@ private:
     bool waitForV1ReadyForTest(playback::V1Epoch epoch, std::size_t minQueued,
                               bool requireTerminal, std::chrono::milliseconds watchdog);
     void driveV1TickForTest(V1TestTick kind, std::uint64_t ticket = 0);
+    bool deliverAsyncSeekForTest(std::uint64_t generation, int stage);
+    bool expireAsyncSeekFirstReadyForTest();
 
     const V1TestOptions m_v1Options;
     const bool m_v1Enabled;

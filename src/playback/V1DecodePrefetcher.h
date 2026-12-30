@@ -25,7 +25,7 @@ enum class V1PollKind { Frame, WouldBlock, EndOfStream, Error, Inactive };
 enum class V1DecodeKind { Frame, Retry, EndOfStream, Error, Cancelled };
 enum class V1ErrorStage {
     Read, Send, Receive, Transfer, FrameProperties, FrameAllocation,
-    AdapterSetup, CallbackException, Progress
+    AdapterSetup, CallbackException, Progress, Seek, Flush
 };
 
 struct V1FrameFree {
@@ -185,4 +185,5 @@ V1DecodeStep decodeV1Frame(V1FfmpegCursor&, const V1CancelToken&);
 V1PollResult v1Result(V1DecodeStep&&, V1Epoch);
 bool v1HardwareFrame(const AVFrame*);
 extern std::atomic_bool legacySelftest;
+extern std::atomic_bool legacyAsyncSeekSelftest;
 } // namespace playback
