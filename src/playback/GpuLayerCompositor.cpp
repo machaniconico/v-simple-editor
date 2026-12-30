@@ -8,6 +8,7 @@
 #include <QOpenGLFunctions>
 #include <QOpenGLShaderProgram>
 #include <QOpenGLTexture>
+#include <QScopeGuard>
 #include <QSurface>
 #include <QSurfaceFormat>
 #include <QMatrix3x3>
@@ -184,16 +185,25 @@ struct CurrentContextGuard {
 GpuLayerCompositor::GpuLayerCompositor() = default;
 
 GpuLayerCompositor::~GpuLayerCompositor() {
-    // Tear down GL objects with the context current, then destroy the context.
-    // (Stage 2's Codex fix: GL resources must be released while the context is
-    // current, NOT after doneCurrent(), or destruction leaks / crashes.)
+    // Release GL resources with the owned context current when possible.
     if (m_ctx && m_surface) {
         CurrentContextGuard current(m_ctx);
         if (current.makeCurrent(m_surface))
             releaseGlResources();
     }
+
+    // A failed makeCurrent leaves the texture wrappers in the pools.
+    for (QOpenGLTexture* t : m_texPool)
+        delete t;
+    m_texPool.clear();
+    for (QOpenGLTexture* t : m_texPool16)
+        delete t;
+    m_texPool16.clear();
+
     delete m_surface;
     m_surface = nullptr;
+    // Context teardown invalidates Qt's resource guards for any remaining
+    // buffers, framebuffer objects, and shader programs before member destruction.
     delete m_ctx;
     m_ctx = nullptr;
 }
@@ -463,6 +473,7 @@ bool GpuLayerCompositor::renderLayerToFbo(QOpenGLFramebufferObject& target,
         return false;
     if (!target.bind())
         return false;
+    const auto releaseTarget = qScopeGuard([&] { target.release(); });
 
     QOpenGLFunctions* gl = m_ctx->functions();
     gl->glViewport(0, 0, canvas.width(), canvas.height());
@@ -475,29 +486,35 @@ bool GpuLayerCompositor::renderLayerToFbo(QOpenGLFramebufferObject& target,
     gl->glDisable(GL_CULL_FACE);
 
     QOpenGLShaderProgram& prog = *m_prog;
-    if (!prog.bind()) {
-        target.release();
+    if (!prog.bind())
         return false;
-    }
+    const auto releaseProgram = qScopeGuard([&] { prog.release(); });
     prog.setUniformValue(m_uProj, proj);
     prog.setUniformValue(m_uTex, 0);
 
-    QImage src = img.convertToFormat(QImage::Format_ARGB32_Premultiplied);
+    const QImage src = img.convertToFormat(QImage::Format_ARGB32_Premultiplied);
+    if (src.isNull())
+        return false;
 
     // The temp FBO renders allocate their own throwaway texture rather than
     // consuming the main loop's texture-pool cursor (kept separate so pooling
     // logic stays simple). It is destroyed before returning.
-    auto* tex = new QOpenGLTexture(QOpenGLTexture::Target2D);
-    tex->setFormat(QOpenGLTexture::RGBA8_UNorm);
-    tex->setSize(src.width(), src.height());
-    tex->setMinificationFilter(QOpenGLTexture::Nearest);
-    tex->setMagnificationFilter(QOpenGLTexture::Nearest);
-    tex->setWrapMode(QOpenGLTexture::ClampToEdge);
-    tex->allocateStorage();
-    tex->setData(QOpenGLTexture::BGRA, QOpenGLTexture::UInt8, src.constBits());
+    QOpenGLTexture tex(QOpenGLTexture::Target2D);
+    tex.setFormat(QOpenGLTexture::RGBA8_UNorm);
+    tex.setSize(src.width(), src.height());
+    tex.setMinificationFilter(QOpenGLTexture::Nearest);
+    tex.setMagnificationFilter(QOpenGLTexture::Nearest);
+    tex.setWrapMode(QOpenGLTexture::ClampToEdge);
+    tex.allocateStorage();
+    if (gl->glGetError() != GL_NO_ERROR || !tex.isStorageAllocated())
+        return false;
+    tex.setData(QOpenGLTexture::BGRA, QOpenGLTexture::UInt8, src.constBits());
 
     gl->glActiveTexture(GL_TEXTURE0);
-    tex->bind(0);
+    tex.bind(0);
+    const auto releaseTexture = qScopeGuard([&] { tex.release(); });
+    if (gl->glGetError() != GL_NO_ERROR || !m_vbo->bind())
+        return false;
 
     prog.setUniformValue(m_uLayer, gpucomposite::layerTransform(d, canvas));
     prog.setUniformValue(m_uOpacity, 1.0f);   // matte intermediates are opacity=1
@@ -511,7 +528,6 @@ bool GpuLayerCompositor::renderLayerToFbo(QOpenGLFramebufferObject& target,
         sw,   sh,    1.0f, 1.0f,
     };
 
-    m_vbo->bind();
     m_vbo->allocate(verts, int(sizeof(verts)));
     prog.enableAttributeArray(m_aSrcPos);
     prog.enableAttributeArray(m_aTexCoord);
@@ -523,14 +539,7 @@ bool GpuLayerCompositor::renderLayerToFbo(QOpenGLFramebufferObject& target,
     prog.disableAttributeArray(m_aSrcPos);
     prog.disableAttributeArray(m_aTexCoord);
     m_vbo->release();
-    tex->release();
-    prog.release();
-
-    tex->destroy();
-    delete tex;
-
-    target.release();
-    return true;
+    return gl->glGetError() == GL_NO_ERROR;
 }
 
 bool GpuLayerCompositor::renderLayerToFbo16(QOpenGLFramebufferObject& target,
@@ -751,6 +760,12 @@ QImage GpuLayerCompositor::composite(const QVector<GpuLayerInput>& layers, QSize
         return QImage();
 
     QOpenGLFunctions* gl = m_ctx->functions();
+    // Drain stale errors before retrying, with a bound for a lost context.
+    constexpr int maxPendingErrors = 16;
+    for (int i = 0; gl->glGetError() != GL_NO_ERROR; ++i) {
+        if (i == maxPendingErrors - 1)
+            return QImage();
+    }
 
     // --- Persistent shader program (compiled once, reused) ---
     if (!ensureProgram())
@@ -783,6 +798,11 @@ QImage GpuLayerCompositor::composite(const QVector<GpuLayerInput>& layers, QSize
         fbo.release();
         return QImage();
     }
+    const auto failFrame = [&] {
+        prog.release();
+        fbo.release();
+        return QImage();
+    };
 
     // Projection: canvas-pixel (top-left origin, Y down) -> NDC.
     // QMatrix4x4::ortho(left, right, bottom, top, near, far). Passing
@@ -828,9 +848,7 @@ QImage GpuLayerCompositor::composite(const QVector<GpuLayerInput>& layers, QSize
         m_vbo = std::make_unique<QOpenGLBuffer>(QOpenGLBuffer::VertexBuffer);
         if (!m_vbo->create()) {
             m_vbo.reset();
-            prog.release();
-            fbo.release();
-            return QImage();
+            return failFrame();
         }
         m_vbo->setUsagePattern(QOpenGLBuffer::DynamicDraw);
     }
@@ -859,9 +877,13 @@ QImage GpuLayerCompositor::composite(const QVector<GpuLayerInput>& layers, QSize
     // with the premultiplied source-over blend state. Returns false on failure.
     auto drawMatteCombine = [&](GLuint srcTexId, GLuint matteTexId,
                                 int matteTypeOrdinal, float opacity) -> bool {
-        QOpenGLShaderProgram& mp = *m_matteProg;
-        if (!mp.bind())
+        if (srcTexId == 0 || matteTexId == 0 || !m_matteVbo->bind())
             return false;
+        QOpenGLShaderProgram& mp = *m_matteProg;
+        if (!mp.bind()) {
+            m_matteVbo->release();
+            return false;
+        }
 
         gl->glActiveTexture(GL_TEXTURE0);
         gl->glBindTexture(GL_TEXTURE_2D, srcTexId);
@@ -884,7 +906,6 @@ QImage GpuLayerCompositor::composite(const QVector<GpuLayerInput>& layers, QSize
             -1.0f,  1.0f,  0.0f, 1.0f,
              1.0f,  1.0f,  1.0f, 1.0f,
         };
-        m_matteVbo->bind();
         m_matteVbo->allocate(quad, int(sizeof(quad)));
         mp.enableAttributeArray(m_mAPos);
         mp.enableAttributeArray(m_mATexCoord);
@@ -903,7 +924,7 @@ QImage GpuLayerCompositor::composite(const QVector<GpuLayerInput>& layers, QSize
         gl->glActiveTexture(GL_TEXTURE0);
         gl->glBindTexture(GL_TEXTURE_2D, 0);
         mp.release();
-        return true;
+        return gl->glGetError() == GL_NO_ERROR;
     };
 
     // Texture-pool cursor: we hand out one pooled texture per drawn layer and
@@ -916,7 +937,7 @@ QImage GpuLayerCompositor::composite(const QVector<GpuLayerInput>& layers, QSize
         ++poolCursor;
 
         // Reuse in place if the existing texture already matches w x h RGBA8.
-        if (slot && slot->isCreated() &&
+        if (slot && slot->isStorageAllocated() &&
             slot->width() == w && slot->height() == h &&
             slot->format() == QOpenGLTexture::RGBA8_UNorm) {
             return slot;   // storage kept; caller updates via setData (glTexSubImage2D)
@@ -936,6 +957,10 @@ QImage GpuLayerCompositor::composite(const QVector<GpuLayerInput>& layers, QSize
         tex->setMagnificationFilter(QOpenGLTexture::Nearest);
         tex->setWrapMode(QOpenGLTexture::ClampToEdge);
         tex->allocateStorage();
+        if (gl->glGetError() != GL_NO_ERROR || !tex->isStorageAllocated()) {
+            delete tex;
+            return nullptr;
+        }
         slot = tex;
         return slot;
     };
@@ -968,80 +993,82 @@ QImage GpuLayerCompositor::composite(const QVector<GpuLayerInput>& layers, QSize
             gpucomposite::isValidMatteSource(d.matteSourceIndex, idx, layers.size());
 
         if (wantsMatte) {
-            const int mIdx = d.matteSourceIndex;
-            const GpuLayerInput& matteIn = layers[mIdx];
+            const GpuLayerInput& matteIn = layers[d.matteSourceIndex];
+            if (!matteIn.image.isNull()) {
+                auto* srcF = ensureTempFbo(m_matteFboSrc);
+                auto* matteF = ensureTempFbo(m_matteFboMatte);
+                if (!srcF || !matteF)
+                    return failFrame();
 
-            QOpenGLFramebufferObject* srcF   = ensureTempFbo(m_matteFboSrc);
-            QOpenGLFramebufferObject* matteF = ensureTempFbo(m_matteFboMatte);
-
-            if (m_matteVbo == nullptr) {
-                m_matteVbo = std::make_unique<QOpenGLBuffer>(QOpenGLBuffer::VertexBuffer);
-                if (m_matteVbo->create())
+                if (!m_matteVbo) {
+                    m_matteVbo = std::make_unique<QOpenGLBuffer>(QOpenGLBuffer::VertexBuffer);
+                    if (!m_matteVbo->create()) {
+                        m_matteVbo.reset();
+                        return failFrame();
+                    }
                     m_matteVbo->setUsagePattern(QOpenGLBuffer::DynamicDraw);
-                else
-                    m_matteVbo.reset();
-            }
+                }
+                if (!ensureMatteProgram())
+                    return failFrame();
 
-            const bool matteReady =
-                srcF && matteF && m_matteVbo && ensureMatteProgram() &&
-                !matteIn.image.isNull() &&
-                matteIn.image.width() > 0 && matteIn.image.height() > 0;
-
-            if (matteReady) {
                 // The current plain prog is bound from before the loop; the two
                 // temp renders below rebind/release prog internally, and we
                 // restore prog + main FBO state afterward.
                 prog.release();
 
-                const bool okMatte =
-                    renderLayerToFbo(*matteF, matteIn.image, matteIn.desc, canvas, proj);
-                const bool okSrc =
-                    renderLayerToFbo(*srcF, in.image, d, canvas, proj);
+                if (!renderLayerToFbo(*matteF, matteIn.image, matteIn.desc, canvas, proj)
+                    || !renderLayerToFbo(*srcF, in.image, d, canvas, proj))
+                    return failFrame();
 
-                if (okMatte && okSrc) {
-                    // Rebind the MAIN FBO + state for the combine pass.
-                    fbo.bind();
-                    gl->glViewport(0, 0, canvas.width(), canvas.height());
-                    gl->glEnable(GL_BLEND);
-                    gl->glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA,
-                                            GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-                    gl->glDisable(GL_DEPTH_TEST);
-                    gl->glDisable(GL_CULL_FACE);
+                // Rebind the MAIN FBO + state for the combine pass.
+                if (!fbo.bind())
+                    return failFrame();
+                gl->glViewport(0, 0, canvas.width(), canvas.height());
+                gl->glEnable(GL_BLEND);
+                gl->glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA,
+                                        GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+                gl->glDisable(GL_DEPTH_TEST);
+                gl->glDisable(GL_CULL_FACE);
 
-                    drawMatteCombine(srcF->texture(), matteF->texture(),
-                                     static_cast<int>(d.matteType),
-                                     float(gpucomposite::clampOpacity(d.opacity)));
-                }
+                if (!drawMatteCombine(srcF->texture(), matteF->texture(),
+                                      static_cast<int>(d.matteType),
+                                      float(gpucomposite::clampOpacity(d.opacity))))
+                    return failFrame();
 
                 // Restore the plain path's expected state for subsequent layers:
                 // main FBO bound, plain prog bound, projection/tex sampler set.
-                fbo.bind();
+                if (!fbo.bind() || !prog.bind())
+                    return failFrame();
                 gl->glViewport(0, 0, canvas.width(), canvas.height());
-                prog.bind();
                 prog.setUniformValue(m_uProj, proj);
                 prog.setUniformValue(m_uTex, 0);
                 gl->glActiveTexture(GL_TEXTURE0);
                 continue;
             }
-            // matte not ready -> fall through and composite this layer plainly
-            // (matches trackmatte's invalid-matte "composite normally" rule).
+            // Missing matte media follows trackmatte's plain compositing rule.
         }
 
         // Upload premultiplied. ARGB32_Premultiplied matches CPU SSOT's frame
         // format and gives correct premultiplied texels for the blend above.
-        QImage img = in.image.convertToFormat(QImage::Format_ARGB32_Premultiplied);
+        const QImage img = in.image.convertToFormat(QImage::Format_ARGB32_Premultiplied);
+        if (img.isNull())
+            return failFrame();
 
         // Reuse a pooled texture; setData on an already-allocated, matching
         // texture issues glTexSubImage2D (no reallocation), only re-creating
         // storage when the layer's size/format changed.
         QOpenGLTexture* tex = acquireTexture(img.width(), img.height());
         if (!tex)
-            continue;
+            return failFrame();
         // ARGB32 in memory is BGRA byte order on little-endian -> upload as BGRA.
         tex->setData(QOpenGLTexture::BGRA, QOpenGLTexture::UInt8, img.constBits());
 
         gl->glActiveTexture(GL_TEXTURE0);
         tex->bind(0);
+        if (gl->glGetError() != GL_NO_ERROR || !m_vbo->bind()) {
+            tex->release();
+            return failFrame();
+        }
 
         // src-native -> canvas-pixel (canonical CPU SSOT transform).
         const QMatrix4x4 layerMat =
@@ -1064,7 +1091,6 @@ QImage GpuLayerCompositor::composite(const QVector<GpuLayerInput>& layers, QSize
             sw,   sh,        1.0f, 1.0f,
         };
 
-        m_vbo->bind();
         m_vbo->allocate(verts, int(sizeof(verts)));
 
         prog.enableAttributeArray(aSrcPos);
@@ -1081,6 +1107,8 @@ QImage GpuLayerCompositor::composite(const QVector<GpuLayerInput>& layers, QSize
         prog.disableAttributeArray(aTexCoord);
         m_vbo->release();
         tex->release();
+        if (gl->glGetError() != GL_NO_ERROR)
+            return failFrame();
     }
 
     prog.release();
@@ -1095,7 +1123,7 @@ QImage GpuLayerCompositor::composite(const QVector<GpuLayerInput>& layers, QSize
     QImage out = fbo.toImage();   // flipped=true (default), premultiplied
     fbo.release();
 
-    if (out.isNull())
+    if (gl->glGetError() != GL_NO_ERROR || out.isNull())
         return QImage();
     if (out.format() != QImage::Format_ARGB32_Premultiplied)
         out = out.convertToFormat(QImage::Format_ARGB32_Premultiplied);

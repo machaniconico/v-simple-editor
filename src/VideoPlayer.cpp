@@ -79,6 +79,7 @@ extern "C" void *veditor_avHwDeviceCtxToD3D11Device(AVBufferRef *ref);
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <stdexcept>
 
 extern "C" {
 #include <libavutil/imgutils.h>
@@ -1351,25 +1352,27 @@ inline int canvasProxyDivisor()
     return qMax(1, playbackProxyDivisor());
 }
 
-// Phase 1e — opaque reference into FFmpeg's D3D11 frame pool. Only valid
-// while the originating AVFrame is held; we hand it to GLPreview which
-// registers it once via WGL_NV_DX_interop2 and caches by (texture, subres).
-struct D3D11FrameRef {
-    void *texture = nullptr;
-    int   subresource = 0;
-    int   width = 0;
-    int   height = 0;
-};
-
-bool extractD3D11FrameRef(const AVFrame *frame, D3D11FrameRef *out)
+bool extractD3D11FrameRef(const AVFrame *frame, playback::Nv12Input &input)
 {
-    if (!out || !frame || frame->format != AV_PIX_FMT_D3D11)
-        return false;
-    out->texture = reinterpret_cast<void*>(frame->data[0]);
-    out->subresource = static_cast<int>(reinterpret_cast<intptr_t>(frame->data[1]));
-    out->width = frame->width;
-    out->height = frame->height;
-    return out->texture != nullptr;
+    if (!frame || frame->format != AV_PIX_FMT_D3D11 || !frame->data[0] || !frame->buf[0]
+        || !frame->hw_frames_ctx || !frame->hw_frames_ctx->data
+        || frame->crop_left || frame->crop_right || frame->crop_top || frame->crop_bottom
+        || (frame->sample_aspect_ratio.num && frame->sample_aspect_ratio.num != frame->sample_aspect_ratio.den)
+        || av_frame_get_side_data(frame, AV_FRAME_DATA_DISPLAYMATRIX)
+        || av_frame_get_side_data(frame, AV_FRAME_DATA_MASTERING_DISPLAY_METADATA)
+        || av_frame_get_side_data(frame, AV_FRAME_DATA_CONTENT_LIGHT_LEVEL)
+#ifdef AV_FRAME_FLAG_INTERLACED
+        || (frame->flags & AV_FRAME_FLAG_INTERLACED)
+#else
+        || frame->interlaced_frame
+#endif
+        || !playback::resolveNv12Color(*frame, input.color)) return false;
+    input.texture = frame->data[0];
+    input.slice = reinterpret_cast<std::intptr_t>(frame->data[1]);
+    input.width = frame->width;
+    input.height = frame->height;
+    input.frames = frame->hw_frames_ctx->data;
+    return true;
 }
 
 // US-WIRE-3: transparent overlay for rubber-band region selection on the
@@ -1558,11 +1561,353 @@ void setPlaybackProxyDivisorPreference(int div)
     QSettings("VSimpleEditor", "Preferences").setValue("playbackProxyDivisor", div);
 }
 
+VideoPlayer::V1Lease::V1Lease(VideoPlayer* owner)
+    : player(owner), previous(owner->m_v1Exclusive)
+{
+    owner->m_v1Exclusive = true;
+}
+
+VideoPlayer::V1Lease::~V1Lease()
+{
+    if (!player) return;
+    player->m_v1Exclusive = previous;
+    if (!previous && !player->m_playbackTickInProgress && player->m_v1DeferredRedraw) {
+        player->m_v1DeferredRedraw = false;
+        player->refreshDisplayedFrame();
+    }
+}
+
+VideoPlayer::V1TestEvent VideoPlayer::v1Event(V1TestPoint point) const
+{
+    V1TestEvent event{point, std::this_thread::get_id(), m_v1Epoch.value_or(0), m_v1Key};
+    event.codec = m_codecCtx;
+    event.formatBinding = m_v1Binding.get();
+    return event;
+}
+
+void VideoPlayer::observeV1(V1TestEvent event) const
+{
+    if (m_v1Options.observe) m_v1Options.observe(event);
+}
+
+int64_t VideoPlayer::v1Now() const
+{
+    return m_v1Options.nowNs ? m_v1Options.nowNs() : playback::PlaybackDeadlineScheduler::nowNs();
+}
+
+playback::AudibleClockSnapshot VideoPlayer::v1Clock(int64_t now) const
+{
+    return m_v1Options.audibleClockAt ? m_v1Options.audibleClockAt(now)
+                                      : m_mixer->audibleClockSnapshot(now);
+}
+
+VideoPlayer::V1TestSnapshot VideoPlayer::v1SnapshotForTest() const
+{
+    const auto counts = m_v1Worker->counts();
+    const bool idle = !m_v1Epoch;
+    return {m_v1Worker->state(), m_v1Epoch, m_v1Key, counts.queued, counts.reserved,
+            m_v1Prefix.size(), counts.terminal || m_v1Prefix.hasTerminal(), m_v1Eof,
+            m_playing, m_pendingSeekMs >= 0, m_seekInProgress, !m_v1Invalid && m_codecCtx,
+            idle && m_v1Pump.pendingPacket, idle && m_v1Pump.demuxEof,
+            idle && m_v1Pump.drainAccepted, bool(m_lookahead), bool(m_v1Ticket), m_v1Regular,
+            m_v1Ticket, m_deadline.token(), m_deadline.deadlineNs(), m_deadline.lastSyncAdjustNs(),
+            m_currentPositionUs, m_timelinePositionUs, std::max<int64_t>(0, m_unreachedSyncUs),
+            m_activeEntry, m_skippedThisTick, m_v1Width, m_v1Height};
+}
+
+bool VideoPlayer::waitForV1ReadyForTest(playback::V1Epoch epoch, std::size_t n,
+                                        bool terminal, std::chrono::milliseconds watchdog)
+{
+    return m_v1Worker->waitReady(epoch, n, terminal, watchdog);
+}
+
+void VideoPlayer::driveV1TickForTest(V1TestTick kind, std::uint64_t ticket)
+{
+    if (kind == V1TestTick::PendingSeekWindow) {
+        if (m_pendingSeekMs >= 0 && !m_seekInProgress) handlePlaybackTick();
+    } else if (kind == V1TestTick::Regular) {
+        playbackTimeout(0);
+    } else if (ticket) {
+        playbackTimeout(ticket);
+    }
+}
+
+void VideoPlayer::playbackTimeout(std::uint64_t ticket)
+{
+    if (ticket) {
+        if (ticket != m_v1Ticket || !(m_v1Key == m_v1RetryKey)
+            || m_deadline.token() != m_v1Deadline || !m_playing || m_playbackSpeed <= 0
+            || m_pendingSeekMs >= 0 || m_seekInProgress || m_v1Invalid || m_v1Exclusive)
+            return;
+        m_v1Ticket = 0;
+        auto event = v1Event(V1TestPoint::RetryFired);
+        event.timerToken = ticket;
+        observeV1(event);
+    } else {
+        if (!m_v1Regular || !m_deadline.consume(m_timerToken)) return;
+        m_v1Regular = false;
+    }
+    handlePlaybackTick();
+}
+
+void VideoPlayer::invalidateV1Retry()
+{
+    m_v1Acquire = {};
+    if (!m_v1Ticket) return;
+    m_playbackTimer->stop();
+    auto event = v1Event(V1TestPoint::RetryInvalidated);
+    event.timerToken = m_v1Ticket;
+    m_v1Ticket = 0;
+    observeV1(event);
+}
+
+void VideoPlayer::armV1Retry()
+{
+    if (m_v1Ticket || m_v1Regular || !m_playing || m_playbackSpeed <= 0
+        || m_pendingSeekMs >= 0 || m_seekInProgress || m_v1Invalid || !m_codecCtx)
+        return;
+    m_v1RetryKey = m_v1Key;
+    m_v1Deadline = m_deadline.token();
+    m_v1Ticket = ++m_v1Generation;
+    auto event = v1Event(V1TestPoint::RetryArmed);
+    event.timerToken = m_v1Ticket;
+    event.delayMs = m_v1Options.uiRetryMs;
+    if (!m_v1Options.manualTimers) m_playbackTimer->start(event.delayMs);
+    observeV1(event);
+}
+
+void VideoPlayer::bindV1Format(AVCodecContext* codec, AVPixelFormat fmt, FormatBinding& binding)
+{
+    if (!m_v1Enabled || !codec) return;
+    if (!binding && m_v1Options.formatForBinding)
+        fmt = m_v1Options.formatForBinding(codec).value_or(fmt);
+    if (!binding && fmt == AV_PIX_FMT_NONE) return;
+    if (!binding) binding = std::make_unique<AVPixelFormat>(fmt);
+    codec->opaque = binding.get();
+    codec->get_format = [](AVCodecContext* ctx, const AVPixelFormat* formats) {
+        const auto preferred = *static_cast<const AVPixelFormat*>(ctx->opaque);
+        for (auto p = formats; *p != AV_PIX_FMT_NONE; ++p)
+            if (*p == preferred) return preferred;
+        return formats[0];
+    };
+    auto event = v1Event(V1TestPoint::FormatRebound);
+    event.codec = codec;
+    event.formatBinding = binding.get();
+    observeV1(event);
+}
+
+void VideoPlayer::closeV1Codec(AVCodecContext*& codec, FormatBinding& binding)
+{
+    auto event = v1Event(V1TestPoint::CodecClosed);
+    event.codec = codec;
+    event.formatBinding = binding.get();
+    avcodec_free_context(&codec);
+    observeV1(event);
+    binding.reset();
+}
+
+void VideoPlayer::snapshotV1Stream()
+{
+    const auto* stream = m_formatCtx->streams[m_videoStreamIndex];
+    m_v1TimeBase = stream->time_base;
+    m_v1StreamSar = stream->sample_aspect_ratio;
+    m_v1Start = stream->start_time;
+    m_v1Rate = stream->avg_frame_rate;
+    if (m_v1Rate.num <= 0 || m_v1Rate.den <= 0) m_v1Rate = stream->r_frame_rate;
+    if (m_v1Rate.num <= 0 || m_v1Rate.den <= 0) m_v1Rate = {30, 1};
+    m_v1Width = m_codecCtx->width;
+    m_v1Height = m_codecCtx->height;
+}
+
+void VideoPlayer::resetV1Cursor(bool newDecoder)
+{
+    if (newDecoder) {
+        m_v1Key = {++m_v1Instance, 0};
+        m_interopRejectedForDecoder = false; // Includes pool promotion without resetDecoder().
+    }
+    if (newDecoder || !m_v1Enabled) ++m_v1Key.cursorRevision;
+    m_v1Invalid = m_v1Reported = m_v1Eof = false;
+    m_v1Read = playback::V1PollKind::Inactive;
+    snapshotV1Stream();
+    auto& c = m_v1Pump;
+    c = {};
+    c.format = m_formatCtx;
+    c.codec = m_codecCtx;
+    c.packet = m_packet;
+    c.stream = m_videoStreamIndex;
+    c.identity = v1Event(V1TestPoint::BeforeReceive);
+    c.observe = m_v1Options.observe;
+    c.allocFrame = m_v1Options.allocFrame;
+    c.readFrame = m_v1Options.readFrame;
+    c.sendPacket = m_v1Options.sendPacket;
+    c.receiveFrame = m_v1Options.receiveFrame;
+    c.transferFrame = m_v1Options.transferFrame;
+    c.copyFrameProps = m_v1Options.copyFrameProps;
+}
+
+void VideoPlayer::discardV1()
+{
+    invalidateV1Retry();
+    if (m_v1Epoch) {
+        m_v1Worker->quiesce();
+        m_v1Epoch.reset();
+    }
+    m_v1Prefix = {};
+    av_frame_free(&m_lookahead);
+    m_v1Ahead = {};
+    if (m_packet) av_packet_unref(m_packet);
+    m_v1Pump = {};
+    m_v1Eof = false;
+}
+
+void VideoPlayer::preserveV1()
+{
+    invalidateV1Retry();
+    if (!m_v1Epoch) return;
+    m_v1Prefix = m_v1Worker->quiesce(playback::V1QuiesceMode::PreserveCursor);
+    m_v1Epoch.reset();
+}
+
+void VideoPlayer::admitV1()
+{
+    if (!m_v1Enabled || m_v1Epoch || m_v1Invalid || !m_v1Pump.codec || m_v1Exclusive
+        || !m_playing || m_playbackSpeed <= 0 || m_pendingSeekMs >= 0 || m_seekInProgress
+        || m_stillImage || timelineDrivenEntry() || !m_v1Pump.download || m_inlineInterop
+        || playback::v1HardwareFrame(m_lookahead)
+        || (sequenceActive() && (m_activeEntry < 0 || m_activeEntry >= m_sequence.size()
+            || m_sequence[m_activeEntry].sourceTrack != 0 || isTimelinePositionInGap(m_timelinePositionUs))))
+        return;
+    // Only the borrowed adapter and the copied hook cross the thread boundary.
+    m_v1Epoch = m_v1Worker->start(m_v1Key,
+        [pump = &m_v1Pump, before = m_v1Options.beforeWorkerDecode](const auto& token) {
+            if (before) before(token);
+            if (token.discardRequested() || token.preserveRequested()) return playback::V1DecodeStep{};
+            return playback::decodeV1Frame(*pump, token);
+        }, &m_v1Prefix);
+}
+
+void VideoPlayer::reportV1Error(const playback::V1DecodeError& error)
+{
+    if (!error.recoverable && m_v1Reported) return;
+    if (!error.recoverable) m_v1Reported = true;
+    auto event = v1Event(V1TestPoint::ErrorReported);
+    event.errorStage = error.stage;
+    event.resultCode = error.code;
+    event.recoverable = error.recoverable;
+    static constexpr const char* stages[] = {
+        "Read", "Send", "Receive", "Transfer", "FrameProperties", "FrameAllocation",
+        "AdapterSetup", "CallbackException", "Progress"
+    };
+    qWarning() << "V1 decode" << stages[int(error.stage)] << "code" << error.code;
+    observeV1(event);
+}
+
+playback::V1PollResult VideoPlayer::pollV1(bool probe)
+{
+    using namespace playback;
+    if (!probe) m_v1Eof = false;
+    if (m_v1Invalid) return {V1PollKind::Inactive};
+    if (m_lookahead) {
+        V1PollResult item{V1PollKind::Frame, m_v1Ahead.epoch};
+        item.frame.frame.reset(m_lookahead);
+        m_lookahead = nullptr;
+        item.frame.width = m_v1Ahead.width;
+        item.frame.height = m_v1Ahead.height;
+        item.frame.sentinel = m_v1Ahead.sentinel;
+        m_v1Ahead = {};
+        if (!probe) m_v1Read = item.kind;
+        return item;
+    }
+    for (;;) {
+        auto item = m_v1Epoch ? m_v1Worker->tryPop(*m_v1Epoch) : m_v1Prefix.tryPop();
+        if (!m_v1Epoch && item.kind == V1PollKind::WouldBlock) {
+            // Only the inline pump may retain a decoder surface. Prefix
+            // and lookahead above always drain before touching the cursor.
+            const QScopedValueRollback<bool> download(m_v1Pump.download,
+                m_inlineInterop && !m_v1Exclusive && !m_decoderSyncing ? false : m_v1Pump.download);
+            item = v1Result(decodeV1Frame(m_v1Pump, V1CancelToken{}), 0);
+            if (item.kind == V1PollKind::EndOfStream ||
+                (item.kind == V1PollKind::Error && !item.error.recoverable)) {
+                m_v1Prefix.latch(m_v1Key, std::move(item));
+                item = m_v1Prefix.tryPop();
+            }
+        }
+        if (item.kind == V1PollKind::Error) {
+            if (!probe || item.error.recoverable) reportV1Error(item.error);
+            if (!probe && item.error.recoverable) continue;
+        }
+        if (!probe) {
+            m_v1Read = item.kind;
+            m_v1Eof = item.kind == V1PollKind::EndOfStream;
+        }
+        return item;
+    }
+}
+
+bool VideoPlayer::readV1(bool display, bool* eof, AVFrame* raw)
+{
+    auto* target = raw ? raw : m_frame;
+    const bool probe = target != m_frame;
+    auto item = pollV1(probe);
+    if (eof) *eof = !probe && m_v1Eof;
+    if (item.kind != playback::V1PollKind::Frame) return false;
+    auto& meta = probe ? m_v1Ahead : m_v1Current;
+    meta = {item.frame.width, item.frame.height, item.frame.sentinel, item.epoch};
+    av_frame_unref(target);
+    av_frame_move_ref(target, item.frame.frame.get());
+    return raw || presentDecodedFrame(target, display);
+}
+
+bool VideoPlayer::seekV1(int64_t timestamp, bool tail)
+{
+    if (m_v1Enabled) {
+        discardV1();
+        ++m_v1Key.cursorRevision;
+    }
+    auto event = v1Event(V1TestPoint::BeforeSeek);
+    event.tailSeek = tail;
+    observeV1(event);
+    const int rc = m_v1Enabled && m_v1Options.seekFrame
+        ? m_v1Options.seekFrame(m_formatCtx, m_videoStreamIndex, timestamp, AVSEEK_FLAG_BACKWARD)
+        : av_seek_frame(m_formatCtx, m_videoStreamIndex, timestamp, AVSEEK_FLAG_BACKWARD);
+    if (rc < 0) {
+        if (m_v1Enabled) {
+            m_v1Invalid = true;
+            event.point = V1TestPoint::SeekFailed;
+            event.resultCode = rc;
+            observeV1(event);
+            qWarning() << "V1 seek failed" << (tail ? "tail" : "initial") << rc;
+            pause();
+            if (m_mixer) {
+                observeV1(v1Event(V1TestPoint::MixerStop));
+                m_mixer->stop();
+            }
+        }
+        return false;
+    }
+    av_frame_free(&m_lookahead);
+    observeV1(v1Event(V1TestPoint::BeforeFlush));
+    avcodec_flush_buffers(m_codecCtx);
+    resetV1Cursor(false);
+    m_v1Pump.download = false;
+    return true;
+}
+
 VideoPlayer::VideoPlayer(QWidget *parent)
+    : VideoPlayer(parent, V1TestOptions{})
+{}
+
+VideoPlayer::VideoPlayer(QWidget *parent, const V1TestOptions& options)
     : QWidget(parent)
+    , m_v1Options(options)
+    , m_v1Enabled(!playback::legacySelftest && qgetenv("VEDITOR_V1_ASYNC_DECODE") != "0")
+    , m_v1Worker(std::make_unique<playback::V1DecodePrefetcher>(options.capacity, options.workerRetry))
     , m_gpuEffectsEnabled(QSettings("VSimpleEditor", "Preferences")
                               .value("gpuEffectsEnabled", true).toBool())
 {
+    if (options.uiRetryMs < 1 || options.uiRetryMs > 5)
+        throw std::invalid_argument("Invalid V1 UI retry delay");
+    m_v1Worker->setObserver(options.observe);
     qInfo() << "VideoPlayer::ctor";
     setupUI();
     if (qgetenv("VEDITOR_PERF_HUD") == "1") {
@@ -1581,8 +1926,7 @@ VideoPlayer::VideoPlayer(QWidget *parent)
     m_playbackTimer->setTimerType(Qt::PreciseTimer);
     // Same-thread direct delivery. QTimer rejects stopped/replaced timer IDs.
     connect(m_playbackTimer, &QTimer::timeout, this, [this] {
-        if (m_deadline.consume(m_timerToken))
-            handlePlaybackTick();
+        playbackTimeout(m_v1Ticket);
     });
 
     m_seekTimer = new QTimer(this);
@@ -1602,6 +1946,11 @@ VideoPlayer::VideoPlayer(QWidget *parent)
 
 VideoPlayer::~VideoPlayer()
 {
+    m_v1Exclusive = true;
+    m_playbackTimer->stop();
+    m_seekTimer->stop();
+    discardV1();
+    m_v1Worker.reset();
     invalidatePlayStart();
     qInfo() << "VideoPlayer::dtor";
     // Stop any in-flight timers before decoder teardown so a queued
@@ -1634,9 +1983,6 @@ VideoPlayer::~VideoPlayer()
     // first decrements the refcount to 1 (held by VideoPlayer itself).
     clearAllPoolDecoders();
     if (m_glPreview) {
-        // Pool textures the cache might still reference are about to be
-        // freed alongside the device — drop them before that happens.
-        m_glPreview->flushInteropCache();
         m_glPreview->setSharedD3D11Device(nullptr);
     }
     if (m_sharedPoolHwDeviceCtx)
@@ -1666,6 +2012,9 @@ void VideoPlayer::setupUI()
     m_videoDisplay->setStyleSheet("background-color: #1a1a1a; color: #888; font-size: 16px;");
 
     m_glPreview = new GLPreview(this);
+    connect(m_glPreview, &GLPreview::interopRefreshRequested, this, [this] {
+        refreshDisplayedFrame();
+    });
     m_glPreview->setMinimumSize(240, 135);
     // PV-B: プレビュー右クリック → VideoPlayer 経由で MainWindow へ転送。
     connect(m_glPreview, &GLPreview::contextMenuRequested,
@@ -1851,6 +2200,7 @@ void VideoPlayer::loadFile(const QString &filePath)
 
 void VideoPlayer::loadFileInternal(const QString &filePath)
 {
+    const V1Lease exclusive(this);
     // Cross-file handoffs also call loadFile while the tick is running.
     if (!m_playbackTickInProgress)
         resetPerfSession();
@@ -1937,9 +2287,9 @@ void VideoPlayer::loadFileInternal(const QString &filePath)
     // switch added ~22 ms of main-thread block per loadFile (debugger
     // breakdown of the 120 ms freeze on track switch).
     undotrace::log("loadFile:beforeHwDevice");
-    const bool hwDeviceReady = m_hwDeviceCtx
+    const bool hwDeviceReady = !m_v1Options.forceSoftware && (m_hwDeviceCtx
         || av_hwdevice_ctx_create(&m_hwDeviceCtx, AV_HWDEVICE_TYPE_D3D11VA,
-                                   nullptr, nullptr, 0) >= 0;
+                                   nullptr, nullptr, 0) >= 0);
     undotrace::log("loadFile:afterHwDevice");
     if (hwDeviceReady) {
         for (int i = 0;; i++) {
@@ -1971,6 +2321,7 @@ void VideoPlayer::loadFileInternal(const QString &filePath)
             m_glPreview->setSharedD3D11Device(nullptr);
     }
 
+    bindV1Format(m_codecCtx, m_hwPixFmt, m_v1Binding);
     if (avcodec_open2(m_codecCtx, codec, nullptr) < 0) {
         resetDecoder();
         m_videoDisplay->setText("Failed to open codec");
@@ -1997,6 +2348,7 @@ void VideoPlayer::loadFileInternal(const QString &filePath)
             m_durationUs = av_rescale_q(stream->duration, stream->time_base, AV_TIME_BASE_Q);
     }
 
+    resetV1Cursor(true);
     updateStreamFrameRate();
     m_displayAspectRatio = streamDisplayAspectRatio();
     qInfo() << "  duration=" << m_durationUs << "frameDur=" << m_frameDurationUs
@@ -2039,6 +2391,10 @@ void VideoPlayer::loadFileInternal(const QString &filePath)
 void VideoPlayer::setSequence(const QVector<PlaybackEntry> &entries,
                               const QVector<bool> &reversedFlags)
 {
+    const V1Lease exclusive(this);
+    const bool resumeRetry = m_v1Ticket != 0;
+    preserveV1();
+    const auto wake = qScopeGuard([&] { if (resumeRetry) armV1Retry(); });
     const bool wasPendingPlay = hasPendingPlayStart();
     invalidatePlayStart();
     m_retryPlayStart = wasPendingPlay && !entries.isEmpty();
@@ -2256,10 +2612,15 @@ void VideoPlayer::setSequence(const QVector<PlaybackEntry> &entries,
     desiredIdx = previewPrimaryEntryIndexAt(timeline, m_sequence, desiredIdx, clamped);
 
     const auto &target = m_sequence[desiredIdx];
-    const bool shapePreviewActive = timelineHasActiveShapeClip(timeline, clamped);
     const bool targetIsShapeClip = isShapeClipEntry(timeline, target);
     const bool needFileSwitch = !targetIsShapeClip
         && ((target.filePath != m_loadedFilePath) || !m_formatCtx);
+    // A failed seek retains the last displayed position for rollback. When
+    // recovering with another source, prime the new clip at its own in-point.
+    // Decide before loadFileInternal resets the invalid cursor flag.
+    if (m_v1Invalid && needFileSwitch)
+        clamped = qMax<int64_t>(0, qRound64(target.timelineStart * AV_TIME_BASE));
+    const bool shapePreviewActive = timelineHasActiveShapeClip(timeline, clamped);
     const ReversePlaybackKey targetKey = playbackEntryKey(target);
     const bool reverseStateChanged = previousReverseStates.contains(targetKey)
         && previousReverseStates.value(targetKey)
@@ -2290,7 +2651,7 @@ void VideoPlayer::setSequence(const QVector<PlaybackEntry> &entries,
     // the mixer and cause audible artifacts.
     const bool entryStructurallyChanged = needFileSwitch
         || (m_activeEntry != desiredIdx) || reverseStateChanged
-        || (reverseMappingFeatureActive && sourceMappingChanged) || shapePreviewActive;
+        || ((reverseMappingFeatureActive || m_v1Enabled) && sourceMappingChanged) || shapePreviewActive;
 
     // Snapshot playback state BEFORE loadFile+resetDecoder tear down the
     // playback timer, so we can resurrect it after the file swap completes.
@@ -2328,15 +2689,23 @@ void VideoPlayer::setSequence(const QVector<PlaybackEntry> &entries,
             timeline, target, clamped,
             entryLocalPositionUs(desiredIdx, clamped),
             m_frameDurationUs, &m_reverseStates);
+        const auto restore = qScopeGuard([&] {
+            if (m_v1Invalid) {
+                m_activeEntry = previousActiveIndex;
+                m_timelinePositionUs = previousPositionUs;
+            }
+        });
         undotrace::log("setSeq:beforeSeek");
         seekInternal(localUs, !nestedSequencePreview, true,
                      nestedMode == NestedPreview::KeepDecoder);
+        if (m_v1Invalid) return;
         if (nestedSequencePreview
             && !displayNestedSequenceFrameAt(timeline, clamped)) {
             // Offline/missing nested media keeps the historic flattened
             // decoder fallback instead of leaving the prior frame visible.
             seekInternal(localUs, true, true);
         }
+        if (m_v1Invalid) return;
         undotrace::log("setSeq:afterSeek");
     }
     // Re-anchor audio before retrying any pending playback start.
@@ -2449,6 +2818,7 @@ void VideoPlayer::setSpeedRamps(const QVector<speedramp::SpeedRamp> &ramps)
     const bool activeRampChanged = m_activeEntry >= 0
         && m_activeEntry < m_sequence.size()
         && !(m_speedRamps.value(m_activeEntry) == ramps.value(m_activeEntry));
+    if (activeRampChanged) preserveV1();
     m_speedRamps = ramps;
     if (activeRampChanged && m_playing)
         restartPlaybackDeadline();
@@ -2662,8 +3032,8 @@ bool VideoPlayer::displayNestedSequenceFrameAt(const Timeline *timeline,
         ? m_projectOutputSize
         : QSize(m_canvasWidth, m_canvasHeight);
     if (renderSize.isEmpty() && m_codecCtx
-        && m_codecCtx->width > 0 && m_codecCtx->height > 0) {
-        renderSize = QSize(m_codecCtx->width, m_codecCtx->height);
+        && m_v1Width > 0 && m_v1Height > 0) {
+        renderSize = QSize(m_v1Width, m_v1Height);
     }
     if (renderSize.isEmpty())
         return false;
@@ -2711,6 +3081,7 @@ int VideoPlayer::sliderTimelinePosition(int64_t timelineUs) const
 
 bool VideoPlayer::seekToTimelineUs(int64_t timelineUs, bool precise, bool continuousBoundary)
 {
+    const V1Lease exclusive(this);
     invalidatePlayStart();
     if (m_sequence.isEmpty()) return false;
     timelineUs = qBound<int64_t>(0, timelineUs, m_sequenceDurationUs);
@@ -2733,6 +3104,22 @@ bool VideoPlayer::seekToTimelineUs(int64_t timelineUs, bool precise, bool contin
     // inside loadFile. We explicitly call updatePositionUi at the end.
     const bool prevSuppress = m_suppressUiUpdates;
     m_suppressUiUpdates = needSwitch;
+    const auto oldEntry = m_activeEntry;
+    const auto oldTimeline = m_timelinePositionUs;
+    const auto oldSource = m_currentPositionUs;
+    const auto oldImage = m_currentFrameImage;
+    const auto oldRaw = m_lastV1RawFrame;
+    const auto oldDisplay = m_lastSourceFrame;
+    const auto restorePosition = qScopeGuard([&] {
+        if (!m_v1Invalid) return;
+        m_activeEntry = oldEntry;
+        m_timelinePositionUs = oldTimeline;
+        m_currentPositionUs = oldSource;
+        m_currentFrameImage = oldImage;
+        m_lastV1RawFrame = oldRaw;
+        m_lastSourceFrame = oldDisplay;
+        m_suppressUiUpdates = prevSuppress;
+    });
     const bool wasPlayingOuter = m_playing;
     if (needSwitch) {
         // Phase 1e Win #16 (Iteration 9) — try hot-swap before legacy
@@ -2781,6 +3168,7 @@ bool VideoPlayer::seekToTimelineUs(int64_t timelineUs, bool precise, bool contin
         // decoder primed at its head without displaying its first frame, and
         // presents an empty frame matching tlrender::renderFrameAt.
         ok = seekInternal(localUs, /*displayFrame=*/false, precise);
+        if (m_v1Invalid) return false;
         m_currentFrameImage = QImage();
         m_lastV1RawFrame = QImage();
         m_lastSourceFrame = QImage();
@@ -2800,6 +3188,7 @@ bool VideoPlayer::seekToTimelineUs(int64_t timelineUs, bool precise, bool contin
     } else {
         ok = seekInternal(localUs, !nestedSequencePreview, precise,
                           nestedMode == NestedPreview::KeepDecoder, SeekDisplayMode::Timeline);
+        if (m_v1Invalid) return false;
         nestedSequenceRendered = nestedSequencePreview
             && displayNestedSequenceFrameAt(previewTimeline, timelineUs);
         if (nestedSequenceRendered)
@@ -2836,8 +3225,9 @@ bool VideoPlayer::seekToTimelineUs(int64_t timelineUs, bool precise, bool contin
     }
     m_suppressUiUpdates = prevSuppress;
 
+    if (m_v1Invalid) return false;
     if (precise && !continuousBoundary)
-        m_avSync.resetGuard(playback::PlaybackDeadlineScheduler::nowNs());
+        m_avSync.resetGuard(v1Now());
 
     // The committed seek or boundary tick owns the next timer reservation.
     // Audio side stays in step via the mixer's master clock — a seek
@@ -2858,6 +3248,7 @@ bool VideoPlayer::seekToTimelineUs(int64_t timelineUs, bool precise, bool contin
 
 bool VideoPlayer::advanceToEntry(int newEntryIdx, bool snapToEntryStart)
 {
+    const V1Lease exclusive(this);
     if (newEntryIdx < 0 || newEntryIdx >= m_sequence.size())
         return false;
     const qint64 nextTimelineUs =
@@ -2876,6 +3267,15 @@ bool VideoPlayer::advanceToEntry(int newEntryIdx, bool snapToEntryStart)
             << "timelineStart=" << next.timelineStart
             << "clipIn=" << next.clipIn;
 
+    const auto previousEntry = m_activeEntry;
+    const auto previousTimeline = m_timelinePositionUs;
+    const auto previousSource = m_currentPositionUs;
+    const auto restore = qScopeGuard([&] {
+        if (!m_v1Invalid) return;
+        m_activeEntry = previousEntry;
+        m_timelinePositionUs = previousTimeline;
+        m_currentPositionUs = previousSource;
+    });
     const bool wasPlaying = m_playing;
     const bool targetIsShapeClip = isShapeClipEntry(previewTimeline(), next);
     const bool needSwitch = !targetIsShapeClip
@@ -2956,6 +3356,10 @@ bool VideoPlayer::advanceToEntry(int newEntryIdx, bool snapToEntryStart)
         ? m_deadline.handoffClip(rate.num, rate.den, firstUs,
                                  m_timelinePositionUs, presentStart)
         : presentStart();
+    if (m_v1Invalid) {
+        m_suppressUiUpdates = prevSuppress;
+        return false;
+    }
     const bool nestedSequenceRendered = nestedSequencePreview
         && displayNestedSequenceFrameAt(
             previewTimeline, m_timelinePositionUs);
@@ -3023,6 +3427,7 @@ bool VideoPlayer::advanceToEntry(int newEntryIdx, bool snapToEntryStart)
 
 bool VideoPlayer::tryPromotePoolDecoderTo(int newEntryIdx)
 {
+    const V1Lease exclusive(this);
     // Phase 1e Win #16 (Iteration 9) — Premiere Pro-style decoder hot-swap.
     // Iterations 5-8 (Fix J/K/L/M) layered debounce / dedup / re-anchor /
     // last-frame-retention on top of advanceToEntry's loadFile call,
@@ -3054,6 +3459,11 @@ bool VideoPlayer::tryPromotePoolDecoderTo(int newEntryIdx)
     swapTimer.start();
     const int prevEntry = m_activeEntry;
 
+    discardV1();
+    bindV1Format(m_codecCtx, m_hwPixFmt, m_v1Binding);
+    bindV1Format(target->codecCtx, target->hwPixFmt, target->binding);
+    observeV1(v1Event(V1TestPoint::BeforePrimarySwap));
+
     // Release the slot the pool decoder was holding — primary doesn't go
     // through DecoderSlotManager (V1's slot is intentionally unmanaged).
     const int targetSlotId = static_cast<int>(qHash(nextKey));
@@ -3076,6 +3486,7 @@ bool VideoPlayer::tryPromotePoolDecoderTo(int newEntryIdx)
         evicted->clipIn = old.clipIn;
         evicted->formatCtx = m_formatCtx;
         evicted->codecCtx = m_codecCtx;
+        evicted->binding = std::move(m_v1Binding);
         evicted->swsCtx = m_swsCtx;
         evicted->frame = m_frame;
         evicted->swFrame = m_swFrame;
@@ -3106,7 +3517,7 @@ bool VideoPlayer::tryPromotePoolDecoderTo(int newEntryIdx)
         if (m_frame) av_frame_free(&m_frame);
         if (m_swFrame) av_frame_free(&m_swFrame);
         if (m_packet) av_packet_free(&m_packet);
-        if (m_codecCtx) avcodec_free_context(&m_codecCtx);
+        if (m_codecCtx) closeV1Codec(m_codecCtx, m_v1Binding);
         if (m_formatCtx) avformat_close_input(&m_formatCtx);
     }
 
@@ -3118,6 +3529,7 @@ bool VideoPlayer::tryPromotePoolDecoderTo(int newEntryIdx)
     // fallback would otherwise leave the cache pointing at m_hwDeviceCtx.
     m_formatCtx = target->formatCtx;
     m_codecCtx = target->codecCtx;
+    m_v1Binding = std::move(target->binding);
     // swsCtx is canvas-size-dependent — pool's may not match the primary
     // canvas. Free target's, leave m_swsCtx null so frameToImage rebuilds.
     if (target->swsCtx) sws_freeContext(target->swsCtx);
@@ -3134,6 +3546,7 @@ bool VideoPlayer::tryPromotePoolDecoderTo(int newEntryIdx)
     m_lastDecodedFramePtsUs = AV_NOPTS_VALUE;
     m_ptsPeriodNs = 0;
     m_lastRawFrameDurationNs = 0;
+    resetV1Cursor(true);
     updateStreamFrameRate();
     m_displayAspectRatio = target->displayAspect;
     m_currentPositionUs = target->currentPositionUs;
@@ -3145,11 +3558,7 @@ bool VideoPlayer::tryPromotePoolDecoderTo(int newEntryIdx)
     m_lastWindowSyncPlayheadUs = -1;
     m_lastWindowSyncEntry = -1;
 
-    // The pool's get_format callback was poolGetHwFormatCallback with
-    // opaque == target. We delete `target` below; a stray re-probe would
-    // dereference a dangling pointer. Codec is already open so get_format
-    // normally won't fire again, but null the opaque defensively.
-    if (m_codecCtx)
+    if (!m_v1Enabled && m_codecCtx)
         m_codecCtx->opaque = nullptr;
 
     // Rebuild HDR metadata from the new primary's codec parameters,
@@ -3184,21 +3593,9 @@ bool VideoPlayer::tryPromotePoolDecoderTo(int newEntryIdx)
             m_projectOutputSize.isValid() ? effectiveDisplayAspectRatio()
                                           : m_displayAspectRatio);
 #if defined(_WIN32)
-        // Architect NIT-1: route GLPreview to the device backing the NEW
-        // primary (pool D3D11Device*), not sharedD3D11Device()'s default
-        // preference for legacy m_hwDeviceCtx. Without this override the
-        // first ~5-10 post-swap frames see GLPreview's interop cache
-        // keyed on the wrong D3D11Device pointer and miss the GL_BGRA
-        // fast path. flushInteropCache drops stale texture handles bound
-        // to the legacy device so the next paint rebuilds against the
-        // pool device cleanly.
+        // The promoted decoder may use a different device from the legacy hint.
         void *poolDevice = veditor_avHwDeviceCtxToD3D11Device(m_sharedPoolHwDeviceCtx);
-        if (poolDevice) {
-            m_glPreview->flushInteropCache();
-            m_glPreview->setSharedD3D11Device(poolDevice);
-        } else {
-            m_glPreview->setSharedD3D11Device(sharedD3D11Device());
-        }
+        m_glPreview->setSharedD3D11Device(poolDevice ? poolDevice : sharedD3D11Device());
 #endif
     }
 
@@ -3223,7 +3620,7 @@ void VideoPlayer::setCanvasSize(int width, int height)
     m_videoDisplay->setMinimumSize(
         qMin(240, width / 2),
         qMin(135, height / 2));
-    if (m_currentFrameImage.isNull()) {
+    if (m_currentFrameImage.isNull() && !m_rawFrameStale) {
         QString orientation = (ar > 1.0) ? "Landscape" : (ar < 1.0) ? "Portrait" : "Square";
         m_videoDisplay->setText(QString("%1x%2 %3\nDrop a video file or use File > Open")
             .arg(width).arg(height).arg(orientation));
@@ -3272,6 +3669,7 @@ void VideoPlayer::play()
 
 void VideoPlayer::startPlayback(bool bypassDebounce)
 {
+    if (m_v1Invalid) return;
     qInfo() << "VideoPlayer::play() entry m_playing=" << m_playing
             << "speed=" << m_playbackSpeed
             << "tlPos=" << m_timelinePositionUs
@@ -3394,6 +3792,7 @@ void VideoPlayer::startPlayback(bool bypassDebounce)
         }
     }
 
+    if (m_v1Invalid) return;
     const auto generation = ++m_startGeneration;
     if (m_mixer && m_audioSequenceHadEntries && m_playbackSpeed > 0.0 && !m_muted) {
         const auto cursor = m_timelinePositionUs;
@@ -3437,12 +3836,13 @@ void VideoPlayer::queuePlayStartRetry()
 
 void VideoPlayer::finishPlayStart(uint64_t generation)
 {
-    if (generation != m_startGeneration || m_playing) return;
+    const V1Lease exclusive(this);
+    if (generation != m_startGeneration || m_playing || m_v1Invalid) return;
     QPointer<VideoPlayer> alive(this);
     if (m_mixer && m_audioSequenceHadEntries && m_playbackSpeed > 0.0)
         m_mixer->play();
     if (!alive || generation != m_startGeneration || m_playing) return;
-    m_avSync.resetGuard(playback::PlaybackDeadlineScheduler::nowNs());
+    m_avSync.resetGuard(v1Now());
     m_playing = true;
     updatePlayButton();
     emit stateChanged(true);
@@ -3458,11 +3858,19 @@ void VideoPlayer::pause()
         m_lastPlayCallTimer.invalidate();
     invalidatePlayStart();
     resetPerfSession(); // stop() also comes through pause().
+    preserveV1();
+    m_v1Regular = false;
     m_deadline.pause();
     if (m_playbackTimer)
         m_playbackTimer->stop();
 
     m_playing = false;
+    // Populate CPU consumers without replacing the visible interop texture.
+    // Leave stale set on failure so a later refresh can retry or seek.
+    if (m_rawFrameStale && hasCurrentInteropFrame() && materializeInteropFrame()) {
+        m_currentFrameImage = m_lastSourceFrame;
+        emit frameComposited(m_currentFrameImage);
+    }
     updatePlayButton();
     emit stateChanged(false);
 
@@ -3472,6 +3880,7 @@ void VideoPlayer::pause()
 
 void VideoPlayer::stepForward()
 {
+    const V1Lease exclusive(this);
     pause();
     // Frame-step is an immediate explicit action. Any deferred slider /
     // timeline seek left armed by m_seekTimer would otherwise fire
@@ -3490,6 +3899,7 @@ void VideoPlayer::stepForward()
                                     m_currentPositionUs + step);
         if (target <= m_currentPositionUs) return;
         seekInternal(target, /*displayFrame=*/true, /*precise=*/true);
+        if (m_v1Invalid) return;
         m_currentPositionUs = target;
         updatePositionUi();
         return;
@@ -3579,6 +3989,7 @@ void VideoPlayer::stepForward()
             // The truncated cut can still belong to A's SSOT while B is plain.
             // Re-enter the seek display path to replace that composite and baked mode.
             seekToTimelineUs(startUs, /*precise=*/true);
+            if (m_v1Invalid) return;
             m_timelinePositionUs = startUs;
         } else if (nestedSequencePreviewActive(timeline, startUs)) {
             displayNestedSequenceFrameAt(timeline, startUs);
@@ -3593,6 +4004,7 @@ void VideoPlayer::stepForward()
         if (nextIdx >= 0 && nextIdx < static_cast<int>(m_sequence.size())) {
             const int64_t startUs = firstUsAtOrAfter(m_sequence[nextIdx].timelineStart);
             seekToTimelineUs(startUs, /*precise=*/true);
+            if (m_v1Invalid) return;
             m_timelinePositionUs = startUs;
             forceTimelineUiToCurrent();
             return;
@@ -3614,6 +4026,7 @@ void VideoPlayer::stepForward()
             const int cutIdx = fromInsideCur ? nextEntryAtCut(m_activeEntry, endUs) : -1;
             const int nextIdx = fromInsideCur && cutIdx >= 0 ? cutIdx : idx;
             advanceToEntry(nextIdx, /*snapToEntryStart=*/fromInsideCur);
+            if (m_v1Invalid) return;
             if (fromInsideCur)
                 landOnEntryStart();
             // advanceToEntry sets m_timelinePositionUs to next.timelineStart.
@@ -3652,6 +4065,7 @@ void VideoPlayer::stepForward()
     if (reverseTimelineDriven
         || (idx == m_activeEntry && ssotAtCurrent && !ssotAtTarget)) {
         seekToTimelineUs(newPos, /*precise=*/true);
+        if (m_v1Invalid) return;
         m_timelinePositionUs = newPos;
         forceTimelineUiToCurrent();
         return;
@@ -3660,9 +4074,13 @@ void VideoPlayer::stepForward()
     // forward playback tick does: the flattened display deferred, then the SSOT.
     // US-2400: from the playhead's frame, where a seek may have left the decoder behind.
     const int64_t syncedUs = syncDecoderToPlayheadIfBehind(/*consumerDecodeFollows=*/true);
+    if (m_v1Invalid || (syncedUs >= 0 && (m_v1Read == playback::V1PollKind::Error
+        || m_v1Read == playback::V1PollKind::WouldBlock))) return;
     m_deferDisplayThisTick = ssotAtTarget;
     const bool advanced = decodeNextFrame(true);
     m_deferDisplayThisTick = false;
+    if (!advanced && (m_v1Read == playback::V1PollKind::Error
+        || m_v1Read == playback::V1PollKind::WouldBlock)) return;
     if (!advanced && syncedUs >= 0)
         rememberUnreachedDecoderSync(syncedUs);
     if (advanced) {
@@ -3683,6 +4101,7 @@ void VideoPlayer::stepForward()
             const int nextIdx = nextEntryAtCut(m_activeEntry, endUs);
             if (nextIdx >= 0 && fromUs < endUs && projected >= endUs) {
                 advanceToEntry(nextIdx, /*snapToEntryStart=*/true);
+                if (m_v1Invalid) return;
                 landOnEntryStart();
                 return;
             }
@@ -3714,11 +4133,13 @@ void VideoPlayer::stepForward()
         const int nextIdx = nextEntryAtCut(m_activeEntry, endUs);
         if (fromUs < endUs && newPos + step > endUs && nextIdx >= 0) {
             advanceToEntry(nextIdx, /*snapToEntryStart=*/true);
+            if (m_v1Invalid) return;
             landOnEntryStart();
             return;
         }
     }
     seekToTimelineUs(newPos, /*precise=*/true);
+    if (m_v1Invalid) return;
     if (m_timelinePositionUs < newPos) {
         m_timelinePositionUs = newPos;
         forceTimelineUiToCurrent();
@@ -3727,6 +4148,7 @@ void VideoPlayer::stepForward()
 
 void VideoPlayer::stepBackward()
 {
+    const V1Lease exclusive(this);
     pause();
     if (m_seekTimer)
         m_seekTimer->stop();
@@ -3770,6 +4192,7 @@ void VideoPlayer::stepBackward()
         }
         if (target == m_timelinePositionUs) return; // at start
         seekToTimelineUs(target, /*precise=*/true);
+        if (m_v1Invalid) return;
         // Symmetric force: ensure m_timelinePositionUs ends at target even
         // if reprojection snapped it forward (e.g., into next overlap).
         if (m_timelinePositionUs > target) {
@@ -3779,6 +4202,7 @@ void VideoPlayer::stepBackward()
     } else {
         const int64_t target = qMax<int64_t>(0, m_currentPositionUs - step);
         seekInternal(target, /*displayFrame=*/true, /*precise=*/true);
+        if (m_v1Invalid) return;
         m_currentPositionUs = target;
         updatePositionUi();
     }
@@ -3808,6 +4232,7 @@ void VideoPlayer::forceTimelineUiToCurrent()
 
 void VideoPlayer::stop()
 {
+    const V1Lease exclusive(this);
     pause();
     // ADAPTIVE-1: 停止は静止画フル品質提示。品質ポリシーを 1.0 にリセットし、
     // 続く sequence-aware seek (performPendingSeek → seekInternal → displayFrame)
@@ -3832,6 +4257,7 @@ void VideoPlayer::stop()
     } else {
         seekInternal(0, true, true);
     }
+    if (m_v1Invalid) return;
     // Discard any deferred scrub/preview seek left armed so it can't repaint
     // over the head frame after this returns (defence against the post-stop
     // repaint loop).
@@ -3855,13 +4281,15 @@ void VideoPlayer::seek(int positionMs)
         return;
 
     resetPerfSession();
+    invalidateV1Retry();
+    m_v1Regular = false;
     m_deadline.invalidate();
     m_pendingSeekMs = qMax(0, positionMs);
     m_pendingSeekPrecise = true;
     if (m_playbackTimer)
         m_playbackTimer->stop();
 
-    if (!m_seekInProgress && m_seekTimer && !m_seekTimer->isActive())
+    if (!m_v1Options.manualTimers && !m_seekInProgress && m_seekTimer && !m_seekTimer->isActive())
         m_seekTimer->start();
 }
 
@@ -3872,12 +4300,14 @@ void VideoPlayer::previewSeek(int positionMs)
         return;
 
     resetPerfSession();
+    invalidateV1Retry();
+    m_v1Regular = false;
     m_deadline.invalidate();
     m_pendingSeekMs = qMax(0, positionMs);
     if (m_playbackTimer)
         m_playbackTimer->stop();
 
-    if (!m_seekInProgress && m_seekTimer && !m_seekTimer->isActive())
+    if (!m_v1Options.manualTimers && !m_seekInProgress && m_seekTimer && !m_seekTimer->isActive())
         m_seekTimer->start();
 }
 
@@ -3890,10 +4320,12 @@ void VideoPlayer::setPlaybackSpeed(double speed)
     const double absSpeed = qBound(0.25, std::abs(speed), 16.0);
     const double newSpeed = speed < 0.0 ? -absSpeed : absSpeed;
     const bool changed = newSpeed != prevSpeed;
-    if (changed && newSpeed < 0.0)
+    if (changed && newSpeed < 0.0) {
+        preserveV1();
         invalidatePlayStart();
+    }
     if (std::abs(prevSpeed - 1.0) >= 1e-6 && std::abs(newSpeed - 1.0) < 1e-6)
-        m_avSync.resetGuard(playback::PlaybackDeadlineScheduler::nowNs());
+        m_avSync.resetGuard(v1Now());
     m_playbackSpeed = newSpeed;
     if (m_stats && std::abs(m_playbackSpeed - 1.0) >= 1e-6) {
         m_stats->invalidateAudio();
@@ -4037,18 +4469,58 @@ void *VideoPlayer::sharedD3D11Device() const noexcept
 #endif
 }
 
-bool VideoPlayer::canUseInteropFastPath(const AVFrame *frame) const
+void VideoPlayer::setScopesVisible(bool visible)
 {
-    // Section C dual-register (Y as R8, UV as RG8 against the same
-    // ID3D11Texture2D) crashed the NVIDIA driver during wglDXRegisterObjectNV.
-    // Three independent reviews (architect/codex/gemini) agreed the WGL spec
-    // does not permit plane-split views; the production-proven path is a
-    // D3D11 NV12->RGBA blit (VideoProcessor or HLSL compute) followed by a
-    // single register. That work is Section D scope. Until then the fast
-    // path is hard-off — the surrounding infra (device open, AVFrame
-    // extraction, cache) stays so Section D can drop in.
-    Q_UNUSED(frame);
-    return false;
+    m_scopesVisible = visible;
+    if (visible && m_rawFrameStale) refreshDisplayedFrame();
+}
+
+bool VideoPlayer::interopEligible(qint64 timelineUs) const
+{
+    if (m_interopRejectedForDecoder || !m_playbackTickInProgress || !m_playing
+        || m_playbackSpeed <= 0 || m_v1Exclusive
+        || m_seekInProgress || m_pendingSeekMs >= 0 || m_decoderSyncing || m_stillImage
+        || !m_useGL || !m_glPreview || !m_glPreview->isVisible() || m_scopesVisible
+        || m_deferDisplayThisTick || m_projectOutputSize.isValid() || m_stillCompare.enabled
+        || m_previewMaxLongSide > 0 || !m_codecCtx || m_hwPixFmt != AV_PIX_FMT_D3D11
+        || !sharedD3D11Device() || m_hdrInfo.primaries == AVCOL_PRI_BT2020
+        || m_hdrInfo.colorspace == AVCOL_SPC_BT2020_NCL || m_hdrInfo.colorspace == AVCOL_SPC_BT2020_CL
+        || !m_glPreview->isInteropAvailable() || !m_glPreview->allowsInteropProcessing()
+        || clipidt::enabledFromEnv() || clipodt::enabledFromEnv()) return false;
+
+    DecodedLayer layer;
+    const auto *timeline = previewTimeline();
+    if (timeline) {
+        if (timeline->projectCameraAt(timelineUs / 1e6).trueProjection) return false;
+        for (const auto &a : timeline->adjustmentLayers())
+            if (timelineUs >= a.timelineStartUs && timelineUs < a.timelineEndUs) return false;
+    }
+    if (sequenceActive()) {
+        const auto active = findActiveEntriesAt(timelineUs);
+        if (m_activeEntry < 0 || m_activeEntry >= m_sequence.size() || active.size() != 1
+            || active.front() != m_activeEntry || timelineDrivenEntry()
+            || nestedSequencePreviewActive(timeline, timelineUs) || hasClipLocalCpuFxAt(timelineUs))
+            return false;
+        const auto &e = m_sequence.at(m_activeEntry);
+        if (e.sourceTrack != 0 || e.speed <= 0 || e.opacity != 1 || e.blendMode != BlendMode::Normal
+            || e.videoScale != 1 || e.videoDx || e.videoDy || e.rotation2DDegrees
+            || !e.colorMeta.isDefault() || e.isVfxFootage
+            || (m_activeEntry < m_speedRamps.size() && !m_speedRamps.at(m_activeEntry).isIdentity()))
+            return false;
+        populateLayerMetadata(timeline, e, m_activeEntry, &layer);
+        if (const auto *clip = clipForPlaybackEntry(timeline, e)) {
+            // Live edits can precede the debounced PlaybackEntry refresh.
+            if (!clip->visible || clip->videoScale != 1 || clip->videoDx || clip->videoDy
+                || clip->rotation2DDegrees || clip->opacity != 1 || clip->blendMode != BlendMode::Normal
+                || clip->isVfxFootage || clip->fitContain || clip->fitCover || !clip->colorMeta.isDefault()
+                || clip->leadIn.type != TransitionType::None || clip->trailOut.type != TransitionType::None
+                || clipanim::hasHslSecondaryKeyframes(*clip)
+                || clipanim::effectiveHslSecondaryAt(*clip, timelineUs / 1e6 - e.timelineStart).isActive())
+                return false;
+        }
+    }
+    const auto c = playbackCanvasConditions(layer);
+    return c.playback && !c.text && !c.hdr && !c.matte && !c.pixelDependent;
 }
 
 void VideoPlayer::displaySeekFrameConformed(const QImage &v1Image,
@@ -4343,6 +4815,7 @@ void VideoPlayer::displayFrame(const QImage &image, bool overlaysAlreadyBaked,
         m_perfTick.decodeDivisor = 1; // No proxy conversion ran in this tick.
     if (m_perfTick.active && (m_perfTick.path == PerfPath::Cache || m_perfTick.path == PerfPath::GPU))
         m_perfTick.size = image.size(); // Before display-only scaling and overlays.
+    m_rawFrameStale = false;
     m_lastSourceFrame = image;
     m_lastSourceFrameHasBakedText = overlaysAlreadyBaked;
     m_lastSourceFrameV1StabBaked = v1StabBaked;
@@ -4958,10 +5431,10 @@ void VideoPlayer::enterRegionPickerMode(std::function<void(QRect)> callback)
         // Map from widget (overlay) coordinates → source-frame pixel
         // coordinates using GLPreview's letterbox rect.
         QRectF lb = m_glPreview ? m_glPreview->letterboxRect() : QRectF();
-        int srcW = (m_codecCtx && m_codecCtx->width > 0)
-                       ? m_codecCtx->width : m_canvasWidth;
-        int srcH = (m_codecCtx && m_codecCtx->height > 0)
-                       ? m_codecCtx->height : m_canvasHeight;
+        int srcW = (m_codecCtx && m_v1Width > 0)
+                       ? m_v1Width : m_canvasWidth;
+        int srcH = (m_codecCtx && m_v1Height > 0)
+                       ? m_v1Height : m_canvasHeight;
 
         QRect mapped = widgetRect;
         if (lb.width() > 1.0 && lb.height() > 1.0) {
@@ -5002,6 +5475,7 @@ void VideoPlayer::enterWbEyedropperMode(std::function<void(QColor)> callback)
 
     m_wbEyedropperCallback = std::move(callback);
     m_wbEyedropperActive = true;
+    if (m_rawFrameStale) refreshDisplayedFrame();
 
     QStackedWidget *stack = qobject_cast<QStackedWidget *>(m_glPreview->parentWidget());
     const QRect overlayGeo = stack ? stack->geometry() : m_glPreview->geometry();
@@ -5067,10 +5541,10 @@ void VideoPlayer::enterMaskEditMode(std::function<void(QRectF)> callback)
             cb(QRectF());
             return;
         }
-        const int srcW = (m_codecCtx && m_codecCtx->width > 0)
-                             ? m_codecCtx->width  : m_canvasWidth;
-        const int srcH = (m_codecCtx && m_codecCtx->height > 0)
-                             ? m_codecCtx->height : m_canvasHeight;
+        const int srcW = (m_codecCtx && m_v1Width > 0)
+                             ? m_v1Width  : m_canvasWidth;
+        const int srcH = (m_codecCtx && m_v1Height > 0)
+                             ? m_v1Height : m_canvasHeight;
         if (srcW <= 0 || srcH <= 0) {
             cb(QRectF());
             return;
@@ -5584,6 +6058,7 @@ void VideoPlayer::commitCurrentTextToolEdit()
 
 void VideoPlayer::resetDecoder()
 {
+    const V1Lease exclusive(this);
     if (m_playbackTimer)
         m_playbackTimer->stop();
     if (m_seekTimer)
@@ -5595,7 +6070,18 @@ void VideoPlayer::resetDecoder()
     // and stays in step via setAudioSequence + the master clock.
 
     m_playing = false;
-    av_frame_free(&m_lookahead);
+    m_v1Regular = false;
+    discardV1();
+    m_v1Key = {};
+    m_v1Invalid = false;
+    m_v1Rate = {30, 1};
+    m_v1TimeBase = {0, 1};
+    m_rawFrameStale = false;
+    m_interopRejectedForDecoder = false;
+    m_v1StreamSar = {0, 1};
+    m_v1Start = AV_NOPTS_VALUE;
+    m_v1Width = m_v1Height = 0;
+    m_v1Current = {};
     m_monotonicEntry = -1;
     m_videoStreamIndex = -1;
     m_hdrInfo = {};
@@ -5642,27 +6128,17 @@ void VideoPlayer::resetDecoder()
     if (m_packet)
         av_packet_free(&m_packet);
     if (m_codecCtx)
-        avcodec_free_context(&m_codecCtx);
+        closeV1Codec(m_codecCtx, m_v1Binding);
     if (m_formatCtx)
         avformat_close_input(&m_formatCtx);
     // Do NOT unref m_hwDeviceCtx here — it's reused across loadFile calls
     // (see hwDeviceReady gate in loadFile). Final release happens in the
     // destructor after clearAllPoolDecoders. Skipping per-clip teardown
     // saves ~22 ms per track switch (avoid av_hwdevice_ctx_create rebuild)
-    // and also keeps the GL interop cache valid — the cache is keyed by
-    // the D3D11 device pointer, so destroying the ctx invalidates every
-    // cached pool texture handle.
+    // and lets GL reuse its owned output across compatible clip changes.
     m_hwPixFmt = AV_PIX_FMT_NONE;
-    // Skip interop cache flush when m_hwDeviceCtx survives the reset
-    // (the common case under Fix G). The cache is keyed on the D3D11
-    // device pointer, which we keep, so retaining it spares ~5-10 ms
-    // of texture re-register on the next paint after a clip switch.
-    // Only flush when the device is going away (HW failure path or
-    // never-opened state).
-    if (m_glPreview && !m_hwDeviceCtx) {
-        m_glPreview->flushInteropCache();
+    if (m_glPreview && !m_hwDeviceCtx)
         m_glPreview->setSharedD3D11Device(nullptr);
-    }
 
     // Drop the cached compositor base. Otherwise the next tick after a
     // clip switch (advanceToEntry → loadFile → resetDecoder → fresh
@@ -5691,10 +6167,12 @@ void VideoPlayer::restartPlaybackDeadline()
 {
     if (!m_playing)
         return;
+    invalidateV1Retry();
+    m_v1Regular = false;
     m_playbackTimer->stop();
     m_lastPresentedMonoNs = -1;
     m_monotonicEntry = -1;
-    m_deadline.reset(playback::PlaybackDeadlineScheduler::nowNs());
+    m_deadline.reset(v1Now());
     scheduleNextFrame();
 }
 
@@ -5713,7 +6191,7 @@ bool VideoPlayer::timelineDrivenEntry() const
 int64_t VideoPlayer::perfNowNs()
 {
     ++m_perfClockReads;
-    return playback::PlaybackDeadlineScheduler::nowNs();
+    return v1Now();
 }
 
 void VideoPlayer::resetPerfSession()
@@ -5735,7 +6213,7 @@ void VideoPlayer::recordPerfPresentation(qint64 timelineUs)
     m_stats->recordPresented(now);
     if (std::abs(m_playbackSpeed - 1.0) < 1e-6 && !m_muted && m_mixer && m_audioSequenceHadEntries) {
         ++m_perfAudioReads;
-        const auto audio = m_mixer->audibleClockSnapshot(now);
+        const auto audio = v1Clock(now);
         if (m_avSync.inStartupGuard(now, audio))
             m_stats->recordInvalidAudio(now, audio.generation);
         else
@@ -5753,7 +6231,7 @@ void VideoPlayer::recordPerfAudioIfInvalid()
 
     const auto now = perfNowNs();
     ++m_perfAudioReads;
-    const auto audio = m_mixer->audibleClockSnapshot(now);
+    const auto audio = v1Clock(now);
     if (!audio.validForSync || !audio.hasAudiblePosition || m_avSync.inStartupGuard(now, audio)
         || m_stats->hasNewAudioGeneration(audio.generation))
         m_stats->recordInvalidAudio(now, audio.generation);
@@ -5818,7 +6296,7 @@ void VideoPlayer::recordPresentation(int64_t timelineUs)
 {
     if (!m_playbackTickInProgress || !sequenceActive())
         return;
-    m_lastPresentedMonoNs = playback::PlaybackDeadlineScheduler::nowNs();
+    m_lastPresentedMonoNs = v1Now();
     m_lastPresentedTimelineUs = timelineUs;
 }
 
@@ -5827,12 +6305,11 @@ void VideoPlayer::scheduleNextFrame(bool walking)
     if (!m_playing || !m_playbackTimer || m_pendingSeekMs >= 0 || m_seekInProgress)
         return;
 
-    using Scheduler = playback::PlaybackDeadlineScheduler;
     const auto sync = [this, walking](double periodNs, bool overrun) -> int64_t {
         if (overrun || walking || !m_mixer || m_lastPresentedMonoNs < 0
             || m_avSync.mode() == playback::AvSyncMode::Off)
             return 0;
-        const auto audio = m_mixer->audibleClockSnapshot(m_lastPresentedMonoNs);
+        const auto audio = v1Clock(m_lastPresentedMonoNs);
         return m_avSync.computeAdjustment(audio, m_lastPresentedMonoNs, m_lastPresentedTimelineUs,
                                           periodNs, overrun, m_playbackSpeed, sequenceActive(),
                                           m_playing, walking, m_skippedThisTick);
@@ -5841,7 +6318,7 @@ void VideoPlayer::scheduleNextFrame(bool walking)
     if (m_playbackSpeed > 0 && (walking || timelineDrivenEntry()
                                 || isTimelinePositionInGap(m_timelinePositionUs))) {
         // timelineStepUs already includes the transport multiplier.
-        delay = m_deadline.advanceFixed(Scheduler::nowNs(), 1.0, sync);
+        delay = m_deadline.advanceFixed(v1Now(), 1.0, sync);
     } else {
         double clipSpeed = 1.0;
         const speedramp::SpeedRamp *ramp = nullptr;
@@ -5860,17 +6337,20 @@ void VideoPlayer::scheduleNextFrame(bool walking)
         const int64_t rampSourceUs = m_lastDecodedFramePtsUs >= 0
             ? m_lastDecodedFramePtsUs : m_currentPositionUs;
         double tickNs = 0.0;
-        if (ramp && m_formatCtx && m_videoStreamIndex >= 0
-            && m_videoStreamIndex < static_cast<int>(m_formatCtx->nb_streams)) {
-            tickNs = av_q2d(m_formatCtx->streams[m_videoStreamIndex]->time_base) * 1e9;
-        }
-        delay = m_deadline.advanceSource(Scheduler::nowNs(), m_playbackSpeed, clipSpeed,
+        if (ramp && m_formatCtx && m_videoStreamIndex >= 0)
+            tickNs = av_q2d(m_v1TimeBase) * 1e9;
+        delay = m_deadline.advanceSource(v1Now(), m_playbackSpeed, clipSpeed,
                                          rampSourceUs, clipInUs, ramp, m_ptsPeriodNs,
                                          m_lastRawFrameDurationNs, tickNs, sync);
     }
     if (delay >= 0) {
         m_timerToken = m_deadline.token();
-        m_playbackTimer->start(delay);
+        m_v1Regular = true;
+        auto event = v1Event(V1TestPoint::ScheduleRegular);
+        event.timerToken = m_timerToken;
+        event.delayMs = delay;
+        if (!m_v1Options.manualTimers) m_playbackTimer->start(delay);
+        observeV1(event);
     }
 }
 
@@ -5940,7 +6420,7 @@ void VideoPlayer::performPendingSeek()
     m_lastTickRenderMs = 0.0;
 
     if (m_pendingSeekMs >= 0) {
-        if (m_seekTimer)
+        if (m_seekTimer && !m_v1Options.manualTimers)
             m_seekTimer->start();
         return;
     }
@@ -6023,6 +6503,7 @@ void VideoPlayer::updatePositionUi(double previousPeriodNs, double incomingPtsDe
 bool VideoPlayer::seekInternal(int64_t positionUs, bool displayFrame, bool precise,
                                bool decodeWithoutDisplay, SeekDisplayMode mode)
 {
+    const V1Lease exclusive(this);
     // Sequence reconciliation also seeks the decoder. The old preroll
     // is already cancelled and the replacement start still needs this seek.
     if (!m_retryPlayStart)
@@ -6034,16 +6515,35 @@ bool VideoPlayer::seekInternal(int64_t positionUs, bool displayFrame, bool preci
     if (!m_formatCtx || !m_codecCtx || m_videoStreamIndex < 0)
         return false;
 
-    AVStream *stream = m_formatCtx->streams[m_videoStreamIndex];
+    const bool recovering = m_v1Invalid;
+    bool completed = false;
+    const int64_t originalUs = m_currentPositionUs;
+    const auto previousMeta = m_v1Current;
+    playback::V1Frame previous;
+    if (m_v1Enabled && (displayFrame || decodeWithoutDisplay) && m_frame && m_frame->data[0]) {
+        previous.frame.reset(av_frame_alloc());
+        if (!previous.frame) return false;
+    }
+    const auto rollback = qScopeGuard([&] {
+        m_v1Pump.download = true;
+        if (recovering && !completed) {
+            discardV1();
+            m_v1Invalid = true;
+        }
+        if (!m_v1Invalid && (completed || m_v1Read != playback::V1PollKind::Error)) return;
+        m_currentPositionUs = originalUs;
+        m_v1Current = previousMeta;
+        if (previous.frame && previous.frame->data[0]) {
+            av_frame_unref(m_frame);
+            av_frame_move_ref(m_frame, previous.frame.get());
+            m_v1Width = m_frame->width;
+            m_v1Height = m_frame->height;
+        }
+    });
     const int64_t targetUs = qMax<int64_t>(0, (m_durationUs > 0) ? qMin(positionUs, m_durationUs) : positionUs);
-    const int64_t targetTimestamp = streamTimestampForPosition(targetUs);
-
-    if (av_seek_frame(m_formatCtx, m_videoStreamIndex, targetTimestamp, AVSEEK_FLAG_BACKWARD) < 0)
-        return false;
-
-    av_frame_free(&m_lookahead);
+    if (!seekV1(streamTimestampForPosition(targetUs), false)) return false;
+    if (previous.frame) av_frame_move_ref(previous.frame.get(), m_frame);
     m_monotonicEntry = -1;
-    avcodec_flush_buffers(m_codecCtx);
     m_currentPositionUs = targetUs;
     m_lastFrameTimestamp = AV_NOPTS_VALUE;
     m_lastDecodedFramePtsUs = AV_NOPTS_VALUE;
@@ -6052,6 +6552,7 @@ bool VideoPlayer::seekInternal(int64_t positionUs, bool displayFrame, bool preci
     m_deliveredPtsUs = -1; // US-2400: flushed, nothing delivered yet
 
     if (!displayFrame && !decodeWithoutDisplay) {
+        completed = true;
         updatePositionUi();
         return true;
     }
@@ -6067,14 +6568,14 @@ bool VideoPlayer::seekInternal(int64_t positionUs, bool displayFrame, bool preci
     // Wave 25 (B2): seeking directly to EOF (e.g. an untrimmed ramp > 1 clip
     // clamped at clipOut == duration) may yield no frame at targetUs; step back
     // one frame to decode and hold the true tail frame instead of a stale frame.
+    if (m_v1Read == playback::V1PollKind::Error) return false;
     if ((!foundFrame || !m_frame || !m_frame->data[0])
         && targetUs > 0 && m_durationUs > 0) {
         const int64_t stepBackUs = qMax<int64_t>(1, m_frameDurationUs > 0 ? m_frameDurationUs : 33333);
         if (targetUs >= m_durationUs - stepBackUs) {
             const int64_t tailUs = qMax<int64_t>(0, m_durationUs - stepBackUs);
             const int64_t tailTs = streamTimestampForPosition(tailUs);
-            if (av_seek_frame(m_formatCtx, m_videoStreamIndex, tailTs, AVSEEK_FLAG_BACKWARD) >= 0) {
-                avcodec_flush_buffers(m_codecCtx);
+            if (seekV1(tailTs, true)) {
                 m_lastFrameTimestamp = AV_NOPTS_VALUE;
                 m_lastDecodedFramePtsUs = AV_NOPTS_VALUE;
                 m_ptsPeriodNs = 0;
@@ -6089,6 +6590,7 @@ bool VideoPlayer::seekInternal(int64_t positionUs, bool displayFrame, bool preci
             }
         }
     }
+    if (m_v1Invalid || m_v1Read == playback::V1PollKind::Error) return false;
     undotrace::log("seek:afterDecodeLoop");
 
     if (foundFrame && m_frame) {
@@ -6117,6 +6619,7 @@ bool VideoPlayer::seekInternal(int64_t positionUs, bool displayFrame, bool preci
             // (CHANGE 3): KeepDecoder and plain display seeks also update the
             // raw V1 cache so paused clip-local CPU FX redraws
             // (refreshPreviewClipCpuComposite) never compose a stale frame.
+            m_rawFrameStale = false;
             m_lastV1RawFrame = image;
             m_lastSourceFrame = image;
             m_lastSourceFrameHasBakedText = false;
@@ -6143,16 +6646,19 @@ bool VideoPlayer::seekInternal(int64_t positionUs, bool displayFrame, bool preci
                     sequenceActive() ? m_timelinePositionUs : targetUs, mode, DisplayPurpose::Seek);
         }
         m_currentPositionUs = targetUs;
+        completed = true;
         updatePositionUi();
         return true;
     }
 
-    updatePositionUi();
+    if (!recovering && m_v1Read != playback::V1PollKind::Error) updatePositionUi();
     return false;
 }
 
-int64_t VideoPlayer::syncDecoderToPlayheadIfBehind(bool consumerDecodeFollows)
+int64_t VideoPlayer::syncDecoderToPlayheadIfBehind(bool consumerDecodeFollows, bool streaming)
 {
+    // A reported fatal result stays on this cursor until an explicit seek.
+    if (m_v1Invalid || m_v1Reported) return -1;
     // (c1) Forward media entry where the decoder may lag behind the playhead
     // (SSOT intervals and Wave 39 A3 plain non-precise previewSeek).
     if (!sequenceActive() || m_activeEntry < 0 || m_activeEntry >= m_sequence.size()
@@ -6196,6 +6702,9 @@ int64_t VideoPlayer::syncDecoderToPlayheadIfBehind(bool consumerDecodeFollows)
         return -1;
     }
 
+    const bool wake = !streaming && m_v1Ticket;
+    const auto resume = qScopeGuard([&] { if (wake && !m_v1Exclusive) armV1Retry(); });
+    const QScopedValueRollback<bool> exclusive(m_v1Exclusive, !streaming || m_v1Exclusive);
     const QScopedValueRollback<bool> syncing(m_decoderSyncing, true);
     const QScopedValueRollback<bool> quiet(m_suppressUiUpdates, true);
     const int64_t playheadUs = m_timelinePositionUs;
@@ -6203,40 +6712,83 @@ int64_t VideoPlayer::syncDecoderToPlayheadIfBehind(bool consumerDecodeFollows)
     // within the frame limit; otherwise seek again.
     const bool decodeOn = m_deliveredPtsUs >= 0 && m_deliveredPtsUs < targetUs
         && targetUs - m_deliveredPtsUs <= kDecoderSyncMaxFrames * frameUs;
+    if (decodeOn && !streaming) preserveV1();
     bool reached = false;
     bool decoded = false;
-    const bool started = decodeOn || seekInternal(targetUs, /*displayFrame=*/false, /*precise=*/true);
+    const bool continuing = streaming && m_v1Acquire.syncTarget == targetUs;
+    const bool started = continuing || decodeOn || seekInternal(targetUs, false, true);
     if (started) {
-        ++m_decoderSyncs;
+        if (!continuing) ++m_decoderSyncs;
         if (nextFrameWouldBeRejected) {
             m_lastWindowSyncPlayheadUs = playheadUs;
             m_lastWindowSyncEntry = m_activeEntry;
         }
-        for (int n = 0; n < kDecoderSyncMaxFrames && decodeNextFrame(false); ++n) {
-            decoded = true;
-            if (m_deliveredPtsUs >= targetUs) {
-                reached = true;
-                break;
+        // For clips slower than 0.75x stop before the target if the
+        // following consumer frame would fall outside the reprojection window.
+        const auto atTarget = [&](int64_t source) {
+            return source >= targetUs || (consumerDecodeFollows && source + frameUs >= targetUs
+                && fileLocalToTimelineUs(m_activeEntry, source + 2 * frameUs)
+                    > playheadUs + 2 * frameUs);
+        };
+        if (m_v1Enabled) {
+            // Intermediate frames affect VFR cadence but cannot change the
+            // committed frame, position or geometry on starvation or error.
+            auto& progress = m_v1Acquire;
+            progress.syncTarget = targetUs;
+            playback::V1PollResult last;
+            std::optional<V1Timing> beforeLast;
+            while (progress.syncFrames < kDecoderSyncMaxFrames) {
+                auto item = pollV1(false);
+                if (!streaming && item.kind == playback::V1PollKind::EndOfStream)
+                    break;
+                if (item.kind != playback::V1PollKind::Frame) {
+                    if (!streaming) progress = {};
+                    return targetUs;
+                }
+                ++progress.syncFrames;
+                double deltaNs;
+                const auto timing = nextV1Timing(item.frame.frame.get(),
+                    progress.timing.value_or(V1Timing{m_currentPositionUs, m_lastFrameTimestamp,
+                                                      m_ptsPeriodNs}), deltaNs);
+                reached = atTarget(timing.sourceUs);
+                if (!streaming) {
+                    // EOF can follow any frame. Keep its predecessor's timing
+                    // because presentDecodedFrame computes the final step.
+                    beforeLast = progress.timing;
+                    last = std::move(item);
+                }
+                progress.timing = timing;
+                if (reached) break;
             }
-            // Only when a consumer decode follows (tick/step), for a clip slower
-            // than 0.75x: when the next frame (the first at or past the
-            // target) and the consumer's frame after it would project more than 2
-            // frames past the playhead, which updatePositionUi rejects, stop at this
-            // last frame before the target.
-            if (consumerDecodeFollows && m_deliveredPtsUs + frameUs >= targetUs
-                && fileLocalToTimelineUs(m_activeEntry, m_deliveredPtsUs + 2 * frameUs)
-                    > playheadUs + 2 * frameUs) {
-                reached = true;
-                break;
+            if (streaming) {
+                progress.synced = true;
+            } else {
+                if (last.frame.frame) {
+                    progress.timing = beforeLast;
+                    m_v1Current = {last.frame.width, last.frame.height, last.frame.sentinel, last.epoch};
+                    av_frame_unref(m_frame);
+                    av_frame_move_ref(m_frame, last.frame.frame.get());
+                    decoded = presentDecodedFrame(m_frame, false);
+                }
+                progress = {};
+            }
+        } else {
+            for (int n = 0; n < kDecoderSyncMaxFrames && decodeNextFrame(false); ++n) {
+                decoded = true;
+                reached = atTarget(m_deliveredPtsUs);
+                if (reached) break;
             }
         }
     }
+    if (m_v1Invalid || m_v1Read == playback::V1PollKind::Error
+        || m_v1Read == playback::V1PollKind::WouldBlock) return targetUs;
     // The frame cache a KeepDecoder seek fills (seekInternal's decodeWithoutDisplay
     // branch), which the clip-local CPU preview composes from.
     if (decoded && m_frame) {
         if (AVFrame *displayable = ensureSwFrame(m_frame)) {
             const QImage image = frameToImage(displayable);
             if (!image.isNull()) {
+                m_rawFrameStale = false;
                 m_lastV1RawFrame = image;
                 m_lastSourceFrame = image;
                 m_lastSourceFrameHasBakedText = false;
@@ -6245,13 +6797,14 @@ int64_t VideoPlayer::syncDecoderToPlayheadIfBehind(bool consumerDecodeFollows)
         }
     }
     m_timelinePositionUs = playheadUs;
-    if (!reached)
+    if (!reached && !(streaming && m_v1Enabled))
         rememberUnreachedDecoderSync(targetUs);
     return targetUs;
 }
 
 void VideoPlayer::rememberUnreachedDecoderSync(int64_t targetUs)
 {
+    observeV1(v1Event(V1TestPoint::SyncUnreached));
     m_unreachedSyncUs = targetUs;
     m_unreachedSyncEntry = m_activeEntry;
     m_unreachedSyncFile = m_loadedFilePath;
@@ -6259,10 +6812,13 @@ void VideoPlayer::rememberUnreachedDecoderSync(int64_t targetUs)
 
 bool VideoPlayer::decodeCatchupFrame(bool *decoderEof)
 {
-    using Scheduler = playback::PlaybackDeadlineScheduler;
-    const auto start = Scheduler::nowNs();
-    const auto audio = m_mixer->audibleClockSnapshot(start);
-    if (!decodeNextFrame(false, decoderEof, m_frame))
+    if (!m_v1Acquire.audio) {
+        m_v1Acquire.start = v1Now();
+        m_v1Acquire.audio = v1Clock(m_v1Acquire.start);
+    }
+    const auto start = m_v1Acquire.start;
+    const auto audio = *m_v1Acquire.audio;
+    if (!decodeNextFrame(false, decoderEof, m_frame, true))
         return false;
 
     // Hold the candidate until a real successor is known. A failed probe
@@ -6280,7 +6836,7 @@ bool VideoPlayer::decodeCatchupFrame(bool *decoderEof)
         return active.size() == 1 && active.front() == m_activeEntry
             && !nestedSequencePreviewActive(previewTimeline(), us);
     };
-    while (m_skippedThisTick < 2) {
+    while (m_skippedThisTick < 2 && (!m_v1Enabled || m_v1Options.capacity > 1)) {
         const int64_t pts = sourcePts(m_frame);
         if (pts <= m_lastDecodedFramePtsUs || pts >= clipOutUs
             || (m_durationUs > 0 && pts >= m_durationUs))
@@ -6290,12 +6846,12 @@ bool VideoPlayer::decodeCatchupFrame(bool *decoderEof)
         const playback::CatchupCandidate frame{m_timelinePositionUs, candidate, endUs,
             m_deadline.sourcePeriodNs() / speed};
         if (!m_avSync.shouldSkipNextFrame(audio, start, frame, m_skippedThisTick,
-                Scheduler::nowNs() - start, m_playbackSpeed, sequenceActive(), m_playing, false)
+                v1Now() - start, m_playbackSpeed, sequenceActive(), m_playing, false)
             || !plainAt(candidate))
             break;
 
         AVFrame *nextFrame = av_frame_alloc();
-        if (!nextFrame || !decodeNextFrame(false, nullptr, nextFrame)) {
+        if (!nextFrame || !decodeNextFrame(false, nullptr, nextFrame, true)) {
             av_frame_free(&nextFrame);
             break;
         }
@@ -6314,6 +6870,7 @@ bool VideoPlayer::decodeCatchupFrame(bool *decoderEof)
         ++m_skippedThisTick;
         av_frame_unref(m_frame);
         av_frame_move_ref(m_frame, m_lookahead);
+        m_v1Current = m_v1Ahead;
         av_frame_free(&m_lookahead);
     }
     if (m_skippedThisTick)
@@ -6321,13 +6878,22 @@ bool VideoPlayer::decodeCatchupFrame(bool *decoderEof)
     return presentDecodedFrame(m_frame, true);
 }
 
-bool VideoPlayer::decodeNextFrame(bool displayFrame, bool *decoderEof, AVFrame *raw)
+bool VideoPlayer::decodeNextFrame(bool displayFrame, bool *decoderEof, AVFrame *raw, bool streaming)
 {
     if (decoderEof)
         *decoderEof = false;
     if (!m_formatCtx || !m_codecCtx || !m_packet || !m_frame)
         return false;
 
+    if (m_v1Enabled) {
+        if (streaming || (m_v1Exclusive && !m_v1Epoch)) return readV1(displayFrame, decoderEof, raw);
+        const bool wake = m_v1Ticket != 0;
+        const auto resume = qScopeGuard([&] { if (wake) armV1Retry(); });
+        const V1Lease exclusive(this);
+        preserveV1();
+        return readV1(displayFrame, decoderEof, raw);
+    }
+    if (raw == nullptr || raw == m_frame) m_v1Eof = false;
     // Raw reads defer all position/cadence changes until catch-up commits.
     AVFrame *target = raw ? raw : m_frame;
     const bool probing = target != m_frame;
@@ -6339,6 +6905,7 @@ bool VideoPlayer::decodeNextFrame(bool displayFrame, bool *decoderEof, AVFrame *
             av_frame_free(&m_lookahead);
             receiveResult = 0;
         } else {
+            observeV1(v1Event(V1TestPoint::BeforeReceive));
             receiveResult = avcodec_receive_frame(m_codecCtx, target);
         }
         if (receiveResult == 0)
@@ -6354,12 +6921,16 @@ bool VideoPlayer::decodeNextFrame(bool displayFrame, bool *decoderEof, AVFrame *
     if (probing && receiveResult != AVERROR(EAGAIN))
         return false;
     int readResult;
-    while ((readResult = av_read_frame(m_formatCtx, m_packet)) >= 0) {
+    for (;;) {
+        observeV1(v1Event(V1TestPoint::BeforeRead));
+        readResult = av_read_frame(m_formatCtx, m_packet);
+        if (readResult < 0) break;
         if (m_packet->stream_index != m_videoStreamIndex) {
             av_packet_unref(m_packet);
             continue;
         }
 
+        observeV1(v1Event(V1TestPoint::BeforeSend));
         const int sendResult = avcodec_send_packet(m_codecCtx, m_packet);
         av_packet_unref(m_packet);
         if (sendResult < 0) {
@@ -6376,19 +6947,21 @@ bool VideoPlayer::decodeNextFrame(bool displayFrame, bool *decoderEof, AVFrame *
     if (probing && readResult != AVERROR_EOF)
         return false;
 
+    observeV1(v1Event(V1TestPoint::BeforeSend));
     const int drainResult = avcodec_send_packet(m_codecCtx, nullptr);
     if (drainResult >= 0 && receiveFrame())
         return true;
 
     if (decoderEof)
-        *decoderEof = readResult == AVERROR_EOF
+        m_v1Eof = *decoderEof = readResult == AVERROR_EOF
             && (drainResult == AVERROR_EOF || (drainResult >= 0 && receiveResult == AVERROR_EOF));
     return false;
 }
 
-bool VideoPlayer::presentDecodedFrame(AVFrame *frame, bool displayFrameRequested)
+VideoPlayer::V1Timing VideoPlayer::nextV1Timing(const AVFrame* frame, V1Timing previous,
+                                                 double& incomingPtsDeltaNs) const
 {
-    int64_t positionUs = m_currentPositionUs;
+    int64_t positionUs = previous.sourceUs;
     const int64_t bestEffortTimestamp =
         (frame->best_effort_timestamp != AV_NOPTS_VALUE) ? frame->best_effort_timestamp : frame->pts;
 
@@ -6403,23 +6976,50 @@ bool VideoPlayer::presentDecodedFrame(AVFrame *frame, bool displayFrameRequested
         positionUs = qMin(positionUs, m_durationUs);
     // Estimate VFR cadence without looking ahead or decoding extra frames.
     // Flushes clear the prior timestamp so a seek is never a frame interval.
-    const AVRational timeBase = m_formatCtx->streams[m_videoStreamIndex]->time_base;
+    const AVRational timeBase = m_v1TimeBase;
     const double tickNs = av_q2d(timeBase) * 1e9;
 #if LIBAVUTIL_VERSION_MAJOR >= 58
     const int64_t duration = frame->duration;
 #else
     const int64_t duration = frame->pkt_duration;
 #endif
-    const double incomingPtsDeltaNs = m_lastFrameTimestamp != AV_NOPTS_VALUE
-        && bestEffortTimestamp > m_lastFrameTimestamp
-        ? (static_cast<double>(bestEffortTimestamp) - m_lastFrameTimestamp) * tickNs : 0;
-    // The reprojection spans the previous frame's hold. The new frame's
-    // duration sets the next deadline.
-    const double previousPeriodNs = m_ptsPeriodNs;
-    m_lastFrameTimestamp = bestEffortTimestamp;
+    incomingPtsDeltaNs = previous.timestamp != AV_NOPTS_VALUE
+        && bestEffortTimestamp > previous.timestamp
+        ? (static_cast<double>(bestEffortTimestamp) - previous.timestamp) * tickNs : 0;
     const double durationNs = duration > 0 ? duration * tickNs : 0;
-    m_ptsPeriodNs = m_deadline.presentationPeriodNs(incomingPtsDeltaNs, durationNs, tickNs,
-                                                   previousPeriodNs);
+    return {positionUs, bestEffortTimestamp,
+            m_deadline.presentationPeriodNs(incomingPtsDeltaNs, durationNs, tickNs, previous.periodNs),
+            durationNs};
+}
+
+bool VideoPlayer::presentDecodedFrame(AVFrame *frame, bool displayFrameRequested)
+{
+    if (m_v1Enabled) {
+        const auto sar = m_v1StreamSar.num > 0 && m_v1StreamSar.den > 0
+            ? m_v1StreamSar : frame->sample_aspect_ratio;
+        if (frame->width != m_v1Width || frame->height != m_v1Height
+            || (sar.num > 0 && sar.den > 0)) {
+            const double ratio = sar.num > 0 && sar.den > 0 ? av_q2d(sar) : 1.0;
+            m_displayAspectRatio = double(frame->width) * ratio / frame->height;
+        }
+        m_v1Width = frame->width;
+        m_v1Height = frame->height;
+    } else {
+        m_v1Width = m_codecCtx->width;
+        m_v1Height = m_codecCtx->height;
+    }
+    // Apply private decode-on timing only when the consumer frame commits.
+    const auto previous = m_v1Acquire.timing.value_or(
+        V1Timing{m_currentPositionUs, m_lastFrameTimestamp, m_ptsPeriodNs});
+    m_v1Acquire.timing.reset();
+    double incomingPtsDeltaNs;
+    const auto timing = nextV1Timing(frame, previous, incomingPtsDeltaNs);
+    const auto positionUs = timing.sourceUs;
+    const auto previousPeriodNs = previous.periodNs;
+    const auto bestEffortTimestamp = timing.timestamp;
+    m_lastFrameTimestamp = timing.timestamp;
+    m_ptsPeriodNs = timing.periodNs;
+    const double durationNs = timing.durationNs;
     m_lastRawFrameDurationNs = m_deadline.validatedFrameDurationNs(durationNs);
     m_lastDecodedFramePtsUs = bestEffortTimestamp != AV_NOPTS_VALUE ? positionUs : AV_NOPTS_VALUE;
     m_currentPositionUs = positionUs;
@@ -6432,37 +7032,53 @@ bool VideoPlayer::presentDecodedFrame(AVFrame *frame, bool displayFrameRequested
         m_unreachedSyncUs = -1;
 
     if (displayFrameRequested) {
-        // Phase 1e fast path — when the narrow set of preconditions holds
-        // we hand the FFmpeg D3D11 texture to GLPreview without an
-        // av_hwframe_transfer_data + sws_scale round-trip. m_lastSourceFrame
-        // is intentionally NOT updated here; pause/resize during fast path
-        // shows whatever was last cached by the legacy path. Acceptable for
-        // V1-only narrow conditions; revisit if user reports staleness.
-        if (!m_stillCompare.enabled
-            && canUseInteropFastPath(frame)
-            && !m_projectOutputSize.isValid()) {
-            D3D11FrameRef ref;
-            if (extractD3D11FrameRef(frame, &ref)) {
-                static bool loggedFastPathEngage = false;
-                if (!loggedFastPathEngage) {
-                    qInfo() << "[interop] fast path engaged for V1 (texture="
-                            << ref.texture << "subres=" << ref.subresource
-                            << ref.width << "x" << ref.height << ")";
-                    loggedFastPathEngage = true;
-                }
-                const auto pts = fileLocalToTimelineUs(m_activeEntry, positionUs);
+        const auto presented = [&] {
+            auto event = v1Event(V1TestPoint::Present);
+            event.sentinel = m_v1Current.sentinel;
+            event.epoch = m_v1Current.epoch;
+            event.width = m_v1Width;
+            event.height = m_v1Height;
+            observeV1(event);
+            updatePositionUi(previousPeriodNs, incomingPtsDeltaNs);
+        };
+        const qint64 pts = sequenceActive() && m_activeEntry >= 0 && m_activeEntry < m_sequence.size()
+            ? fileLocalToTimelineUs(m_activeEntry, positionUs) : positionUs;
+        playback::Nv12Input input;
+        const bool tryInterop = frame == m_frame && frame->format == AV_PIX_FMT_D3D11
+            && interopEligible(pts);
+        if (tryInterop && !extractD3D11FrameRef(frame, input)) {
+            m_interopRejectedForDecoder = true;
+        } else if (tryInterop) {
+            const auto sar = m_v1StreamSar.num > 0 && m_v1StreamSar.den > 0
+                ? m_v1StreamSar : frame->sample_aspect_ratio;
+            const double aspect = double(input.width) / qMax(1, input.height)
+                * (sar.num > 0 && sar.den > 0 ? av_q2d(sar) : 1.0);
+            changePerfStage(PerfStage::Compose);
+            if (m_glPreview->displayD3D11Frame(input, aspect, pts)) {
+                m_displayAspectRatio = aspect;
+                m_gpuCursor = m_v1Key;
+                m_gpuSourceUs = positionUs;
+                m_gpuTimestamp = frame->best_effort_timestamp;
+                m_rawFrameStale = true;
+                m_lastV1RawFrame = m_lastSourceFrame = m_currentFrameImage = {};
+                m_lastSourceFrameHasBakedText = m_lastSourceFrameV1StabBaked = false;
+                m_lastFrameOdtApplied = m_frameGeometryValid = false;
                 if (m_perfTick.active) {
-                    changePerfStage(PerfStage::Compose);
+                    m_perfTick.path = PerfPath::Direct;
                     m_perfTick.decodeDivisor = 1;
-                    m_perfTick.size = QSize(ref.width, ref.height);
+                    m_perfTick.size = QSize(input.width, input.height);
                 }
-                m_glPreview->displayD3D11Frame(ref.texture, ref.subresource,
-                                               ref.width, ref.height, m_perfTick.active ? pts : -1);
                 recordPresentation(pts);
                 changePerfStage(PerfStage::Other);
-                updatePositionUi(previousPeriodNs, incomingPtsDeltaNs);
+                presented();
                 return true;
             }
+            // Only recheck on failure. Invalid depends solely on the input,
+            // while setup, blit and registration failures must remain retryable.
+            using Blitter = playback::D3D11Nv12Blitter;
+            if (Blitter{}.inspect(input) == Blitter::Match::Invalid)
+                m_interopRejectedForDecoder = true;
+            changePerfStage(PerfStage::Decode);
         }
         AVFrame *displayable = ensureSwFrame(frame);
         if (!displayable)
@@ -6479,19 +7095,16 @@ bool VideoPlayer::presentDecodedFrame(AVFrame *frame, bool displayFrameRequested
         const auto sar = frame->sample_aspect_ratio;
         m_frameGeometryValid = (!sar.num || sar.num == sar.den)
             && !frame->crop_left && !frame->crop_right && !frame->crop_top && !frame->crop_bottom
-            && frame->width == m_codecCtx->width && frame->height == m_codecCtx->height;
+            && frame->width == (m_v1Enabled ? m_v1Current.width : m_v1Width)
+            && frame->height == (m_v1Enabled ? m_v1Current.height : m_v1Height);
+        m_rawFrameStale = false;
         m_lastV1RawFrame = image;
         m_lastSourceFrame = image;
         m_lastSourceFrameHasBakedText = false;
         m_lastSourceFrameV1StabBaked = false; // US-2203: a raw V1 frame
         if (!m_deferDisplayThisTick) {
             changePerfStage(PerfStage::Compose);
-            const qint64 displayTimelineUs =
-                sequenceActive()
-                && m_activeEntry >= 0
-                && m_activeEntry < m_sequence.size()
-                    ? fileLocalToTimelineUs(m_activeEntry, m_currentPositionUs)
-                    : m_currentPositionUs;
+            const qint64 displayTimelineUs = pts;
             QImage displayImage = image;
             if (sequenceActive()
                 && m_activeEntry >= 0
@@ -6511,7 +7124,7 @@ bool VideoPlayer::presentDecodedFrame(AVFrame *frame, bool displayFrameRequested
             displaySeekFrameConformed(displayImage, displayTimelineUs, SeekDisplayMode::Default,
                                       DisplayPurpose::Playback);
         }
-        updatePositionUi(previousPeriodNs, incomingPtsDeltaNs);
+        presented();
     }
 
     return true;
@@ -6540,10 +7153,12 @@ AVFrame *VideoPlayer::ensureSwFrame(AVFrame *frame)
         return nullptr;
 
     av_frame_unref(m_swFrame);
+    observeV1(v1Event(V1TestPoint::BeforeTransfer));
     if (av_hwframe_transfer_data(m_swFrame, frame, 0) < 0) {
         qWarning() << "av_hwframe_transfer_data failed";
         return nullptr;
     }
+    if (av_frame_copy_props(m_swFrame, frame) < 0) return nullptr;
     m_swFrame->pts = frame->pts;
     m_swFrame->best_effort_timestamp = frame->best_effort_timestamp;
     return m_swFrame;
@@ -6569,7 +7184,8 @@ QImage VideoPlayer::frameToImage(const AVFrame *frame)
     const int dstH = qMax(2, frame->height / proxy);
 
     const QImage image = m_swsBuffer.scaleFrameToQImagePadded(
-        m_swsCtx, frame, QSize(dstW, dstH), dstPixFmt);
+        m_swsCtx, frame, QSize(dstW, dstH), dstPixFmt,
+        !hdr && m_hwPixFmt == AV_PIX_FMT_D3D11 && (frame == m_swFrame || m_v1Enabled));
     if (image.isNull()) {
         qWarning() << "frameToImage: padded sws_scale failed";
         return {};
@@ -6581,17 +7197,7 @@ QImage VideoPlayer::frameToImage(const AVFrame *frame)
 
 AVRational VideoPlayer::streamFrameRate() const
 {
-    if (!m_formatCtx || m_videoStreamIndex < 0
-        || m_videoStreamIndex >= static_cast<int>(m_formatCtx->nb_streams)) {
-        return AVRational{30, 1};
-    }
-    const AVStream *stream = m_formatCtx->streams[m_videoStreamIndex];
-    AVRational rate = stream->avg_frame_rate;
-    if (rate.num <= 0 || rate.den <= 0)
-        rate = stream->r_frame_rate;
-    if (rate.num <= 0 || rate.den <= 0)
-        rate = AVRational{30, 1};
-    return rate;
+    return m_v1Rate;
 }
 
 void VideoPlayer::updateStreamFrameRate()
@@ -6606,10 +7212,9 @@ int64_t VideoPlayer::streamTimestampForPosition(int64_t positionUs) const
     if (!m_formatCtx || m_videoStreamIndex < 0)
         return positionUs;
 
-    AVStream *stream = m_formatCtx->streams[m_videoStreamIndex];
-    int64_t timestamp = av_rescale_q(positionUs, AV_TIME_BASE_Q, stream->time_base);
-    if (stream->start_time != AV_NOPTS_VALUE)
-        timestamp += stream->start_time;
+    int64_t timestamp = av_rescale_q(positionUs, AV_TIME_BASE_Q, m_v1TimeBase);
+    if (m_v1Start != AV_NOPTS_VALUE)
+        timestamp += m_v1Start;
     return timestamp;
 }
 
@@ -6618,10 +7223,9 @@ int64_t VideoPlayer::positionFromStreamTimestamp(int64_t timestamp) const
     if (!m_formatCtx || m_videoStreamIndex < 0)
         return timestamp;
 
-    AVStream *stream = m_formatCtx->streams[m_videoStreamIndex];
-    if (stream->start_time != AV_NOPTS_VALUE)
-        timestamp -= stream->start_time;
-    return av_rescale_q(timestamp, stream->time_base, AV_TIME_BASE_Q);
+    if (m_v1Start != AV_NOPTS_VALUE)
+        timestamp -= m_v1Start;
+    return av_rescale_q(timestamp, m_v1TimeBase, AV_TIME_BASE_Q);
 }
 
 int VideoPlayer::sliderPositionForUs(int64_t positionUs) const
@@ -6632,7 +7236,8 @@ int VideoPlayer::sliderPositionForUs(int64_t positionUs) const
 
 double VideoPlayer::streamDisplayAspectRatio() const
 {
-    if (!m_formatCtx || !m_codecCtx || m_videoStreamIndex < 0 || m_codecCtx->height <= 0)
+    if (m_v1Epoch) return m_displayAspectRatio;
+    if (!m_formatCtx || !m_codecCtx || m_videoStreamIndex < 0 || m_v1Height <= 0)
         return 0.0;
 
     AVStream *stream = m_formatCtx->streams[m_videoStreamIndex];
@@ -6642,7 +7247,7 @@ double VideoPlayer::streamDisplayAspectRatio() const
     if (sampleAspect.num <= 0 || sampleAspect.den <= 0)
         sampleAspect = m_codecCtx->sample_aspect_ratio;
 
-    double aspectRatio = static_cast<double>(m_codecCtx->width) / m_codecCtx->height;
+    double aspectRatio = static_cast<double>(m_v1Width) / m_v1Height;
     if (sampleAspect.num > 0 && sampleAspect.den > 0)
         aspectRatio *= av_q2d(sampleAspect);
 
@@ -6687,8 +7292,11 @@ bool VideoPlayer::refreshPreviewClipCpuComposite(bool settingsChanged)
     int cpuTarget = -1;
     const bool cpuStack = activePreviewClipCpuStack(m_timelinePositionUs, &cpuTarget);
     // US-2400: compose the playhead's frame, not the one a seek left behind.
-    if (cpuStack)
-        syncDecoderToPlayheadIfBehind(/*consumerDecodeFollows=*/false);
+    if (cpuStack) {
+        const auto synced = syncDecoderToPlayheadIfBehind(/*consumerDecodeFollows=*/false);
+        if (m_v1Invalid || (synced >= 0 && (m_v1Read == playback::V1PollKind::Error
+            || m_v1Read == playback::V1PollKind::WouldBlock))) return true;
+    }
     if ((!cpuStack && !settingsChanged) || m_lastV1RawFrame.isNull()) {
         return false;
     }
@@ -6718,8 +7326,8 @@ bool VideoPlayer::refreshPreviewClipCpuComposite(bool settingsChanged)
             layer.isFresh = true;
         } else if (entryIndex == m_activeEntry) {
             const QSize sourceSize =
-                (m_codecCtx && m_codecCtx->width > 0 && m_codecCtx->height > 0)
-                ? QSize(m_codecCtx->width, m_codecCtx->height)
+                (m_codecCtx && m_v1Width > 0 && m_v1Height > 0)
+                ? QSize(m_v1Width, m_v1Height)
                 : m_lastV1RawFrame.size();
             const double sourceSeconds = static_cast<double>(
                 entryLocalPositionUs(entryIndex, m_timelinePositionUs))
@@ -6800,9 +7408,44 @@ bool VideoPlayer::refreshPreviewClipCpuComposite(bool settingsChanged)
     return true;
 }
 
+bool VideoPlayer::hasCurrentInteropFrame() const
+{
+    return m_frame && m_frame->format == AV_PIX_FMT_D3D11 && m_hwPixFmt == AV_PIX_FMT_D3D11
+        && m_frame->data[0] && m_frame->hw_frames_ctx && m_frame->hw_frames_ctx->data
+        && m_gpuCursor == m_v1Key && m_currentPositionUs == m_gpuSourceUs
+        && m_frame->best_effort_timestamp == m_gpuTimestamp;
+}
+
+bool VideoPlayer::materializeInteropFrame()
+{
+    auto *sw = ensureSwFrame(m_frame);
+    if (!sw) return false;
+    const auto image = frameToImage(sw);
+    if (image.isNull()) return false;
+    m_lastSourceFrame = m_lastV1RawFrame = image;
+    m_rawFrameStale = false;
+    return true;
+}
+
 void VideoPlayer::refreshDisplayedFrame()
 {
+    if ((m_v1Enabled || m_rawFrameStale) && (m_playbackTickInProgress || m_v1Exclusive)) {
+        m_v1DeferredRedraw = true;
+        return;
+    }
+    const bool wake = m_v1Ticket != 0;
+    const auto resume = qScopeGuard([&] { if (wake && !m_v1Ticket) armV1Retry(); });
+    const V1Lease exclusive(this);
     undotrace::log("refresh:enter");
+    if (m_rawFrameStale) {
+        if (!hasCurrentInteropFrame()) {
+            m_rawFrameStale = false;
+            if (m_codecCtx && !m_seekInProgress)
+                seekInternal(m_currentPositionUs, true, true);
+            return;
+        }
+        if (!materializeInteropFrame()) return;
+    }
     // Use the raw source cache, NOT m_currentFrameImage — the latter is
     // already composited, so re-running composeFrameWithOverlays on it
     // would burn the overlays in twice (visible as duplicated text when
@@ -6863,8 +7506,8 @@ void VideoPlayer::refreshDisplayedFrame()
         if (!hasOverlayActive(activeIdxs) && e.sourceTrack == 0) {
             const Timeline *previewTimeline = this->previewTimeline();
             const QSize sourceSize =
-                (m_codecCtx && m_codecCtx->width > 0 && m_codecCtx->height > 0)
-                    ? QSize(m_codecCtx->width, m_codecCtx->height)
+                (m_codecCtx && m_v1Width > 0 && m_v1Height > 0)
+                    ? QSize(m_v1Width, m_v1Height)
                     : m_lastV1RawFrame.size();
             const double sourceSec =
                 static_cast<double>(
@@ -7114,7 +7757,7 @@ bool VideoPlayer::canPresentDirect(const DecodedLayer &layer, QSize target, int 
     const auto &entry = m_sequence.at(m_activeEntry);
     playback::PlaybackPerfPolicy::Direct d;
     d.canvas = playbackCanvasConditions(layer);
-    d.source = QSize(m_codecCtx->width, m_codecCtx->height);
+    d.source = QSize(m_v1Width, m_v1Height);
     d.decoded = layer.rgb.size();
     d.output = m_projectOutputSize;
     d.target = target;
@@ -7172,6 +7815,14 @@ void VideoPlayer::handlePlaybackTick()
     if (!m_playing)
         return;
 
+    if (m_v1Enabled && (m_v1Invalid || m_v1Exclusive || m_seekInProgress || m_playbackTickInProgress))
+        return;
+    const auto redraw = qScopeGuard([this] {
+        if (m_v1DeferredRedraw) {
+            m_v1DeferredRedraw = false;
+            refreshDisplayedFrame();
+        }
+    });
     const QScopedValueRollback<bool> tickInProgress(m_playbackTickInProgress, true);
     if (m_stats) {
         m_perfTick = {};
@@ -7179,11 +7830,16 @@ void VideoPlayer::handlePlaybackTick()
         m_perfTick.start = m_perfTick.mark = perfNowNs();
     }
     const auto finishStats = qScopeGuard([this] { finishPerfTick(); });
+    const int previousSkips = m_skippedThisTick;
+    const auto previousPresentation = m_lastPresentedMonoNs;
     const int previousEntry = m_monotonicEntry;
     const bool postSeek = m_postSeekResyncRequested;
     m_monotonicEntry = -1;
     m_skippedThisTick = 0;
-    const auto finishSync = qScopeGuard([this] {
+    bool waiting = false;
+    const auto finishSync = qScopeGuard([this, &waiting] {
+        if (waiting) return;
+        m_v1Acquire = {};
         m_avSync.finishTick(m_skippedThisTick, m_lastPresentedMonoNs >= 0);
     });
     // A gap or failed decode must never reuse the preceding presentation.
@@ -7302,6 +7958,8 @@ void VideoPlayer::handlePlaybackTick()
     const QVector<int> activeForComposite = findActiveEntriesAt(m_timelinePositionUs);
     // A gap seek has already shown black and selected the upcoming entry.
     // Hold that image until the cut, then present clipIn exactly once.
+    if (m_v1Epoch && (timelineDrivenEntry() || m_playbackSpeed <= 0
+        || (sequenceActive() && activeForComposite.isEmpty()))) preserveV1();
     if (m_playbackSpeed > 0 && activeForComposite.isEmpty() && sequenceActive()) {
         const int next = findActiveEntryAt(m_timelinePositionUs);
         if (next >= 0 && m_sequence[next].timelineStart > m_timelinePositionUs / 1e6) {
@@ -7499,22 +8157,32 @@ void VideoPlayer::handlePlaybackTick()
                     m_frameDurationUs, &m_reverseStates);
                 // seekInternal publishes positionChanged before returning.
                 advanced = seekInternal(targetSourceUs, true, true);
+                if (m_v1Invalid) m_timelinePositionUs = previousTimelineUs;
             } else {
                 // Shape clips have no decoder. Advance the timeline clock and
                 // let the compositor below obtain the frame from renderFrameAt.
                 advanced = targetTimelineUs > previousTimelineUs;
             }
-            forceTimelineUiToCurrent();
+            if (!m_v1Invalid) forceTimelineUiToCurrent();
             if (traceTick)
                 m_tickTraceDecodeNs += tickTimer.nsecsElapsed() - sectionMark;
         } else {
             if (traceTick)
                 sectionMark = tickTimer.nsecsElapsed();
             changePerfStage(PerfStage::Decode);
-            const int64_t syncedUs = syncDecoderToPlayheadIfBehind(/*consumerDecodeFollows=*/true);
+            const bool interop = interopEligible(sequenceActive() ? m_timelinePositionUs : m_currentPositionUs);
+            if (nestedSequenceActive || interop) {
+                if (m_v1Epoch) preserveV1();
+            } else {
+                admitV1();
+            }
+            m_v1Read = playback::V1PollKind::Inactive;
+            const int64_t syncedUs = m_v1Acquire.synced ? m_v1Acquire.syncTarget
+                : syncDecoderToPlayheadIfBehind(true, true);
             QElapsedTimer decodeTimer;
             if (traceStall)
                 decodeTimer.start();
+            const QScopedValueRollback<bool> inlineMode(m_inlineInterop, interop);
             const auto previousPts = m_lastDecodedFramePtsUs;
             const auto previousTimeline = m_timelinePositionUs;
             const int entry = m_activeEntry;
@@ -7525,18 +8193,35 @@ void VideoPlayer::handlePlaybackTick()
             path.resyncing = syncedUs >= 0 || m_decoderSyncing || m_unreachedSyncUs >= 0
                 || postSeek || m_seekInProgress || m_pendingSeekMs >= 0;
             path.monotonicPresentation = previousEntry == entry;
-            if (singleV1 && path.allowsSkip() && previousPts == m_currentPositionUs
+            if (m_v1Invalid || m_v1Read == playback::V1PollKind::WouldBlock
+                || m_v1Read == playback::V1PollKind::Error || m_v1Read == playback::V1PollKind::EndOfStream)
+                decoderEof = m_v1Eof;
+            else if (singleV1 && path.allowsSkip() && previousPts == m_currentPositionUs
                 && fileLocalToTimelineUs(entry, previousPts) == previousTimeline)
                 advanced = decodeCatchupFrame(&decoderEof);
             else
-                advanced = decodeNextFrame(true, &decoderEof);
+                advanced = decodeNextFrame(true, &decoderEof, nullptr, true);
+            if (m_v1Read == playback::V1PollKind::WouldBlock || m_v1Invalid) {
+                waitForV2Prefetch("V1-acquisition");
+                m_deferDisplayThisTick = false;
+                changePerfStage(PerfStage::Other);
+                if (m_v1Invalid) return;
+                waiting = true;
+                m_monotonicEntry = previousEntry;
+                m_lastPresentedMonoNs = previousPresentation;
+                m_postSeekResyncRequested = postSeek;
+                m_skippedThisTick = previousSkips;
+                observeV1(v1Event(V1TestPoint::WouldBlock));
+                armV1Retry();
+                return;
+            }
             forwardDecode = advanced && m_activeEntry == entry;
             if (singleV1 && !path.resyncing && !willComposite && !nestedSequenceActive
                 && advanced && m_activeEntry == entry && m_lastPresentedMonoNs >= 0
                 && m_lastDecodedFramePtsUs > previousPts && m_timelinePositionUs > previousTimeline
                 && m_lastPresentedTimelineUs == m_timelinePositionUs)
                 m_monotonicEntry = entry;
-            if (!advanced && syncedUs >= 0)
+            if (!advanced && syncedUs >= 0 && m_v1Read != playback::V1PollKind::Error)
                 rememberUnreachedDecoderSync(syncedUs);
             if (traceTick)
                 m_tickTraceDecodeNs += tickTimer.nsecsElapsed() - sectionMark;
@@ -7565,6 +8250,11 @@ void VideoPlayer::handlePlaybackTick()
     // Always clear the flag so any subsequent displayFrame call (boundary
     // jump, seekInternal in reverse, etc.) is unguarded.
     m_deferDisplayThisTick = false;
+
+    if (m_v1Invalid) {
+        waitForV2Prefetch("failed-seek");
+        return;
+    }
 
     // Compositor step: paint V2+ overlays on top of the cached V1 frame and
     // push to the GLPreview. Only runs forward, in sequence mode, when not
@@ -7810,8 +8500,8 @@ void VideoPlayer::handlePlaybackTick()
                         continue;
                     DecodedLayer layer;
                     const QSize sourceSize =
-                        (m_codecCtx && m_codecCtx->width > 0 && m_codecCtx->height > 0)
-                            ? QSize(m_codecCtx->width, m_codecCtx->height)
+                        (m_codecCtx && m_v1Width > 0 && m_v1Height > 0)
+                            ? QSize(m_v1Width, m_v1Height)
                             : m_lastV1RawFrame.size();
                     const double sourceSec =
                         static_cast<double>(
@@ -7910,8 +8600,8 @@ void VideoPlayer::handlePlaybackTick()
                     if (m_lastV1RawFrame.isNull())
                         continue;
                     const QSize sourceSize =
-                        (m_codecCtx && m_codecCtx->width > 0 && m_codecCtx->height > 0)
-                            ? QSize(m_codecCtx->width, m_codecCtx->height)
+                        (m_codecCtx && m_v1Width > 0 && m_v1Height > 0)
+                            ? QSize(m_v1Width, m_v1Height)
                             : m_lastV1RawFrame.size();
                     const double sourceSec =
                         static_cast<double>(
@@ -8072,8 +8762,8 @@ void VideoPlayer::handlePlaybackTick()
             if (m_activeEntry >= 0 && m_activeEntry < m_sequence.size()) {
                 const auto &entry = m_sequence[m_activeEntry];
                 const QSize sourceSize =
-                    (m_codecCtx && m_codecCtx->width > 0 && m_codecCtx->height > 0)
-                        ? QSize(m_codecCtx->width, m_codecCtx->height)
+                    (m_codecCtx && m_v1Width > 0 && m_v1Height > 0)
+                        ? QSize(m_v1Width, m_v1Height)
                         : m_lastV1RawFrame.size();
                 const double sourceSec =
                     static_cast<double>(
@@ -8239,6 +8929,7 @@ void VideoPlayer::handlePlaybackTick()
                 const bool advanced = isOverlayRotation || entersGap
                     ? seekToTimelineUs(entersGap ? cut : boundaryUs, /*precise=*/true, continuousBoundary)
                     : advanceToEntry(nextIdx);
+                if (m_v1Invalid) return;
                 if (stallTraceEnabled() && advTimer.isValid()) {
                     const qint64 elapsedMs = advTimer.elapsed();
                     if (elapsedMs >= kStallThresholdWaitMs) {
@@ -8314,6 +9005,7 @@ void VideoPlayer::handlePlaybackTick()
         // continuing backward. Reverse falls through to the legacy pause
         // (rare path).
         if (!kWalkingPlayheadDisabled && sequenceActive() && m_playbackSpeed >= 0.0) {
+            observeV1(v1Event(V1TestPoint::Walk));
             const int64_t deltaUs = m_deadline.timelineStepUs(m_playbackSpeed);
             const int64_t maxUs = m_sequenceDurationUs > 0
                 ? m_sequenceDurationUs : (m_timelinePositionUs + deltaUs);
@@ -8353,8 +9045,10 @@ void VideoPlayer::handlePlaybackTick()
             recordTickTrace(tickTimer.nsecsElapsed());
         reportStallIfSlow();
         pause();
-        if (m_mixer)
+        if (m_mixer) {
+            observeV1(v1Event(V1TestPoint::MixerStop));
             m_mixer->stop();
+        }
         return;
     }
 
@@ -8599,7 +9293,7 @@ VideoPlayer::TrackDecoder *VideoPlayer::openTrackDecoder(const PlaybackEntry &en
     // V1's m_hwDeviceCtx is intentionally separate so any V2 HW failure
     // never destabilises V1's decoder.
     d->hwPixFmt = AV_PIX_FMT_NONE;
-    if (!m_sharedPoolHwDeviceCtx) {
+    if (!m_v1Options.forceSoftware && !m_sharedPoolHwDeviceCtx) {
         AVBufferRef *fresh = nullptr;
         if (av_hwdevice_ctx_create(&fresh, AV_HWDEVICE_TYPE_D3D11VA, nullptr, nullptr, 0) >= 0) {
             m_sharedPoolHwDeviceCtx = fresh;
@@ -8742,7 +9436,7 @@ void VideoPlayer::closeTrackDecoder(TrackDecoder *d)
     if (d->packet)
         av_packet_free(&d->packet);
     if (d->codecCtx)
-        avcodec_free_context(&d->codecCtx);
+        closeV1Codec(d->codecCtx, d->binding);
     if (d->formatCtx)
         avformat_close_input(&d->formatCtx);
     // m_sharedPoolHwDeviceCtx is intentionally NOT touched here. Each pool
@@ -8999,12 +9693,8 @@ void VideoPlayer::ensureGpuCompositeFlag()
     if (m_gpuCompositeChecked)
         return;
     m_gpuCompositeChecked = true;
-    const QByteArray env = qgetenv("VEDITOR_GPU_COMPOSITE");
     QSettings settings;
-    m_gpuCompositeEnabled = resolveGpuCompositeEnabled(
-        !env.isEmpty(),
-        env,
-        settings.value(QStringLiteral("gpuComposite"), false).toBool());
+    m_gpuCompositeEnabled = gpucomposite::effectiveEnabled(settings);
     const bool hdr16Setting = m_gpuCompositeEnabled && hdr16live::settingEnabled(settings);
     const auto resolveHdr16Flag = [hdr16Setting](const char *envName) {
         return resolveGpuCompositeEnabled(qEnvironmentVariableIsSet(envName),
@@ -9042,11 +9732,8 @@ QImage VideoPlayer::tryGpuComposeLayers(const QVector<DecodedLayer> &layers,
     //     消費されるため inputs に必ず残す必要があり、かつ matteSourceIndex は
     //     composite() が走査する vector のインデックスでなければならない
     //     (INDEX-SPACE 安全性)。よって 1:1 構築でインデックスを末端まで保つ。
-    //   GL 不可時 (isAvailable()==false) は null を返し CPU フォールバック
-    //   (matte-free) が走る。すなわちライブ・マットプレビューには GL が必須であり、
-    //   GL 不在環境ではフラグ ON でもマットは適用されない (= フラグ OFF と同等)。
-    //   これは実験的 opt-in フラグの許容される劣化であり、本タスクでは CPU 側の
-    //   ライブ・マット合成は追加しない。
+    //   GL 不可時や GPU 合成失敗時は null を返す。再生時も一時停止中も、
+    //   呼び出し側はトラックマットを適用しない CPU 合成へフォールバックする。
     const bool hasMatte = std::any_of(
         layers.cbegin(), layers.cend(),
         [](const DecodedLayer &L) { return L.matteType != TrackMatteType::None; });

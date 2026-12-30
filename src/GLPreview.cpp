@@ -14,7 +14,7 @@
 #include <cmath>
 #include <cstring>
 #include <functional>
-#include <unordered_map>
+#include <QThread>
 #include <QElapsedTimer>
 #include <QtGlobal>
 #include <QDateTime>
@@ -35,8 +35,14 @@
 #include <utility>
 
 #if defined(Q_OS_WIN)
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
+#include <GL/gl.h>
 // windef.h leaks `near`/`far` and min/max macros that collide with C++
 // identifiers used elsewhere in this file (see hitTestTextToolHandle).
 #undef near
@@ -49,17 +55,11 @@
 #endif
 
 // WGL_NV_DX_interop2 typedefs. Kept in the .cpp so windows.h doesn't leak
-// through GLPreview.h to the rest of the codebase. WGL_ACCESS_*_NV constants
-// are defined here for Section B/C use.
+// through GLPreview.h to the rest of the codebase.
 #ifndef WGL_ACCESS_READ_ONLY_NV
 #define WGL_ACCESS_READ_ONLY_NV  0x00000000
-#define WGL_ACCESS_READ_WRITE_NV 0x00000001
-#define WGL_ACCESS_WRITE_DISCARD_NV 0x00000002
 #endif
 
-// PFNWGLDXSETRESOURCESHAREHANDLENVPROC slot is resolved in Section C when
-// shared-texture creation needs it; Section A does not call it.
-typedef BOOL    (WINAPI *PFNWGLDXSETRESOURCESHAREHANDLENVPROC)(void *dxObject, HANDLE shareHandle);
 typedef HANDLE  (WINAPI *PFNWGLDXOPENDEVICENVPROC)(void *dxDevice);
 typedef BOOL    (WINAPI *PFNWGLDXCLOSEDEVICENVPROC)(HANDLE hDevice);
 typedef HANDLE  (WINAPI *PFNWGLDXREGISTEROBJECTNVPROC)(HANDLE hDevice, void *dxObject, GLuint name, GLenum type, GLenum access);
@@ -69,29 +69,28 @@ typedef BOOL    (WINAPI *PFNWGLDXUNLOCKOBJECTSNVPROC)(HANDLE hDevice, GLint coun
 
 typedef const char * (WINAPI *PFNWGLGETEXTENSIONSSTRINGARBPROC)(HDC hdc);
 
-namespace {
-PFNWGLDXOPENDEVICENVPROC       gWglDXOpenDeviceNV       = nullptr;
-PFNWGLDXCLOSEDEVICENVPROC      gWglDXCloseDeviceNV      = nullptr;
-PFNWGLDXREGISTEROBJECTNVPROC   gWglDXRegisterObjectNV   = nullptr;
-PFNWGLDXUNREGISTEROBJECTNVPROC gWglDXUnregisterObjectNV = nullptr;
-PFNWGLDXLOCKOBJECTSNVPROC      gWglDXLockObjectsNV      = nullptr;
-PFNWGLDXUNLOCKOBJECTSNVPROC    gWglDXUnlockObjectsNV    = nullptr;
-} // namespace
-#endif // Q_OS_WIN
+#endif
+
+struct GLPreview::Interop {
+    playback::D3D11Nv12Blitter blitter;
+    gpuvendor::WglDxInteropCircuitBreaker breaker;
+    GLuint texture = 0;
+    void *object = nullptr;
+    bool locked = false, poisoned = false, deferred = false, configured = false;
+#ifdef Q_OS_WIN
+    PFNWGLDXOPENDEVICENVPROC open = nullptr;
+    PFNWGLDXCLOSEDEVICENVPROC close = nullptr;
+    PFNWGLDXREGISTEROBJECTNVPROC registerObject = nullptr;
+    PFNWGLDXUNREGISTEROBJECTNVPROC unregisterObject = nullptr;
+    PFNWGLDXLOCKOBJECTSNVPROC lock = nullptr;
+    PFNWGLDXUNLOCKOBJECTSNVPROC unlock = nullptr;
+#endif
+};
 
 namespace {
-// Read VEDITOR_GL_INTEROP once and cache; mirrors veditorTickTraceEnabled()
-// pattern in VideoPlayer.cpp so production with the envvar unset pays a
-// single env read at first call and zero work after.
-bool veditorGlInteropEnabled()
-{
-    static const bool kEnabled = qEnvironmentVariableIntValue("VEDITOR_GL_INTEROP") != 0;
-    return kEnabled;
-}
-
 // Phase 1e Win #11 — VEDITOR_STALL_TRACE=1 reuses the same envvar as
 // VideoPlayer/AudioMixer so a single switch covers all instrumented
-// stall sites. paintGL is on the Qt GL render thread; renderPendingD3D11Frame's
+// stall sites. paintGL is on the Qt GL render thread; drawInterop's
 // wglDXLockObjectsNV is the only documented multi-frame GPU-CPU sync barrier
 // in this translation unit and was not covered by Win #10's decode-thread
 // probes. Default off.
@@ -1149,79 +1148,20 @@ R"(
 }
 )";
 
-// Section C — NV12 zero-copy preview. We sample two single-component textures
-// (Y as R8, UV as RG8) backed by the same FFmpeg-decoded ID3D11Texture2D
-// subresource and convert to BT.709 limited-range RGB on the GPU.
-static const char *nv12VertexShaderSrc = R"(
-#version 330 core
-layout(location = 0) in vec2 aPos;
-layout(location = 1) in vec2 aTexCoord;
-out vec2 vTexCoord;
-void main() {
-    gl_Position = vec4(aPos, 0.0, 1.0);
-    vTexCoord = aTexCoord;
-}
-)";
-
-static const char *nv12FragmentShaderSrc = R"(
+static const char *rgbaFragmentShaderSrc = R"(
 #version 330 core
 in vec2 vTexCoord;
 out vec4 FragColor;
-uniform sampler2D uTexY;
-uniform sampler2D uTexUV;
+uniform sampler2D uTexture;
 void main() {
-    float y = (texture(uTexY, vTexCoord).r - 0.0625) * 1.164;
-    vec2 cb_cr = texture(uTexUV, vTexCoord).rg - vec2(0.5, 0.5);
-    float r = y                  + 1.793 * cb_cr.y;
-    float g = y - 0.213 * cb_cr.x - 0.533 * cb_cr.y;
-    float b = y + 2.112 * cb_cr.x;
-    FragColor = vec4(clamp(vec3(r, g, b), 0.0, 1.0), 1.0);
+    FragColor = vec4(texture(uTexture, vTexCoord).rgb, 1.0);
 }
 )";
-
-#if defined(Q_OS_WIN)
-namespace {
-struct NV12RegisteredTex {
-    void *d3d11Tex = nullptr;
-    int   subresource = 0;
-    HANDLE hY = nullptr;
-    HANDLE hUV = nullptr;
-    GLuint glTexY = 0;
-    GLuint glTexUV = 0;
-    int    width = 0;
-    int    height = 0;
-};
-
-struct CacheKey {
-    const GLPreview *owner;
-    void *d3d11Tex;
-    int   subresource;
-    bool operator==(const CacheKey &o) const noexcept {
-        return owner == o.owner && d3d11Tex == o.d3d11Tex && subresource == o.subresource;
-    }
-};
-struct CacheKeyHash {
-    size_t operator()(const CacheKey &k) const noexcept {
-        // Mix all three identity components — owner discriminates instances,
-        // tex+subresource discriminate frames within an instance.
-        const auto a = reinterpret_cast<uintptr_t>(k.owner);
-        const auto b = reinterpret_cast<uintptr_t>(k.d3d11Tex);
-        return std::hash<uintptr_t>{}(a) ^ (std::hash<uintptr_t>{}(b) << 1)
-               ^ (std::hash<int>{}(k.subresource) << 2);
-    }
-};
-
-std::unordered_map<CacheKey, NV12RegisteredTex, CacheKeyHash> &nv12Cache()
-{
-    static std::unordered_map<CacheKey, NV12RegisteredTex, CacheKeyHash> g;
-    return g;
-}
-} // namespace
-#endif // Q_OS_WIN
 
 GLPreview::GLPreview(QWidget *parent)
     : QOpenGLWidget(parent), m_vbo(QOpenGLBuffer::VertexBuffer)
 {
+    m_dx = std::make_unique<Interop>();
     m_glowEnabled = false;
     m_bloomEnabled = false;
     m_chromAbEnabled = false;
@@ -1404,17 +1344,50 @@ bool GLPreview::makePreviewContextCurrent()
     return hasCurrentContext();
 }
 
+// QOpenGLWidget::makeCurrent also binds the widget FBO. Avoid switching
+// at all when the owner is already current.
+struct GLPreview::CurrentScope {
+    GLPreview &widget;
+    QOpenGLContext *previous = QOpenGLContext::currentContext();
+    QSurface *surface = previous ? previous->surface() : nullptr;
+    bool switched;
+    bool ready;
+
+    explicit CurrentScope(GLPreview &w)
+        : widget(w), switched(!w.hasCurrentContext()), ready(!switched || w.makePreviewContextCurrent()) {}
+    ~CurrentScope()
+    {
+        if (!switched) return;
+        if (ready) widget.doneCurrent();
+        if (previous && surface) previous->makeCurrent(surface);
+    }
+};
+
 void GLPreview::cleanupGL()
 {
     m_uploadedSubmission = m_drawnSubmission = {};
-    const bool alreadyCurrent = hasCurrentContext();
-    const bool current = alreadyCurrent || makePreviewContextCurrent();
-    closeInteropDevice(current);
+    CurrentScope scope(*this);
+    m_interopAvailable = false;
+    if (m_interopVisible) invalidateInterop();
+    const bool retired = scope.ready && retireInterop();
+    // Retirement can itself trip the breaker. Keep its state per widget.
+    const auto breaker = m_dx->breaker;
+    if (!retired) {
+        // No calls through the old dispatch table after context loss. Hold
+        // the COM surface through native context destruction even on failure.
+        if (m_interopDevice && context() && context()->isValid()) {
+            auto held = std::shared_ptr<Interop>(std::move(m_dx));
+            connect(context(), &QObject::destroyed, [held] { held->blitter.reset(); });
+        }
+        m_interopDevice = nullptr;
+    }
+    m_dx = std::make_unique<Interop>();
+    m_dx->breaker = breaker;
     // Qt's texture and shader wrappers check the context when releasing GPU
     // objects. Always free the wrappers, including after context loss.
-    if (m_nv12Program) {
-        delete m_nv12Program;
-        m_nv12Program = nullptr;
+    if (m_rgbaProgram) {
+        delete m_rgbaProgram;
+        m_rgbaProgram = nullptr;
     }
     releaseLutTextures();
     m_lutNeedsUpload = m_lut.isValid();
@@ -1439,10 +1412,8 @@ void GLPreview::cleanupGL()
     }
     if (m_vbo.isCreated())
         m_vbo.destroy();
-    if (current && m_vao.isCreated())
+    if (scope.ready && m_vao.isCreated())
         m_vao.destroy();
-    if (current && !alreadyCurrent)
-        doneCurrent();
 }
 
 void GLPreview::initializeGL()
@@ -1496,16 +1467,8 @@ void GLPreview::detectInteropExtension()
     m_interopAvailable = false;
 
 #if defined(Q_OS_WIN)
-    if (!veditorGlInteropEnabled()) {
-        qInfo() << "[interop] disabled (envvar VEDITOR_GL_INTEROP not set)";
-        return;
-    }
-
     QOpenGLContext *ctx = context();
-    if (!ctx) {
-        qInfo() << "[interop] unavailable (no current QOpenGLContext)";
-        return;
-    }
+    if (!ctx || ctx->isOpenGLES() || !wglGetCurrentContext()) return;
 
     auto getExtensionsString = reinterpret_cast<PFNWGLGETEXTENSIONSSTRINGARBPROC>(
         ctx->getProcAddress("wglGetExtensionsStringARB"));
@@ -1546,12 +1509,12 @@ void GLPreview::detectInteropExtension()
 
     struct ProcEntry { const char *name; void **slot; };
     const ProcEntry procs[] = {
-        { "wglDXOpenDeviceNV",       reinterpret_cast<void**>(&gWglDXOpenDeviceNV)       },
-        { "wglDXCloseDeviceNV",      reinterpret_cast<void**>(&gWglDXCloseDeviceNV)      },
-        { "wglDXRegisterObjectNV",   reinterpret_cast<void**>(&gWglDXRegisterObjectNV)   },
-        { "wglDXUnregisterObjectNV", reinterpret_cast<void**>(&gWglDXUnregisterObjectNV) },
-        { "wglDXLockObjectsNV",      reinterpret_cast<void**>(&gWglDXLockObjectsNV)      },
-        { "wglDXUnlockObjectsNV",    reinterpret_cast<void**>(&gWglDXUnlockObjectsNV)    },
+        { "wglDXOpenDeviceNV",       reinterpret_cast<void**>(&m_dx->open)       },
+        { "wglDXCloseDeviceNV",      reinterpret_cast<void**>(&m_dx->close)      },
+        { "wglDXRegisterObjectNV",   reinterpret_cast<void**>(&m_dx->registerObject)   },
+        { "wglDXUnregisterObjectNV", reinterpret_cast<void**>(&m_dx->unregisterObject) },
+        { "wglDXLockObjectsNV",      reinterpret_cast<void**>(&m_dx->lock)      },
+        { "wglDXUnlockObjectsNV",    reinterpret_cast<void**>(&m_dx->unlock)    },
     };
     for (const ProcEntry &e : procs) {
         *e.slot = reinterpret_cast<void*>(ctx->getProcAddress(e.name));
@@ -1561,20 +1524,13 @@ void GLPreview::detectInteropExtension()
         }
     }
 
-    const gpuvendor::WglDxInteropMode effectiveInteropMode =
-        gpuvendor::resolveEffectiveInteropMode(
-            qgetenv("VEDITOR_WGL_DX_INTEROP"), gpuvendor::wglDxInteropMode());
-    if (effectiveInteropMode == gpuvendor::WglDxInteropMode::ForceSafeCpu) {
-        qInfo() << "[interop] disabled by user/env safe-CPU policy (VEDITOR_WGL_DX_INTEROP / settings)";
-        return;
-    }
-
-    m_interopAvailable = true;
+    m_interopAvailable = m_rgbaProgram && m_vao.isCreated() && m_vbo.isCreated();
     const char *vendorStr = reinterpret_cast<const char*>(glGetString(GL_VENDOR));
     const char *renderer = reinterpret_cast<const char*>(glGetString(GL_RENDERER));
     const auto gpuVendor = gpuvendor::classifyGpuVendor(
         QString::fromUtf8(vendorStr ? vendorStr : ""),
         QString::fromUtf8(renderer ? renderer : ""));
+    m_dx->breaker.setVendor(gpuVendor);
     qInfo() << "[interop] available (WGL_NV_DX_interop2, GL_RENDERER="
             << (renderer ? renderer : "<unknown>")
             << ", vendor=" << gpuvendor::vendorDisplayName(gpuVendor) << ")";
@@ -1583,144 +1539,256 @@ void GLPreview::detectInteropExtension()
 #endif
 }
 
-void GLPreview::setSharedD3D11Device(void *d3d11Device)
+bool GLPreview::isInteropAvailable() const
 {
-#if defined(Q_OS_WIN)
-    // Store the pointer regardless of m_interopAvailable — VideoPlayer can
-    // call us before initializeGL runs (loadFile races the first paint).
-    // Lazy ensureInteropDeviceForPaint gates the actual open by detection.
-    if (d3d11Device == m_pendingD3D11Device)
-        return;
-    m_pendingD3D11Device = d3d11Device;
-    // Existing interop handle was opened against the previous device — drop
-    // every cached register entry plus the device handle itself before the
-    // next paint reopens against the new device. close on the GL thread.
-    if (m_interopDevice && d3d11Device != m_currentInteropD3D11Device) {
-        const bool alreadyCurrent = hasCurrentContext();
-        if (alreadyCurrent || makePreviewContextCurrent()) {
-            closeInteropDevice(true);
-            if (!alreadyCurrent)
-                doneCurrent();
-        }
-    }
-    update();
-#else
-    Q_UNUSED(d3d11Device);
-#endif
+    if (!m_interopAvailable || m_dx->poisoned || m_dx->breaker.isTripped()
+        || qgetenv("VEDITOR_D3D11_INTEROP") == "0" || qgetenv("VEDITOR_GL_INTEROP") == "0")
+        return false;
+    const auto mode = gpuvendor::wglDxInteropMode();
+    return mode != gpuvendor::WglDxInteropMode::ForceSafeCpu
+        && gpuvendor::resolveEffectiveInteropMode(qgetenv("VEDITOR_WGL_DX_INTEROP"), mode)
+            != gpuvendor::WglDxInteropMode::ForceSafeCpu;
 }
 
-void GLPreview::displayD3D11Frame(void *d3d11Texture, int subresource, int width, int height, qint64 playbackUs)
+bool GLPreview::allowsInteropProcessing() const
 {
-#if defined(Q_OS_WIN)
-    if (!m_interopAvailable || !d3d11Texture || width <= 0 || height <= 0)
-        return;
-    m_projectCameraFrame = QImage();
-    m_pendingD3D11Texture = d3d11Texture;
-    m_pendingD3D11Subresource = subresource;
-    m_pendingD3D11Width = width;
-    m_pendingD3D11Height = height;
-    if (m_perfHudEnabled)
-        submitVideo(playbackUs, true);
-    update();
-#else
-    Q_UNUSED(playbackUs);
-    Q_UNUSED(d3d11Texture);
-    Q_UNUSED(subresource);
-    Q_UNUSED(width);
-    Q_UNUSED(height);
+    return !hasPlaybackProcessing() && !m_hdrTransfer && !m_stabEnabled && m_stabKeyframes.isEmpty()
+        && !(m_surfaceTool && m_surfaceTool->isEnabled())
+        && !m_brushAnimation && m_solvePointOverlay.isEmpty() && !m_textToolActive
+        && !m_textToolHasRect && !m_videoTransformSelected && !m_compositeBakedMode
+        && m_videoSourceScale == 1 && !m_videoSourceDx && !m_videoSourceDy
+        && m_contentInsetFw == 1 && m_contentInsetFh == 1 && !m_projectCamera.hasAnimation()
+        && !m_sharpenAmount && !m_blurRadius && !m_lensDistortion && !m_vigAmount
+        && !m_glowEnabled && !m_bloomEnabled && !m_chromAbEnabled && !m_lightWrapEnabled
+        && m_wb == std::array<float, 3>{1, 1, 1} && m_offset == decltype(m_offset){}
+        && m_logWheels == decltype(m_logWheels){} && m_liftGammaGain[0] == std::array<double, 4>{}
+        && m_liftGammaGain[1] == std::array<double, 4>{1, 1, 1, 1}
+        && m_liftGammaGain[2] == m_liftGammaGain[1];
+}
+
+void GLPreview::setSharedD3D11Device(void *device)
+{
+    // Decoder hints can differ from the device owning the next pool frame.
+    if (!device || (m_dx->blitter.device() && device != m_dx->blitter.device()))
+        flushInteropCache();
+}
+
+void GLPreview::invalidateInterop()
+{
+    m_interopVisible = false;
+    const auto failed = m_submittedFrame;
+    m_submittedFrame = m_uploadedSubmission = m_drawnSubmission = {};
+    QTimer::singleShot(0, this, [this, generation = m_displayGeneration, failed] {
+        if (generation != m_displayGeneration) return;
+        emit interopRefreshRequested();
+        // A recovery upload belongs to the failed presentation. Reusing
+        // its serial also prevents a paused repaint counting twice.
+        if (generation + 1 == m_displayGeneration && !m_interopVisible
+            && !m_submittedFrame.serial && failed.interop && failed.serial > m_presentedFrameSeq)
+            m_submittedFrame = {failed.serial, failed.timelineUs, false};
+    });
+}
+
+#ifdef Q_OS_WIN
+static void warnInteropFailure(const char *stage, GLenum glError = GL_NO_ERROR)
+{
+    const DWORD gle = GetLastError();
+    auto log = qWarning();
+    log << "[interop] stage failed:" << stage << "gle=" << gle;
+    if (glError != GL_NO_ERROR) log << "GL error=" << Qt::hex << glError;
+}
 #endif
+
+bool GLPreview::retireInterop(bool closeDevice)
+{
+    m_interopVisible = false;
+#ifdef Q_OS_WIN
+    auto &d = *m_dx;
+    auto failed = [&](const char *stage) {
+        warnInteropFailure(stage);
+        d.poisoned = true;
+        d.breaker.recordFailure(QStringLiteral("WGL retirement"));
+        return false;
+    };
+    if (d.locked && !d.unlock(m_interopDevice, 1, &d.object)) return failed("retire unlock");
+    d.locked = false;
+    if (d.object) {
+        if (!d.unregisterObject(m_interopDevice, d.object)) return failed("unregister");
+        if (m_probe) ++m_probe->releases;
+        d.object = nullptr;
+    }
+    if (d.texture) glDeleteTextures(1, &d.texture);
+    d.texture = 0;
+    d.configured = d.deferred = false;
+    // Keep the D3D device alive until WGL has finished closing its handle.
+    if (closeDevice && m_interopDevice) {
+        if (!d.close(m_interopDevice)) return failed("close");
+        m_interopDevice = nullptr;
+        if (m_probe) ++m_probe->closes;
+    }
+    if (m_probe)
+        m_probe->ordered &= !d.object && !d.locked && !d.texture
+            && m_probe->registrations == m_probe->releases;
+    d.blitter.reset();
+#else
+    Q_UNUSED(closeDevice);
+#endif
+    return true;
 }
 
 void GLPreview::flushInteropCache()
 {
-#if defined(Q_OS_WIN)
-    m_pendingD3D11Texture = nullptr;
-    const bool alreadyCurrent = hasCurrentContext();
-    if (alreadyCurrent || makePreviewContextCurrent()) {
-        releaseRegisteredTexturesLocked(true);
-        if (!alreadyCurrent)
-            doneCurrent();
-    } else {
-        m_interopCacheNeedsFlush = true;
-    }
-#endif
+    Q_ASSERT(thread() == QThread::currentThread());
+    if (m_interopVisible) invalidateInterop();
+    if (m_dx->poisoned || (!m_interopDevice && !m_dx->blitter.output())) return;
+    CurrentScope scope(*this);
+    if (scope.ready) retireInterop();
+    else m_dx->deferred = true;
 }
 
-bool GLPreview::ensureInteropDeviceForPaint()
+bool GLPreview::displayD3D11Frame(const playback::Nv12Input &input, double aspect, qint64 playbackUs)
 {
-#if defined(Q_OS_WIN)
-    if (!m_interopAvailable)
-        return false;
-    if (m_interopDevice)
-        return true;
-    if (!m_pendingD3D11Device)
-        return false;
-    if (!gWglDXOpenDeviceNV)
-        return false;
-    static gpuvendor::WglDxInteropCircuitBreaker s_interopBreaker;
-    const char *vendorStr = reinterpret_cast<const char*>(glGetString(GL_VENDOR));
-    const char *rendererStr = reinterpret_cast<const char*>(glGetString(GL_RENDERER));
-    s_interopBreaker.setVendor(gpuvendor::classifyGpuVendor(
-        QString::fromUtf8(vendorStr ? vendorStr : ""),
-        QString::fromUtf8(rendererStr ? rendererStr : "")));
-    if (s_interopBreaker.isTripped()) {
-        m_interopAvailable = false;
+    Q_ASSERT(thread() == QThread::currentThread());
+#ifdef Q_OS_WIN
+    if (!isInteropAvailable() || !m_rgbaProgram || !m_vao.isCreated()) {
+        if (m_probe) warnInteropFailure("display prerequisites");
         return false;
     }
-    HANDLE h = gWglDXOpenDeviceNV(m_pendingD3D11Device);
-    if (!h) {
-        qWarning() << "[interop] device open failed (wglDXOpenDeviceNV returned null) for d3d11Device="
-                   << m_pendingD3D11Device;
-        if (s_interopBreaker.recordFailure(QStringLiteral("wglDXOpenDeviceNV returned null"))) {
-            qWarning() << "[interop] circuit breaker tripped after"
-                       << s_interopBreaker.consecutiveFailures()
-                       << "failures — falling back to safe CPU texture upload";
-            m_interopAvailable = false;
-        }
+    auto &d = *m_dx;
+    using Match = playback::D3D11Nv12Blitter::Match;
+    const auto match = d.blitter.inspect(input);
+    if (match == Match::Invalid) {
+        if (m_probe) warnInteropFailure("inspect NV12 input");
         return false;
     }
-    s_interopBreaker.recordSuccess();
-    m_interopDevice = h;
-    m_currentInteropD3D11Device = m_pendingD3D11Device;
-    qInfo() << "[interop] device opened (d3d11Device=" << m_pendingD3D11Device
-            << ", interopHandle=" << h << ")";
+    CurrentScope scope(*this);
+    if (!scope.ready) {
+        warnInteropFailure("makeCurrent");
+        d.breaker.recordFailure(QStringLiteral("makeCurrent"));
+        m_interopVisible = false;
+        d.deferred = true;
+        return false;
+    }
+    if (d.deferred || match == Match::Rebuild) {
+        if (!retireInterop()) return false;
+    } else if (match == Match::Resize && !retireInterop(false)) {
+        return false;
+    }
+    auto fail = [&](const char *stage) {
+        warnInteropFailure(stage);
+        d.breaker.recordFailure(QString::fromLatin1(stage));
+        retireInterop();
+        return false;
+    };
+    const auto fault = m_probe ? m_probe->fault : InteropFault::None;
+    if (fault == InteropFault::Setup) return fail("setup");
+    QElapsedTimer timer;
+    if (m_probe) timer.start();
+    if (fault == InteropFault::Blit || !d.blitter.blit(input, !m_probe || m_probe->flush,
+                                                       m_probe && m_probe->bgra))
+        return fail("NV12 blit");
+    if (m_probe) {
+        ++m_probe->blits;
+        m_probe->blitNs = timer.nsecsElapsed();
+    }
+    if (!m_interopDevice) {
+        m_interopDevice = d.open(d.blitter.device());
+        if (m_probe && m_interopDevice) ++m_probe->opens;
+    }
+    if (!m_interopDevice) return fail("open");
+    if (!d.object) {
+        glGenTextures(1, &d.texture);
+        if (!d.texture) return fail("glGenTextures");
+        if (fault != InteropFault::Register)
+            d.object = d.registerObject(m_interopDevice, d.blitter.output(), d.texture,
+                                        GL_TEXTURE_2D, WGL_ACCESS_READ_ONLY_NV);
+        if (!d.object) return fail("register");
+        if (m_probe) ++m_probe->registrations;
+    }
+    ++m_displayGeneration;
+    m_displayAspectRatio = aspect > 0 ? aspect : double(input.width) / input.height;
+    m_stabFrameW = input.width;
+    m_stabFrameH = input.height;
+    m_interopVisible = true;
+    submitVideo(playbackUs, true);
+    update();
     return true;
 #else
+    Q_UNUSED(input);
+    Q_UNUSED(aspect);
+    Q_UNUSED(playbackUs);
     return false;
 #endif
 }
 
-void GLPreview::releaseRegisteredTexturesLocked(bool contextCurrent)
+bool GLPreview::drawInterop()
 {
-#if defined(Q_OS_WIN)
-    m_interopCacheNeedsFlush = false;
-    auto &cache = nv12Cache();
-    for (auto it = cache.begin(); it != cache.end(); ) {
-        if (it->first.owner != this) { ++it; continue; }
-        NV12RegisteredTex &r = it->second;
-        if (contextCurrent) {
-            if (m_interopDevice && gWglDXUnregisterObjectNV) {
-                if (r.hY)  gWglDXUnregisterObjectNV(static_cast<HANDLE>(m_interopDevice), r.hY);
-                if (r.hUV) gWglDXUnregisterObjectNV(static_cast<HANDLE>(m_interopDevice), r.hUV);
-            }
-            if (r.glTexY)  glDeleteTextures(1, &r.glTexY);
-            if (r.glTexUV) glDeleteTextures(1, &r.glTexUV);
-        }
-        it = cache.erase(it);
+#ifdef Q_OS_WIN
+    auto &d = *m_dx;
+    const auto fault = m_probe ? m_probe->fault : InteropFault::None;
+    QElapsedTimer timer;
+    if (m_probe || stallTraceEnabled()) timer.start();
+    if (fault == InteropFault::Lock || !d.lock(m_interopDevice, 1, &d.object)) {
+        warnInteropFailure("lock");
+        d.breaker.recordFailure(QStringLiteral("lock"));
+        return false;
     }
-#else
-    Q_UNUSED(contextCurrent);
-#endif
-}
+    d.locked = true;
+    if (m_probe) m_probe->lockNs = timer.nsecsElapsed();
+    if (timer.isValid() && timer.elapsed() >= kStallThresholdInteropLockMs)
+        qWarning() << "[interop] lock ms" << timer.elapsed();
 
-void GLPreview::closeInteropDevice(bool contextCurrent)
-{
-    releaseRegisteredTexturesLocked(contextCurrent);
-#if defined(Q_OS_WIN)
-    if (contextCurrent && m_interopDevice && gWglDXCloseDeviceNV)
-        gWglDXCloseDeviceNV(static_cast<HANDLE>(m_interopDevice));
-    m_interopDevice = nullptr;
-    m_currentInteropD3D11Device = nullptr;
+    GLint unit, binding, viewport[4];
+    // Discard pre-existing Qt errors before checking our bind/draw.
+    while (glGetError() != GL_NO_ERROR) {}
+    glGetIntegerv(GL_VIEWPORT, viewport);
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &unit);
+    glActiveTexture(GL_TEXTURE0);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &binding);
+    glBindTexture(GL_TEXTURE_2D, d.texture);
+    if (!d.configured) {
+        // D3D owns the single mip level. NVIDIA can reject level queries
+        // and base/max level changes on a registered interop texture.
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        const GLenum error = glGetError();
+        d.configured = (error == GL_NO_ERROR);
+        if (!d.configured) warnInteropFailure("RGBA texture setup", error);
+    }
+    bool drawn = d.configured && m_rgbaProgram->bind();
+    if (d.configured && !drawn) warnInteropFailure("RGBA program bind", glGetError());
+    if (drawn) {
+        const auto r = letterboxRect();
+        const auto scale = devicePixelRatioF();
+        glViewport(qRound(r.x()*scale), qRound(r.y()*scale),
+                   qRound(r.width()*scale), qRound(r.height()*scale));
+        m_rgbaProgram->setUniformValue("uTexture", 0);
+        m_vao.bind();
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        m_vao.release();
+        m_rgbaProgram->release();
+        const GLenum error = glGetError();
+        drawn = error == GL_NO_ERROR;
+        if (!drawn) warnInteropFailure("RGBA draw", error);
+    }
+    glBindTexture(GL_TEXTURE_2D, binding);
+    glActiveTexture(unit);
+    glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
+    // Inject failure only after unlocking. Retry a real unlock failure at teardown.
+    d.locked = !d.unlock(m_interopDevice, 1, &d.object);
+    if (d.locked || fault == InteropFault::Unlock) {
+        warnInteropFailure("unlock");
+        d.poisoned = true;
+        d.breaker.recordFailure(QStringLiteral("unlock"));
+        return false;
+    }
+    if (!drawn) d.breaker.recordFailure(QStringLiteral("RGBA draw"));
+    else if (m_probe) ++m_probe->draws;
+    return drawn;
+#else
+    return false;
 #endif
 }
 
@@ -1871,19 +1939,13 @@ void GLPreview::createShaderProgram()
     m_locStabEnabled = m_program->uniformLocation("uStabEnabled");
     m_locStab        = m_program->uniformLocation("uStab");
 
-    // NV12 zero-copy program — only used when the interop fast path engages.
-    // Failure to compile/link is non-fatal: callers fall back to the legacy
-    // QImage path automatically.
-    m_nv12Program = new QOpenGLShaderProgram(this);
-    if (!m_nv12Program->addShaderFromSourceCode(QOpenGLShader::Vertex, nv12VertexShaderSrc)
-        || !m_nv12Program->addShaderFromSourceCode(QOpenGLShader::Fragment, nv12FragmentShaderSrc)
-        || !m_nv12Program->link()) {
-        qWarning() << "GLPreview: NV12 shader build failed:" << m_nv12Program->log();
-        delete m_nv12Program;
-        m_nv12Program = nullptr;
-    } else {
-        m_locNv12TexY  = m_nv12Program->uniformLocation("uTexY");
-        m_locNv12TexUV = m_nv12Program->uniformLocation("uTexUV");
+    m_rgbaProgram = new QOpenGLShaderProgram(this);
+    if (!m_rgbaProgram->addShaderFromSourceCode(QOpenGLShader::Vertex, vertexShaderSrc)
+        || !m_rgbaProgram->addShaderFromSourceCode(QOpenGLShader::Fragment, rgbaFragmentShaderSrc)
+        || !m_rgbaProgram->link()) {
+        qWarning() << "GLPreview: RGBA shader build failed" << m_rgbaProgram->log();
+        delete m_rgbaProgram;
+        m_rgbaProgram = nullptr;
     }
 }
 
@@ -2029,6 +2091,7 @@ void GLPreview::beginVideoDraw()
 void GLPreview::finishVideoUpload(bool uploaded)
 {
     m_needsUpload = false;
+    if (uploaded && m_probe) ++m_probe->uploads;
     if (m_perfHudEnabled && uploaded)
         m_uploadedSubmission = m_submittedFrame.interop ? Submission{} : m_submittedFrame;
 }
@@ -2051,12 +2114,15 @@ void GLPreview::finishVideoDraw(bool interop)
 
 void GLPreview::displayFrame(const QImage &frame, qint64 playbackUs)
 {
+    Q_ASSERT(thread() == QThread::currentThread());
     undotrace::log("gl:displayFrame:enter");
     if (frame.isNull()) {
         qWarning() << "GLPreview::displayFrame called with null image";
         undotrace::log("gl:displayFrame:exit");
         return;
     }
+    ++m_displayGeneration;
+    m_interopVisible = false;
     // US-INT-4: cache the source-frame dimensions so the stabilizer matrix
     // builder can convert SOURCE-pixel offsets to UV-fraction. Identity
     // path (m_stabKeyframes empty) leaves the matrix at identity so this
@@ -2187,166 +2253,6 @@ void GLPreview::setVideoEffects(const QVector<VideoEffect> &effects)
     update();
 }
 
-void GLPreview::renderPendingD3D11Frame()
-{
-#if defined(Q_OS_WIN)
-    if (!m_pendingD3D11Texture)
-        return;
-
-    void *d3d11Tex = m_pendingD3D11Texture;
-    int subresource = m_pendingD3D11Subresource;
-    int frameW = m_pendingD3D11Width;
-    int frameH = m_pendingD3D11Height;
-    // Always clear pending so a failed-to-register frame does not retry forever.
-    m_pendingD3D11Texture = nullptr;
-
-    if (!m_nv12Program || !ensureInteropDeviceForPaint())
-        return;
-    if (!gWglDXRegisterObjectNV || !gWglDXLockObjectsNV || !gWglDXUnlockObjectsNV)
-        return;
-
-    auto &cache = nv12Cache();
-    CacheKey key{this, d3d11Tex, subresource};
-    auto it = cache.find(key);
-    if (it == cache.end()) {
-        NV12RegisteredTex r;
-        r.d3d11Tex = d3d11Tex;
-        r.subresource = subresource;
-        r.width = frameW;
-        r.height = frameH;
-        glGenTextures(1, &r.glTexY);
-        glGenTextures(1, &r.glTexUV);
-        // Allocate format-specific storage on the GL side BEFORE registering —
-        // WGL_NV_DX_interop2 requires the GL texture's internal format to
-        // match what the driver will expose. NV12 maps cleanly to Y as R8
-        // (full WxH) and UV interleaved as RG8 (W/2 x H/2). Without
-        // glTexImage2D the driver cannot resolve the plane mapping and
-        // wglDXRegisterObjectNV either fails or returns aliased handles.
-        glBindTexture(GL_TEXTURE_2D, r.glTexY);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, frameW, frameH,
-                     0, GL_RED, GL_UNSIGNED_BYTE, nullptr);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        glBindTexture(GL_TEXTURE_2D, r.glTexUV);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RG8, frameW / 2, frameH / 2,
-                     0, GL_RG, GL_UNSIGNED_BYTE, nullptr);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        glBindTexture(GL_TEXTURE_2D, 0);
-
-        r.hY = gWglDXRegisterObjectNV(static_cast<HANDLE>(m_interopDevice),
-                                      d3d11Tex, r.glTexY,
-                                      GL_TEXTURE_2D, WGL_ACCESS_READ_ONLY_NV);
-        if (!r.hY) {
-            static bool warnedY = false;
-            if (!warnedY) {
-                qWarning() << "[interop] register Y plane failed for d3d11Tex=" << d3d11Tex
-                           << "subres=" << subresource
-                           << "— falling back to QImage path for this frame";
-                warnedY = true;
-            }
-            glDeleteTextures(1, &r.glTexY);
-            glDeleteTextures(1, &r.glTexUV);
-            return;
-        }
-        r.hUV = gWglDXRegisterObjectNV(static_cast<HANDLE>(m_interopDevice),
-                                       d3d11Tex, r.glTexUV,
-                                       GL_TEXTURE_2D, WGL_ACCESS_READ_ONLY_NV);
-        if (!r.hUV) {
-            static bool warnedUV = false;
-            if (!warnedUV) {
-                qWarning() << "[interop] register UV plane failed for d3d11Tex=" << d3d11Tex
-                           << "subres=" << subresource
-                           << "— falling back to QImage path for this frame";
-                warnedUV = true;
-            }
-            if (gWglDXUnregisterObjectNV)
-                gWglDXUnregisterObjectNV(static_cast<HANDLE>(m_interopDevice), r.hY);
-            glDeleteTextures(1, &r.glTexY);
-            glDeleteTextures(1, &r.glTexUV);
-            return;
-        }
-        auto inserted = cache.emplace(key, r);
-        it = inserted.first;
-    }
-
-    NV12RegisteredTex &r = it->second;
-
-    HANDLE handles[2] = { r.hY, r.hUV };
-    // Phase 1e Win #11 stall trace — wglDXLockObjectsNV is a CPU↔GPU
-    // sync barrier; under multi-track AV1 1440p decode + screen capture
-    // adapter contention this can block the GL render thread for 1–2 s
-    // without triggering any decode-side probe. Default off.
-    const bool traceStall = stallTraceEnabled();
-    QElapsedTimer interopLockTimer;
-    if (traceStall)
-        interopLockTimer.start();
-    if (!gWglDXLockObjectsNV(static_cast<HANDLE>(m_interopDevice), 2, handles)) {
-        static bool warnedLock = false;
-        if (!warnedLock) {
-            qWarning() << "[interop] wglDXLockObjectsNV failed — falling back this frame";
-            warnedLock = true;
-        }
-        return;
-    }
-    if (traceStall && interopLockTimer.isValid()) {
-        const qint64 elapsedMs = interopLockTimer.elapsed();
-        if (elapsedMs >= kStallThresholdInteropLockMs) {
-            qWarning().noquote()
-                << QStringLiteral("[stall>=%1ms] wglDXLockObjectsNV %2ms")
-                       .arg(kStallThresholdInteropLockMs)
-                       .arg(elapsedMs);
-        }
-    }
-
-    // Letterbox the NV12 fast path the same way the legacy path does so
-    // viewport math stays consistent with displayAspectRatio.
-    const qreal dpr = devicePixelRatioF();
-    const int physW = qMax(1, qRound(width() * dpr));
-    const int physH = qMax(1, qRound(height() * dpr));
-    const double frameAspect =
-        (m_displayAspectRatio > 0.0 && std::isfinite(m_displayAspectRatio))
-            ? m_displayAspectRatio
-            : (r.height > 0 ? static_cast<double>(r.width) / r.height : 1.0);
-    const double widgetAspect = physH > 0 ? static_cast<double>(physW) / physH : frameAspect;
-    int viewportX = 0, viewportY = 0, viewportW = physW, viewportH = physH;
-    if (frameAspect > 0.0 && widgetAspect > 0.0) {
-        if (widgetAspect > frameAspect) {
-            viewportW = qMax(1, qRound(physH * frameAspect));
-            viewportX = (physW - viewportW) / 2;
-        } else {
-            viewportH = qMax(1, qRound(physW / frameAspect));
-            viewportY = (physH - viewportH) / 2;
-        }
-    }
-    glViewport(viewportX, viewportY, viewportW, viewportH);
-
-    const bool bound = m_nv12Program->bind();
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, r.glTexY);
-    m_nv12Program->setUniformValue(m_locNv12TexY, 0);
-    glActiveTexture(GL_TEXTURE1);
-    glBindTexture(GL_TEXTURE_2D, r.glTexUV);
-    m_nv12Program->setUniformValue(m_locNv12TexUV, 1);
-    m_vao.bind();
-    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-    m_vao.release();
-    m_nv12Program->release();
-
-    const bool unlocked = gWglDXUnlockObjectsNV(static_cast<HANDLE>(m_interopDevice), 2, handles);
-    if (m_perfHudEnabled) {
-        glActiveTexture(GL_TEXTURE0);
-        glViewport(0, 0, physW, physH);
-        if (bound && unlocked && glGetError() == GL_NO_ERROR)
-            finishVideoDraw(true);
-    }
-#endif
-}
-
 VideoPlayer *GLPreview::ownerPlayer() const
 {
     for (QWidget *w = parentWidget(); w; w = w->parentWidget()) {
@@ -2364,6 +2270,7 @@ double GLPreview::resolveCameraSeconds() const
 
 void GLPreview::paintGL()
 {
+    Q_ASSERT(thread() == QThread::currentThread());
     beginVideoDraw();
     if (!hasCurrentContext())
         return;
@@ -2386,25 +2293,34 @@ void GLPreview::paintGL()
     if (m_lutNeedsUpload)
         syncLutTextures();
 
-#if defined(Q_OS_WIN)
-    if (m_interopDevice && m_currentInteropD3D11Device != m_pendingD3D11Device)
-        closeInteropDevice(true);
-    else if (m_interopCacheNeedsFlush)
-        releaseRegisteredTexturesLocked(true);
-    // Lazy-open the interop device the first paint after VideoPlayer hands
-    // us a D3D11 device — eager open would race initializeGL.
-    if (m_interopAvailable && m_pendingD3D11Device && !m_interopDevice)
-        ensureInteropDeviceForPaint();
+    // US-T36 Permanent 16:9 export canvas frame — drawn on every repaint as
+    // a static visual reference so users understand what portion of their
+    // composition ends up inside the exported video. Drawn BEFORE the video
+    // transform selection so the selection handles render on top.
+    const auto drawCanvasFrame = [this] {
+        const QRectF canvasRect = canvasFrameRect();
+        QPainter cpainter(this);
+        cpainter.setRenderHint(QPainter::Antialiasing, true);
+        QPen canvasPen(QColor(255, 200, 0, 220));
+        canvasPen.setStyle(Qt::SolidLine);
+        canvasPen.setWidth(2);
+        cpainter.setPen(canvasPen);
+        cpainter.setBrush(Qt::NoBrush);
+        cpainter.drawRect(canvasRect);
+    };
 
-    if (m_pendingD3D11Texture && m_interopAvailable
-        && !projectCamera.trueProjection) {
-        renderPendingD3D11Frame();
-        if (m_timecodeBurnInRenderer.settings().enabled)
-            paintTimecodeBurnInOverlay();
-        undotrace::log("gl:paintGL:exit");
-        return;
+    if (m_dx->deferred && !m_dx->poisoned) retireInterop();
+    if (m_interopVisible) {
+        if (!projectCamera.trueProjection && allowsInteropProcessing() && isInteropAvailable()
+            && drawInterop()) {
+            m_dx->breaker.recordSuccess();
+            drawCanvasFrame();
+            finishVideoDraw(true);
+            return;
+        }
+        invalidateInterop();
+        glClear(GL_COLOR_BUFFER_BIT);
     }
-#endif
 
     // Opt-in preview uses the export layer stack, including multi-track/baked
     // frames. This also avoids projecting a flattened composite or applying
@@ -3135,21 +3051,7 @@ void GLPreview::paintGL()
         }
     }
 
-    // US-T36 Permanent 16:9 export canvas frame — drawn on every repaint as
-    // a static visual reference so users understand what portion of their
-    // composition ends up inside the exported video. Drawn BEFORE the video
-    // transform selection so the selection handles render on top.
-    {
-        const QRectF canvasRect = canvasFrameRect();
-        QPainter cpainter(this);
-        cpainter.setRenderHint(QPainter::Antialiasing, true);
-        QPen canvasPen(QColor(255, 200, 0, 220));
-        canvasPen.setStyle(Qt::SolidLine);
-        canvasPen.setWidth(2);
-        cpainter.setPen(canvasPen);
-        cpainter.setBrush(Qt::NoBrush);
-        cpainter.drawRect(canvasRect);
-    }
+    drawCanvasFrame();
 
     // US-T34 OBS-style video transform selection overlay — drawn only when
     // the text tool is off and the user has selected the video source.

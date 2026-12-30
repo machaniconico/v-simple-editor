@@ -45,9 +45,11 @@ endif()
 
 set(APP_EXECUTABLE_TYPE "")
 set(APP_RESOURCES "")
+set(V1_PREFETCH_SELFTEST src/selftests/v1_decode_prefetch_selftest.cpp)
 if(WIN32)
     set(APP_EXECUTABLE_TYPE WIN32)
     set(APP_RESOURCES resources/app-icon.rc)
+    set(V1_PREFETCH_SELFTEST src/selftests/v1_decode_prefetch_windows.cpp)
 endif()
 
 add_executable(${PROJECT_NAME} ${APP_EXECUTABLE_TYPE}
@@ -382,6 +384,7 @@ add_executable(${PROJECT_NAME} ${APP_EXECUTABLE_TYPE}
     src/selftests/speed_ramp_audio_selftest.cpp
     src/selftests/ssot_decode_cache_selftest.cpp
     src/selftests/av_sync_playback_selftest.cpp
+    ${V1_PREFETCH_SELFTEST}
     src/selftests/audio_audible_clock_selftest.cpp
     src/selftests/playback_deadline_selftest.cpp
     src/selftests/playback_stats_selftest.cpp
@@ -519,6 +522,7 @@ add_executable(${PROJECT_NAME} ${APP_EXECUTABLE_TYPE}
     src/selftests/competitor_gap_p2_selftest.cpp
     src/selftests/radeon_amf_selftest.cpp
     src/selftests/amd_gpu_support_selftest.cpp
+    src/selftests/d3d11_interop_blit_selftest.cpp
     src/selftests/qrhi_preview_selftest.cpp
     src/selftests/puppet_arap_selftest.cpp
     src/selftests/puppet_phase3_selftest.cpp
@@ -684,6 +688,8 @@ add_executable(${PROJECT_NAME} ${APP_EXECUTABLE_TYPE}
     src/playback/AudibleClockTracker.cpp
     src/playback/PlaybackDeadlineScheduler.h
     src/playback/PlaybackDeadlineScheduler.cpp
+    src/playback/V1DecodePrefetcher.h
+    src/playback/V1DecodePrefetcher.cpp
     src/playback/AudioPrerollPolicy.h
     src/playback/PlaybackPerfPolicy.h
     src/playback/PlaybackSwsBuffer.h
@@ -830,6 +836,8 @@ add_executable(${PROJECT_NAME} ${APP_EXECUTABLE_TYPE}
     src/AudioDuckingDialog.cpp
     src/GLPreview.cpp
     src/D3D11Bridge.cpp
+    src/playback/D3D11Nv12Blitter.h
+    src/playback/D3D11Nv12Blitter.cpp
     src/ShaderEffect.cpp
     src/WaveformGenerator.cpp
     src/AutoEdit.cpp
