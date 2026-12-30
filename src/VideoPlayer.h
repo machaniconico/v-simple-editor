@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QWidget>
+#include <QPointer>
 #include <QLabel>
 #include <QImage>
 #include <QColor>
@@ -31,6 +32,7 @@
 #include "OnionSkin.h"     // ONION-SKIN: 前後フレーム半透明オーバーレイ (プレビュー表示専用)
 #include "StillCompare.h"  // STILLS-WIPE: 保存スチル比較 (プレビュー表示専用)
 #include "playback/PlaybackDeadlineScheduler.h"
+#include "playback/V1DecodePrefetcher.h"
 #include "playback/PlaybackStatsTracker.h"
 #include "playback/AvSyncController.h"
 #include "playback/CompositeFrameCache.h"     // ADAPTIVE-1: 合成フレーム LRU キャッシュ
@@ -484,6 +486,114 @@ private:
     void resetDecoder();
     void restartPlaybackDeadline();
     friend int runAvSyncPlaybackSelftest();
+    friend int runV1DecodePrefetchSelftest();
+    enum class V1TestTick { Regular, Retry, PendingSeekWindow };
+    using V1TestPoint = playback::V1TracePoint;
+    using V1TestEvent = playback::V1TraceEvent;
+    struct V1TestOptions {
+        std::size_t capacity = 3;
+        int uiRetryMs = 2;
+        std::chrono::milliseconds workerRetry{2};
+        bool manualTimers = false;
+        bool forceSoftware = false;
+        std::function<std::int64_t()> nowNs;
+        std::function<playback::AudibleClockSnapshot(std::int64_t)> audibleClockAt;
+        std::function<void(const V1TestEvent&)> observe;
+        std::function<void(const playback::V1CancelToken&)> beforeWorkerDecode;
+        std::function<AVFrame*()> allocFrame;
+        std::function<int(AVFormatContext*, AVPacket*)> readFrame;
+        std::function<int(AVCodecContext*, const AVPacket*)> sendPacket;
+        std::function<int(AVCodecContext*, AVFrame*)> receiveFrame;
+        std::function<int(AVFrame*, const AVFrame*, int)> transferFrame;
+        std::function<int(AVFrame*, const AVFrame*)> copyFrameProps;
+        std::function<int(AVFormatContext*, int, std::int64_t, int)> seekFrame;
+        std::function<std::optional<AVPixelFormat>(const AVCodecContext*)> formatForBinding;
+    };
+    struct V1TestSnapshot {
+        playback::V1DecodeState state;
+        std::optional<playback::V1Epoch> activeEpoch;
+        playback::V1CursorKey cursor;
+        std::size_t queued, reserved, handedBack;
+        bool terminal, decoderEof, playing, pendingSeek, seekInProgress, cursorUsable;
+        bool pendingPacket, demuxEof, drainAccepted, hasLookahead;
+        bool retryArmed, regularTimerArmed;
+        std::uint64_t retryTicket, deadlineToken;
+        std::int64_t deadlineNs, lastSyncAdjustNs, sourceUs, timelineUs, unreachedSyncUs;
+        int activeEntry, skippedThisTick, presentationWidth, presentationHeight;
+    };
+
+    VideoPlayer(QWidget* parent, const V1TestOptions& options);
+    V1TestSnapshot v1SnapshotForTest() const;
+    bool waitForV1ReadyForTest(playback::V1Epoch epoch, std::size_t minQueued,
+                              bool requireTerminal, std::chrono::milliseconds watchdog);
+    void driveV1TickForTest(V1TestTick kind, std::uint64_t ticket = 0);
+
+    const V1TestOptions m_v1Options;
+    const bool m_v1Enabled;
+    std::unique_ptr<playback::V1DecodePrefetcher> m_v1Worker;
+    playback::V1FfmpegCursor m_v1Pump;
+    playback::V1Handoff m_v1Prefix;
+    playback::V1CursorKey m_v1Key{};
+    std::optional<playback::V1Epoch> m_v1Epoch;
+    std::uint64_t m_v1Instance = 0;
+    bool m_v1Invalid = false, m_v1Reported = false, m_v1Eof = false;
+    bool m_v1Exclusive = false, m_v1DeferredRedraw = false;
+    // A direct slot may destroy the player during a transport signal.
+    class V1Lease {
+    public:
+        explicit V1Lease(VideoPlayer* player);
+        ~V1Lease();
+        V1Lease(const V1Lease&) = delete;
+    private:
+        QPointer<VideoPlayer> player;
+        bool previous;
+    };
+    playback::V1PollKind m_v1Read = playback::V1PollKind::Inactive;
+    AVRational m_v1Rate{30, 1}, m_v1TimeBase{0, 1};
+    AVRational m_v1StreamSar{0, 1};
+    int64_t m_v1Start = AV_NOPTS_VALUE;
+    int m_v1Width = 0, m_v1Height = 0;
+    struct V1Metadata {
+        int width = 0, height = 0;
+        std::uint64_t sentinel = 0, epoch = 0;
+    } m_v1Current, m_v1Ahead;
+    using FormatBinding = std::unique_ptr<AVPixelFormat>;
+    FormatBinding m_v1Binding;
+    void bindV1Format(AVCodecContext*, AVPixelFormat, FormatBinding&);
+    void closeV1Codec(AVCodecContext*&, FormatBinding&);
+    void snapshotV1Stream();
+    void resetV1Cursor(bool newDecoder);
+    void discardV1();
+    void preserveV1();
+    void admitV1();
+    bool seekV1(int64_t timestamp, bool tail);
+    playback::V1PollResult pollV1(bool probe);
+    bool readV1(bool displayFrame, bool* decoderEof, AVFrame* raw);
+    void reportV1Error(const playback::V1DecodeError& error);
+    V1TestEvent v1Event(V1TestPoint) const;
+    void observeV1(V1TestEvent) const;
+    int64_t v1Now() const;
+    playback::AudibleClockSnapshot v1Clock(int64_t now) const;
+
+    struct V1Timing {
+        int64_t sourceUs, timestamp;
+        double periodNs, durationNs = 0;
+    };
+    V1Timing nextV1Timing(const AVFrame*, V1Timing previous, double& deltaNs) const;
+    struct V1Acquisition {
+        std::optional<V1Timing> timing;
+        std::optional<playback::AudibleClockSnapshot> audio;
+        int64_t start = 0, syncTarget = -1;
+        int syncFrames = 0;
+        bool synced = false;
+    } m_v1Acquire;
+    bool m_v1Regular = false;
+    std::uint64_t m_v1Ticket = 0, m_v1Generation = 0, m_v1Deadline = 0;
+    playback::V1CursorKey m_v1RetryKey{};
+    void invalidateV1Retry();
+    void armV1Retry();
+    void playbackTimeout(std::uint64_t ticket);
+
     friend int runPlaybackPerfHudSelftest();
     friend int runPlaybackPerfPreviewSelftest();
     static int exchangeProxyForTest(int value);
@@ -527,7 +637,7 @@ private:
     bool seekInternal(int64_t positionUs, bool displayFrame, bool precise,
                       bool decodeWithoutDisplay = false,
                       SeekDisplayMode mode = SeekDisplayMode::Default);
-    bool decodeNextFrame(bool displayFrame, bool *decoderEof = nullptr, AVFrame *raw = nullptr);
+    bool decodeNextFrame(bool displayFrame, bool *decoderEof = nullptr, AVFrame *raw = nullptr, bool streaming = false);
     bool decodeCatchupFrame(bool *decoderEof);
     bool presentDecodedFrame(AVFrame *frame, bool displayFrame);
     // US-2400: where the nested-sequence SSOT shows the frame and the decoder is
@@ -537,7 +647,7 @@ private:
     // it did nothing.
     // A tick/frame step decodes once more after syncing; a CPU redraw uses
     // the cached frame directly and must reach the first frame at-or-after target.
-    int64_t syncDecoderToPlayheadIfBehind(bool consumerDecodeFollows);
+    int64_t syncDecoderToPlayheadIfBehind(bool consumerDecodeFollows, bool streaming = false);
     void rememberUnreachedDecoderSync(int64_t targetUs);
     // Phase 1e — V1 fast path is opt-in via VEDITOR_GL_INTEROP=1 and limited
     // to a narrow set of conditions: HW-decoded D3D11 frame, no overlays
@@ -624,6 +734,7 @@ private:
         AVFrame *swFrame = nullptr;
         AVPacket *packet = nullptr;
         int videoStreamIndex = -1;
+        FormatBinding binding;
         AVPixelFormat hwPixFmt = AV_PIX_FMT_NONE;
         int64_t durationUs = 0;
         int64_t frameDurationUs = 0;

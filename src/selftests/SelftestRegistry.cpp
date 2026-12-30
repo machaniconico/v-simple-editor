@@ -4,6 +4,8 @@
 // units; this file only owns the routing (struct table + dispatch helpers).
 
 #include "SelftestRegistry.h"
+#include "../playback/V1DecodePrefetcher.h"
+#include <QScopeGuard>
 
 #include <chrono>
 #include <condition_variable>
@@ -229,6 +231,7 @@ int runBladeMcpRippleSelftest();
 int runSpeedRampAudioSelftest();
 int runSsotDecodeCacheSelftest();
 int runAvSyncPlaybackSelftest();
+int runV1DecodePrefetchSelftest();
 int runAudioAudibleClockSelftest();
 int runPlaybackDeadlineSelftest();
 int runPlaybackStatsSelftest();
@@ -1102,6 +1105,9 @@ const ArgvSelftestEntry kArgvSelftests[] = {
       "Wave 38 A7 SSOT Decode Acceleration: persistent FFmpeg decoder session pool, sequential forward seek avoidance, reverse GOP AVFrame buffer, byte-budgeted LRU frame/interval cache, EOF/flush parity, file-change invalidation, thread-safety & renderFrameAt throughput (8 gates)" },
     { "av-sync-playback", "VEDITOR_AV_SYNC_PLAYBACK_SELFTEST", runAvSyncPlaybackSelftest, true,
       "Preview A/V sync guards, continuous cuts, bounded timer correction and overrun recovery" },
+    { "v1-decode-prefetch", "VEDITOR_V1_DECODE_PREFETCH_SELFTEST",
+      runV1DecodePrefetchSelftest, true,
+      "V1 decode prefetch concurrency, FFmpeg results and playback parity (17 gates)" },
     { "audio-audible-clock", "VEDITOR_AUDIO_AUDIBLE_CLOCK_SELFTEST", runAudioAudibleClockSelftest, false,
       "Audible PCM queue timing, seek lifecycle and concurrent snapshot consistency" },
     { "playback-stats", "VEDITOR_PLAYBACK_STATS_SELFTEST", runPlaybackStatsSelftest, false,
@@ -1594,6 +1600,8 @@ void reportTally(int passed, int failed, int skipped)
 
 static int runEntryChecked(const ArgvSelftestEntry &e)
 {
+    const bool previous = playback::legacySelftest.exchange(e.fn != runV1DecodePrefetchSelftest);
+    const auto restore = qScopeGuard([previous] { playback::legacySelftest = previous; });
     {
         std::lock_guard<std::mutex> lock(g_entryTallyMutex);
         g_entryTally = EntryTally{};
@@ -1709,6 +1717,8 @@ namespace {
 // Each maps directly to a function in parity_matte_selftests.cpp.
 std::optional<int> dispatchLegacyTrackmatte(const QStringList& args)
 {
+    const bool previous = playback::legacySelftest.exchange(true);
+    const auto restore = qScopeGuard([previous] { playback::legacySelftest = previous; });
     if (args.contains(QStringLiteral("--selftest-trackmatte-parity"))) {
         writeLogLine("INFO", "running --selftest-trackmatte-parity");
         armWatchdog("selftest-trackmatte-parity");
