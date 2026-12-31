@@ -379,7 +379,14 @@ private:
     void detectInteropExtension();
     bool retireInterop(bool closeDevice = true);
     bool drawInterop();
+    bool drawInteropLocked();
+    playback::D3D11Nv12Blitter::LockObserver m_lockObserver;
     void invalidateInterop();
+    friend class VideoPlayer;
+    enum class InteropEvent { Open, Close, Register, Unregister };
+    std::function<void(InteropEvent)> m_interopEvent;
+    std::function<void()> m_onVideoDraw;
+    quint64 m_videoDrawGeneration = 0;
     friend struct InteropProbe;
     friend struct SeekPerfProbe;
     friend int runPlaybackPerfHudSelftest();
@@ -776,6 +783,7 @@ private:
     bool m_interopVisible = false;
     quint64 m_displayGeneration = 0;
     enum class InteropFault { None, Setup, Blit, Unsupported, Register, Lock, Unlock };
+    InteropFault m_seekFault = InteropFault::None;
     struct InteropStats {
         InteropFault fault = InteropFault::None;
         bool flush = true, bgra = false;

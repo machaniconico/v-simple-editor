@@ -96,6 +96,13 @@ struct V1Handoff {
     V1PollResult tryPop();
     std::size_t size() const { return count; }
     bool hasTerminal() const { return terminal.has_value(); }
+    bool compatible(V1CursorKey cursor) const {
+        return (!count && !terminal) || key == cursor;
+    }
+    void append(V1CursorKey cursor, V1PollResult&& item) {
+        key = cursor;
+        push(std::move(item));
+    }
     void latch(V1CursorKey cursor, V1PollResult&& item) {
         key = cursor;
         terminal = std::move(item);
@@ -118,6 +125,13 @@ class V1CancelToken {
     std::atomic<Request> control{NoneRequested};
 
 public:
+    void revoke(V1QuiesceMode mode = V1QuiesceMode::Discard) {
+        if (mode == V1QuiesceMode::Discard) control = Discard;
+        else {
+            auto expected = NoneRequested;
+            control.compare_exchange_strong(expected, Preserve);
+        }
+    }
     V1Epoch epoch() const { return id; }
     bool discardRequested() const noexcept;
     bool preserveRequested() const noexcept;
@@ -135,9 +149,15 @@ public:
     V1DecodePrefetcher& operator=(const V1DecodePrefetcher&) = delete;
 
     std::optional<V1Epoch> start(V1CursorKey, V1DecodeOne,
-                                 V1Handoff* seed = nullptr);
+                                 V1Handoff* seed = nullptr, std::function<void()> ready = {});
     V1PollResult tryPop(V1Epoch);
     V1Handoff quiesce(V1QuiesceMode = V1QuiesceMode::Discard);
+    // Exclusive commands share the decoder thread with ordinary prefetch.
+    // Revoke never waits for a reservation. A queued command can be replaced.
+    void revoke(std::function<void(V1Handoff)> preserve = {});
+    bool submit(std::function<void()> command);
+    void barrier();
+    bool busy() const;
     V1DecodeState state() const;
     // Owner only, before the first start. Observers run outside the queue lock.
     void setObserver(V1Observer observer) { trace = std::move(observer); }
@@ -155,7 +175,10 @@ private:
     V1Epoch issued, active = 0;
     V1DecodeState phase = V1DecodeState::Idle;
     bool reserved = false, notifying = false, shutdown = false;
-    V1CancelToken token;
+    std::shared_ptr<V1CancelToken> token;
+    std::function<void()> pending, firstReady;
+    std::function<void(V1Handoff)> handback;
+    bool retiring = false, executing = false;
     V1DecodeOne decode;
     V1Observer trace;
     V1Handoff queue;
@@ -171,6 +194,12 @@ struct V1FfmpegCursor {
     bool download = true;  // Seek priming keeps the original UI transfer path.
     std::optional<V1DecodeError> fatal;
     bool drained = false;
+    V1Frame deferredTransfer;
+    void resetAfterFlush();
+    // Report actual call boundaries independently of the cancellable trace.
+    std::function<bool(V1TracePoint, bool)> entering;
+    std::function<void(V1TracePoint, int)> exited;
+    std::function<std::shared_ptr<void>(const AVFrame*)> transferLease;
     V1TraceEvent identity{};
     V1Observer observe;
     std::function<AVFrame*()> allocFrame;

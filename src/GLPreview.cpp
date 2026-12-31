@@ -1603,6 +1603,7 @@ void GLPreview::setSharedD3D11Device(void *device)
 
 void GLPreview::invalidateInterop()
 {
+    m_onVideoDraw = {};
     m_interopVisible = false;
     const auto failed = m_submittedFrame;
     m_submittedFrame = m_uploadedSubmission = m_drawnSubmission = {};
@@ -1643,6 +1644,7 @@ bool GLPreview::retireInterop(bool closeDevice)
     if (d.object) {
         if (!d.unregisterObject(m_interopDevice, d.object)) return failed("unregister");
         if (m_probe) ++m_probe->releases;
+        if (m_interopEvent) m_interopEvent(InteropEvent::Unregister);
         d.object = nullptr;
     }
     if (d.texture) glDeleteTextures(1, &d.texture);
@@ -1653,6 +1655,7 @@ bool GLPreview::retireInterop(bool closeDevice)
         if (!d.close(m_interopDevice)) return failed("close");
         m_interopDevice = nullptr;
         if (m_probe) ++m_probe->closes;
+        if (m_interopEvent) m_interopEvent(InteropEvent::Close);
     }
     if (m_probe)
         m_probe->ordered &= !d.object && !d.locked && !d.texture
@@ -1708,7 +1711,7 @@ bool GLPreview::displayD3D11Frame(const playback::Nv12Input &input, double aspec
         retireInterop();
         return false;
     };
-    const auto fault = m_probe ? m_probe->fault : InteropFault::None;
+    const auto fault = m_probe ? m_probe->fault : m_seekFault;
     if (fault == InteropFault::Setup) return fail("setup");
     QElapsedTimer timer;
     if (m_probe) timer.start();
@@ -1727,6 +1730,7 @@ bool GLPreview::displayD3D11Frame(const playback::Nv12Input &input, double aspec
     if (!m_interopDevice) {
         m_interopDevice = d.open(d.blitter.device());
         if (m_probe && m_interopDevice) ++m_probe->opens;
+        if (m_interopEvent && m_interopDevice) m_interopEvent(InteropEvent::Open);
     }
     if (!m_interopDevice) return fail("open");
     if (!d.object) {
@@ -1737,12 +1741,14 @@ bool GLPreview::displayD3D11Frame(const playback::Nv12Input &input, double aspec
                                         GL_TEXTURE_2D, WGL_ACCESS_READ_ONLY_NV);
         if (!d.object) return fail("register");
         if (m_probe) ++m_probe->registrations;
+        if (m_interopEvent) m_interopEvent(InteropEvent::Register);
     }
     ++m_displayGeneration;
     m_displayAspectRatio = aspect > 0 ? aspect : double(input.width) / input.height;
     m_stabFrameW = input.width;
     m_stabFrameH = input.height;
     m_interopVisible = true;
+    m_lockObserver = input.lockObserver;
     submitVideo(playbackUs, true);
     update();
     return true;
@@ -1757,6 +1763,15 @@ bool GLPreview::displayD3D11Frame(const playback::Nv12Input &input, double aspec
 bool GLPreview::drawInterop()
 {
 #ifdef Q_OS_WIN
+    return m_dx->blitter.withOutputContext([this] { return drawInteropLocked(); });
+#else
+    return false;
+#endif
+}
+
+bool GLPreview::drawInteropLocked()
+{
+#ifdef Q_OS_WIN
     auto &d = *m_dx;
     const auto fault = m_probe ? m_probe->fault : InteropFault::None;
     QElapsedTimer timer;
@@ -1767,6 +1782,7 @@ bool GLPreview::drawInterop()
         return false;
     }
     d.locked = true;
+    if (m_lockObserver) m_lockObserver(2, 0);
     if (m_probe) m_probe->lockNs = timer.nsecsElapsed();
     if (timer.isValid() && timer.elapsed() >= kStallThresholdInteropLockMs)
         qWarning() << "[interop] lock ms" << timer.elapsed();
@@ -1810,6 +1826,7 @@ bool GLPreview::drawInterop()
     glActiveTexture(unit);
     glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
     // Inject failure only after unlocking. Retry a real unlock failure at teardown.
+    if (m_lockObserver) m_lockObserver(2, 1);
     d.locked = !d.unlock(m_interopDevice, 1, &d.object);
     if (d.locked || fault == InteropFault::Unlock) {
         warnInteropFailure("unlock");
@@ -2131,6 +2148,11 @@ void GLPreview::finishVideoUpload(bool uploaded)
 
 void GLPreview::finishVideoDraw(bool interop)
 {
+    if (m_onVideoDraw && m_videoDrawGeneration == m_displayGeneration) {
+        auto callback = std::move(m_onVideoDraw);
+        m_onVideoDraw = {};
+        callback();
+    }
     if (!m_perfHudEnabled)
         return;
     if (interop)
@@ -3003,7 +3025,7 @@ void GLPreview::paintGL()
     m_texture->release();
     m_program->release();
     glViewport(0, 0, physW, physH);
-    if (m_perfHudEnabled && bound && glGetError() == GL_NO_ERROR)
+    if ((m_perfHudEnabled || m_onVideoDraw) && bound && glGetError() == GL_NO_ERROR)
         finishVideoDraw(false);
 
     if (m_timecodeBurnInRenderer.settings().enabled)

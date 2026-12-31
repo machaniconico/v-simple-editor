@@ -160,6 +160,12 @@ public:
         int seekCalls = 0, frames = 0, transfers = 0, conversions = 0;
         // Negative denotes a stage that was never entered.
         qint64 seekNs = -1, decodeNs = -1, imageNs = -1, displayNs = -1, totalNs = -1;
+        quint64 generation = 0;
+        qint64 ingressNs = -1, returnedNs = -1, dispatchNs = -1;
+        qint64 keyEnqueueNs = -1, keySubmitNs = -1, finalEnqueueNs = -1, finalSubmitNs = -1;
+        qint64 warmNs = -1;
+        int warmTransfers = 0, failureCode = 0;
+        QString failureOperation;
     };
     SeekPerfSample lastSeekPerf() const { return m_lastSeekPerf; }
     QImage currentPreviewPixels();
@@ -646,6 +652,71 @@ private:
         double periodNs, durationNs = 0;
     };
     V1Timing nextV1Timing(const AVFrame*, V1Timing previous, double& deltaNs) const;
+    using SeekPoint = AsyncSeekTestPoint;
+    using SeekOp = AsyncSeekTestOp;
+    using SeekEvent = AsyncSeekTestEvent;
+    using SeekFault = AsyncSeekTestFault;
+    struct SeekJob;
+    struct SeekRelay;
+    struct InterruptBinding {
+        AVIOInterruptCB previous{};
+        const playback::V1CancelToken *active = nullptr;
+        void install(AVFormatContext *&);
+    };
+    std::unique_ptr<InterruptBinding> m_interrupt;
+    struct SeekTarget {
+        QString file;
+        int stream = -1, entry = -1;
+        std::uint64_t decoder = 0, mapping = 0;
+        qint64 source = 0, timeline = 0, out = INT64_MAX;
+        bool precise = false;
+    };
+    bool m_asyncEnabled = false, m_asyncDirty = false, m_asyncPlay = false;
+    int m_hwReserve = 0;
+    playback::V1Frame m_boundaryFrame;
+    bool m_atWarmBoundary = false, m_waitingForEpoch = false;
+    std::shared_ptr<playback::V1Handoff> m_retiringPrefix;
+    void returnFirstReservation();
+    void finishFirstReservation();
+    bool m_asyncInline = false, m_asyncDeviceFailed = false;
+    playback::V1Frame *m_inDelivery = nullptr;
+    std::shared_ptr<void> *m_deliveryRef = nullptr;
+    bool m_delivering = false, m_asyncCommitted = false, m_firstReadyExpired = false;
+    std::uint64_t m_asyncGen = 0, m_mapping = 0, m_serial = 0, m_seedGen = 0;
+    std::uint64_t m_committedSerial = 0;
+    qint64 m_firstReadyAt = -1, m_ingressNs = -1, m_returnedNs = -1, m_keySubmitNs = -1;
+    bool m_audioHeld = false;
+    std::optional<SeekTarget> m_target, m_satisfied;
+    std::shared_ptr<SeekJob> m_job;
+    std::weak_ptr<SeekJob> m_retiringSeek;
+    std::unique_ptr<SeekRelay> m_relay;
+    playback::V1Frame m_displayFrame, m_backupFrame;
+    SeekEvent m_backupEvent{SeekPoint::Submit};
+    std::optional<SeekTarget> m_displayTarget, m_backupTarget;
+    std::shared_ptr<void> m_displayRef;
+    SeekEvent m_displayEvent{SeekPoint::Submit};
+    QImage m_backupRaw, m_backupSource, m_backupImage;
+    bool m_backupText = false, m_backupStab = false;
+    const SeekTarget *m_presentTarget = nullptr;
+    bool asyncSeekBusy() const;
+    std::optional<int> seekFault(SeekFault) const;
+    void seekTrace(SeekPoint, int64_t position = -1) const;
+    std::optional<SeekTarget> resolveAsync(qint64, bool) const;
+    void beginAsync(int ms, bool precise);
+    bool dispatchAsync();
+    void revokeAsync();
+    void asyncBarrier(bool keepSeed = false);
+    void discardSeed();
+    bool recoverAsync();
+    void asyncWake();
+    bool deliverAsync(std::uint64_t, int);
+    void completeAsync();
+    void waitFirstReady();
+    void resumeAsync();
+    void traceDraw(SeekEvent);
+    void publishPosition(int64_t displayUs, int64_t totalUs);
+    static V1Timing frameTiming(const AVFrame*, V1Timing, double&, AVRational, int64_t,
+                                int64_t, int64_t, const playback::PlaybackDeadlineScheduler&);
     struct V1Acquisition {
         std::optional<V1Timing> timing;
         std::optional<playback::AudibleClockSnapshot> audio;
@@ -719,8 +790,8 @@ private:
     friend struct InteropProbe;
     friend struct SeekPerfProbe;
     bool interopEligible(qint64 timelineUs, bool seek = false, bool p010 = false,
-                         QStringList *vetoes = nullptr) const;
-    bool submitInteropFrame(AVFrame *frame, qint64 pts, qint64 logicalUs, bool seek);
+                         QStringList *vetoes = nullptr, const SeekTarget *target = nullptr) const;
+    bool submitInteropFrame(AVFrame *frame, qint64 pts, qint64 logicalUs, bool seek, const SeekEvent *event = nullptr);
     qint64 m_gpuDecodedUs = AV_NOPTS_VALUE;
     bool hasCurrentInteropFrame() const;
     bool materializeInteropFrame();
@@ -732,6 +803,7 @@ private:
     bool m_frameCompositedStale = false;
     playback::V1CursorKey m_gpuCursor{};
     qint64 m_gpuSourceUs = -1, m_gpuTimestamp = -1;
+    QImage seekFrameToImage(const AVFrame *frame);
     QImage frameToImage(const AVFrame *frame);
     AVFrame *ensureSwFrame(AVFrame *frame, SeekPerfSample *sample = nullptr);
     AVRational streamFrameRate() const;
@@ -804,6 +876,7 @@ private:
         // sequence index, which can shift independently.
         double clipIn = 0.0;
         AVFormatContext *formatCtx = nullptr;
+        std::unique_ptr<InterruptBinding> interrupt;
         AVCodecContext *codecCtx = nullptr;
         SwsContext *swsCtx = nullptr;
         playback::PlaybackSwsBuffer swsBuffer;

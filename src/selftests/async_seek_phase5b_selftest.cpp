@@ -2434,7 +2434,7 @@ int runAsyncSeekPhase5bSelftest()
             if (e.code == 0) { // acquired
                 if (e.point == Point::FfmpegLock && !current.empty()) return false;
                 if (e.point == Point::DeviceLock && (holds(Point::QueueLock) || holds(Point::WglLock))) return false;
-                if (e.point == Point::WglLock && !holds(Point::DeviceLock)) return false;
+                if (e.point == Point::WglLock && (!holds(Point::FfmpegLock) || holds(Point::DeviceLock) || holds(Point::QueueLock))) return false;
                 current.push_back(e.point);
             } else if (e.code == 1) { // releasing
                 if (current.empty() || current.back() != e.point) return false;

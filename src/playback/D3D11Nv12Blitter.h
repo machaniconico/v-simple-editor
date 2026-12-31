@@ -2,6 +2,9 @@
 
 #include <cstdint>
 #include <memory>
+#include <functional>
+
+struct AVFrame;
 
 namespace playback {
 
@@ -18,10 +21,17 @@ struct Nv12Input {
     int width = 0, height = 0;
     Nv12Color color;
     void *frames = nullptr;
+    std::function<void(int, int)> lockObserver;
 };
 
 class D3D11Nv12Blitter {
 public:
+    using LockObserver = std::function<void(int, int)>;
+    // Independent presentation copy, never allocated from the decoder pool.
+    static AVFrame *copyForRestore(const AVFrame *);
+    bool withOutputContext(const std::function<bool()> &);
+    static int deviceStatus(void *device);
+    static int withContext(void *frames, const LockObserver &, const std::function<int()> &);
     D3D11Nv12Blitter();
     ~D3D11Nv12Blitter();
     enum class Match { Invalid, Rebuild, Resize, Ready };
