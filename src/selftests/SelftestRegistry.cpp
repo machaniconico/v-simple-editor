@@ -904,6 +904,8 @@ const ArgvSelftestEntry kArgvSelftests[] = {
       "swscale color matrix helper: colorspace/range/tag resolution + coefficient proof (8 gates)" },
     { "rgb-parade",        "VEDITOR_RGB_PARADE_SELFTEST",         runRgbParadeSelftest,          false,
       "RGB Parade scope: per-column R/G/B channel distribution and offscreen render dimensions (4 gates)" },
+    { "lumetri-scopes-async", nullptr, runLumetriScopesAsyncSelftest, true,
+      "Lumetri scopes: asynchronous ingress, coalescing, density snapshots and worker shutdown (7 gates)" },
     { "aces-color",        "VEDITOR_ACES_COLOR_SELFTEST",         runAcesColorSelftest,          false,
       "AcesColor: primaries matrices, Bradford, IDT/RRT/ODT round-trip" },
     { "ae-fx-blur",        "VEDITOR_AE_FX_BLUR_SELFTEST",         runAeFxBlurSelftest,           false,
