@@ -20,6 +20,7 @@ int runObjectRemovalSelftest();
 int runLight3DSelftest();
 int runVoiceIsolationSelftest();
 int runBatchExportE2ESelftest();
+int runNearFrameSeekPhase5c2Selftest();
 
 namespace selftests {
 

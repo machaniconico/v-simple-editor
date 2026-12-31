@@ -3013,6 +3013,34 @@ void VideoPlayer::resumeAsync()
     } else finish(AudioMixer::PrerollResult::Ready);
 }
 
+VideoPlayer::NearFrameTestSnapshot VideoPlayer::nearFrameSnapshotForTest() const
+{
+    return {};
+}
+
+bool VideoPlayer::setNearFrameInputForTest(NearFrameTestInput)
+{
+    return false;
+}
+
+bool VideoPlayer::setNearFrameScriptTimingForTest(AVRational, std::int64_t)
+{
+    return false;
+}
+
+VideoPlayer::NearFrameReason VideoPlayer::insertNearFrameForTest(qint64, const AVFrame*)
+{
+    return NearFrameReason::Admission;
+}
+
+void VideoPlayer::seekPreciseUsForTest(qint64)
+{
+}
+
+void VideoPlayer::forceNextSeekCanonicalForTest()
+{
+}
+
 bool VideoPlayer::deliverAsyncSeekForTest(std::uint64_t generation, int stage)
 {
     return deliverAsync(generation, stage);

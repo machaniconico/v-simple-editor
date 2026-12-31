@@ -510,6 +510,7 @@ private:
     friend int runAvSyncPlaybackSelftest();
     friend int runV1DecodePrefetchSelftest();
     friend int runAsyncSeekPhase5bSelftest();
+    friend struct NearFrameSeekPhase5c2Probe;
     enum class V1TestTick { Regular, Retry, PendingSeekWindow };
     using V1TestPoint = playback::V1TracePoint;
     using V1TestEvent = playback::V1TraceEvent;
@@ -522,7 +523,18 @@ private:
         Pause, Preserve, MixerPause, MixerSeek, MixerStop, Preroll, PrerollDone, MixerPlay,
         PlayAccepted, Deadline, PlaybackTick, SeekInternal, Conversion, Upload, Blit,
         Register, Unregister, DeviceOpen, DeviceClose, FrameRetain, FrameRelease,
-        FfmpegLock, DeviceLock, WglLock, QueueLock, Wait, Veto, PoolExhausted, PoolRetry, CodecClose
+        FfmpegLock, DeviceLock, WglLock, QueueLock, Wait, Veto, PoolExhausted, PoolRetry, CodecClose,
+        NearRouteVeto, ForwardAttempt, DecodedOutput, ForwardOutput, ForwardFallback,
+        BeforeAcknowledge, PositionPublish, FrameSignal, PlaybackPresented, PoolAdmission,
+        CacheInsert, CacheHit, CacheEvict, CacheInvalidate, CacheReject, CacheRelease
+    };
+    enum class NearFrameRoute { None, Prefix, Forward, Cache };
+    enum class NearFrameReason {
+        None, Ingress, Admission, Window, Epoch, Dirty, CursorKey, Unacknowledged, Terminal,
+        Boundary, Lookahead, Drain, NoProof, RoundedAnchor, Watermark, ExactKey, Radius, BeforeTarget,
+        Eof, Recoverable, Fatal, MissingPts, NonIncreasingPts, NewGop, Overshoot,
+        OutputBudget, CallBudget, TimeBudget, Pool, Presentation, CacheReference,
+        Hardware, Backing, Opaque, Extent, Overflow, Oversize, Allocation
     };
     struct AsyncSeekTestEvent {
         AsyncSeekTestPoint point;
@@ -538,13 +550,17 @@ private:
         const void* bindingIdentity = nullptr;
         bool hardware = false, warm = false, precise = false, busy = false, drain = false;
         bool guiHeld = false;
+        NearFrameRoute nearRoute = NearFrameRoute::None;
+        NearFrameReason nearReason = NearFrameReason::None;
+        std::uint64_t consumerGeneration = 0, requestId = 0;
+        bool lockHeld = false, cursorDirty = false;
     };
     enum class AsyncSeekTestFault {
         Admission, CursorAdapter, Flush, EnsureSwFrame, FrameToImage, Present, Materialize,
         SeedWorkerBusy, SeedOversize, SeedWorkerKey, SeedEpochExhausted, WarmAdmission, InlineConsumer,
         InteropVeto, InteropSetup, InteropRegister,
         InteropBlit, DeviceStatus, PoolHeadroom, PoolCapacity, MappingIdentity, DecoderIdentity,
-        RetainCommittedDisplay
+        RetainCommittedDisplay, NearCacheReference
     };
     struct V1TestOptions {
         std::size_t capacity = 3;
@@ -572,6 +588,9 @@ private:
         // An unset override uses the normal result of the operation.
         std::function<std::optional<int>(AsyncSeekTestFault)> asyncSeekFault;
         std::function<void(std::function<void(AudioMixer::PrerollResult)>)> asyncSeekPreroll;
+        std::size_t forwardOutputPreincrement = 0, forwardCallPreincrement = 0;
+        std::function<std::int64_t()> forwardNowNs;
+        std::function<std::uint64_t(const AVFrame*)> nearFrameSentinel;
     };
     struct V1TestSnapshot {
         playback::V1DecodeState state;
@@ -597,6 +616,30 @@ private:
     void driveV1TickForTest(V1TestTick kind, std::uint64_t ticket = 0);
     bool deliverAsyncSeekForTest(std::uint64_t generation, int stage);
     bool expireAsyncSeekFirstReadyForTest();
+
+    struct NearFrameTestSnapshot {
+        std::size_t records = 0, chargedBytes = 0, cacheHwRefs = 0;
+        std::uint64_t inserts = 0, hits = 0, evictions = 0, invalidations = 0;
+        std::uint64_t rejects = 0, releases = 0;
+        QVector<std::uint64_t> prefix;
+        bool terminal = false, boundary = false, lookahead = false;
+        std::uint64_t seedGeneration = 0, epoch = 0;
+        std::int64_t watermarkUs = AV_NOPTS_VALUE;
+        std::int64_t framePeriodUs = 0, windowUs = 0, toleranceUs = 0;
+    };
+    enum class NearFrameTestInput {
+        EofTerminal, ErrorTerminal, BoundaryFrame, SeedKeyMismatch, SeedEpochMismatch,
+        PrefixMissingPts, PrefixNonIncreasingPts, PrefixErrorItem, Lookahead, Draining,
+        MissingIndex, RoundedAnchor, SuppressNextWarm, DelayFirstReady, ReleaseFirstReady, DecoderReset,
+        StreamChange, DeviceRebind, ProxyReplacement, FormatDiscontinuity, ContentRevision,
+        DisableAsync, ExhaustGeneration, SyntheticPool, PoolExhaustion
+    };
+    NearFrameTestSnapshot nearFrameSnapshotForTest() const;
+    bool setNearFrameInputForTest(NearFrameTestInput input);
+    bool setNearFrameScriptTimingForTest(AVRational timeBase, std::int64_t start);
+    NearFrameReason insertNearFrameForTest(qint64 timelineUs, const AVFrame *frame);
+    void seekPreciseUsForTest(qint64 positionUs);
+    void forceNextSeekCanonicalForTest();
 
     const V1TestOptions m_v1Options;
     const bool m_v1Enabled;
