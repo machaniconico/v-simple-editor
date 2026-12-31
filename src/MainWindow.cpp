@@ -3473,6 +3473,7 @@ void MainWindow::refreshEffectLibraryPreview()
         return;
     }
     const QString entryId = m_effectLibraryPanel->selectedEntryId();
+    m_lastCompositedFrame = m_player->currentPreviewPixels();
     if (entryId.isEmpty() || m_lastCompositedFrame.isNull())
         return;
 
@@ -4811,7 +4812,7 @@ void MainWindow::setupUI()
                                       !special.isNull() && !v1StabClipId.isEmpty()
                                           && v1StabClipId == m_brushPreviewClipIdForTest);
         return special;
-    });
+    }, [this](qint64 us) { return specialPreviewNeedsCpu(us); });
 
     // Restore master loudness normalizer settings on startup.
     if (auto *mixer = m_player ? m_player->audioMixer() : nullptr) {
@@ -8578,6 +8579,17 @@ void MainWindow::setupMenuBar()
     m_effectLibraryPanel = new EffectLibraryPanel(this);
     m_effectLibraryPanel->setVisible(false);
     addDockWidget(Qt::LeftDockWidgetArea, m_effectLibraryPanel);
+    connect(m_effectLibraryPanel, &QDockWidget::visibilityChanged,
+            this, [this](bool visible) {
+        if (!visible || !m_player || m_player->isPlaying() || !m_effectLibraryPanel)
+            return;
+        // A paused interop seek while hidden skips frameComposited.
+        const QImage pixels = m_player->currentPreviewPixels();
+        if (!pixels.isNull()) {
+            m_lastCompositedFrame = pixels;
+            m_effectLibraryPanel->setThumbnailSource(pixels);
+        }
+    });
     connect(m_effectLibraryPanel, &EffectLibraryPanel::applyRequested,
             this, [this](const QString &entryId) {
         applyEffectLibraryEntry(entryId);
@@ -8586,10 +8598,12 @@ void MainWindow::setupMenuBar()
             this, [this](const QString &, bool enabled) {
         if (enabled)
             refreshEffectLibraryPreview();
-        else if (m_player && m_player->glPreview() && !m_lastCompositedFrame.isNull())
-            m_player->glPreview()->displayFrame(
-                m_player->applyStillCompareForDisplay(
+        else if (m_player && m_player->glPreview()) {
+            m_lastCompositedFrame = m_player->currentPreviewPixels();
+            if (!m_lastCompositedFrame.isNull())
+                m_player->glPreview()->displayFrame(m_player->applyStillCompareForDisplay(
                     m_lastCompositedFrame, m_player->timelinePositionUs(), true));
+        }
     });
     connect(m_effectLibraryPanel, &EffectLibraryPanel::keyframeRequested,
             this, &MainWindow::addEffectLibraryKeyframe);
@@ -10017,6 +10031,55 @@ QImage MainWindow::applyStoredRotoData(const QString &clipId,
     return roto::applyEntryToFrame(it.value(), frame, sourceFrameIndex);
 }
 
+namespace {
+constexpr double specialBoundarySeconds = 1.0 / 120.0;
+
+bool specialClipData(const ClipInfo &clip, bool roto, bool remapped, bool matte,
+                     bool brush, bool lighting)
+{
+    return roto || remapped || clip.hasTimeRemap() || matte || !clip.text3DConfig.isEmpty()
+        || (brush && !clip.brushData.isEmpty()) || (lighting && clip.material.acceptsLights);
+}
+}
+
+// Mirror the provider's inclusive cut window without opening media or rendering.
+bool MainWindow::specialPreviewNeedsCpu(qint64 timelineUs) const
+{
+    if (!m_timeline || !m_player) return true;
+    // Paused CPU presentation emits frameComposited for the library thumbnails.
+    if (m_effectLibraryPanel
+        && (m_effectLibraryPanel->previewEnabled()
+            || (!m_player->isPlaying() && m_effectLibraryPanel->isVisible())))
+        return true;
+    if (m_player->hasActiveSequence()
+        && (m_animatedHslPreview || m_animatedHslSequenceGen != m_timeline->previewSequenceGeneration()))
+        return true;
+    if (m_player->isPlaying()) return false;
+    const double t = m_player->hasActiveSequence() ? timelineUs / 1e6 : m_timeline->playheadPosition();
+    if (tlrender::timelineBrushWantsSpecialPath(m_timeline, t)) return true;
+    const auto roto = m_timeline->rotoEntries();
+    const auto mattes = m_timeline->trackMatteEntries();
+    const bool lights = light3d::hasActiveLights(light3d::statesAt(m_projectLights, t));
+    const auto &tracks = m_timeline->videoTracks();
+    for (int i = 0; i < tracks.size(); ++i) {
+        const auto *track = tracks.at(i);
+        if (!track || track->isHidden()) continue;
+        double cursor = 0;
+        const auto &clips = track->clips();
+        for (int j = 0; j < clips.size(); ++j) {
+            const auto &clip = clips.at(j);
+            const double start = cursor + qMax(0., clip.leadInSec);
+            cursor = start + clip.effectiveDuration();
+            if (t + specialBoundarySeconds < start || t > cursor + specialBoundarySeconds) continue;
+            const auto id = brushClipId(i, j);
+            if (clip.isAdjustment || specialClipData(clip, roto.contains(id),
+                    m_timeRemapClipEntries.contains(id), mattes.contains(id), true, lights))
+                return true;
+        }
+    }
+    return false;
+}
+
 QImage MainWindow::buildSpecialClipComposite(double timelineSeconds, bool *drewBrush,
                                              stabwarp::StabSample *v1Stab,
                                              QSize *v1StabSourceSize,
@@ -10123,20 +10186,15 @@ QImage MainWindow::buildSpecialClipComposite(double timelineSeconds, bool *drewB
                 // outside a transition window, so a cut matches renderFrameAt.
                 if (!exportClips.contains(qMakePair(trackIdx, clipIdx)))
                     continue;
-            } else if (timelineSeconds + 1.0 / 120.0 < clipStart
-                || timelineSeconds > clipEnd + 1.0 / 120.0) {
+            } else if (timelineSeconds + specialBoundarySeconds < clipStart
+                || timelineSeconds > clipEnd + specialBoundarySeconds) {
                 continue;
             }
 
             const QString clipId = brushClipId(trackIdx, clipIdx);
-            hasActiveSpecialData = hasActiveSpecialData
-                || rotoEntries.contains(clipId)
-                || m_timeRemapClipEntries.contains(clipId)
-                || clip.hasTimeRemap()
-                || trackMatteEntries.contains(clipId)
-                || !clip.text3DConfig.isEmpty()
-                || (!clip.brushData.isEmpty() && brushWantsSpecialPath)
-                || (lightingEnabled && clip.material.acceptsLights);
+            hasActiveSpecialData = hasActiveSpecialData || specialClipData(clip,
+                rotoEntries.contains(clipId), m_timeRemapClipEntries.contains(clipId),
+                trackMatteEntries.contains(clipId), brushWantsSpecialPath, lightingEnabled);
             const VideoSourceInfo info = probeVideoSourceInfo(
                 ProxyManager::instance().getProxyPath(clip.filePath),
                 m_projectConfig.fps > 0 ? m_projectConfig.fps : 30.0);
@@ -14656,6 +14714,7 @@ void MainWindow::autoColorSelectedClip()
         QMessageBox::information(this, "Color Correction", "Select a clip first.");
         return;
     }
+    if (m_player) m_lastCompositedFrame = m_player->currentPreviewPixels();
     if (m_lastCompositedFrame.isNull()) {
         statusBar()->showMessage(QStringLiteral("自動カラー: 表示中のフレームがありません"), 3000);
         return;

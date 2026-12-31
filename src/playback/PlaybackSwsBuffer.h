@@ -87,7 +87,8 @@ public:
         };
         SwsContext **selected = &ctx;
         Nv12Color color;
-        if (d3d11 && source == AV_PIX_FMT_NV12 && format == AV_PIX_FMT_RGB24
+        if (d3d11 && (source == AV_PIX_FMT_NV12 || source == AV_PIX_FMT_P010)
+            && format == AV_PIX_FMT_RGB24
             && resolveNv12Color(*frame, color)) {
             nv12_ = cached(nv12_);
             const auto *coeff = sws_getCoefficients(swscolor::swsCoeffsId(

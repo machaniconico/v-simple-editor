@@ -50,6 +50,8 @@ private slots:
     void showContextMenu(const QPoint &position);
 
 private:
+    friend struct SeekPerfProbe;
+
     void buildInspector();
     void clearInspector();
     void updateFilterCount();

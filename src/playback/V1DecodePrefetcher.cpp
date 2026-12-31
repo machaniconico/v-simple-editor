@@ -8,6 +8,7 @@ extern "C" {
 
 namespace playback {
 std::atomic_bool legacySelftest{false};
+std::atomic_bool legacyAsyncSeekSelftest{false};
 
 bool V1CancelToken::discardRequested() const noexcept { return control == Discard; }
 bool V1CancelToken::preserveRequested() const noexcept { return control == Preserve; }
@@ -75,6 +76,7 @@ V1DecodePrefetcher::V1DecodePrefetcher(std::size_t n, std::chrono::milliseconds 
 
 V1DecodePrefetcher::~V1DecodePrefetcher()
 {
+    barrier();
     quiesce();
     {
         std::lock_guard lock(mutex);
@@ -84,19 +86,20 @@ V1DecodePrefetcher::~V1DecodePrefetcher()
     if (worker.joinable()) worker.join();
 }
 
-std::optional<V1Epoch> V1DecodePrefetcher::start(V1CursorKey key, V1DecodeOne fn, V1Handoff* seed)
+std::optional<V1Epoch> V1DecodePrefetcher::start(V1CursorKey key, V1DecodeOne fn, V1Handoff* seed,
+                                                  std::function<void()> ready)
 {
     std::unique_lock lock(mutex);
-    if (phase != V1DecodeState::Idle || !fn || !key.decoderInstance ||
+    if (executing || pending || phase != V1DecodeState::Idle || !fn || !key.decoderInstance ||
         issued == (std::numeric_limits<V1Epoch>::max)() ||
-        (seed && (seed->count > capacity ||
-                  ((seed->count || seed->terminal) && !(seed->key == key)))))
+        (seed && (seed->count > capacity || !seed->compatible(key))))
         return std::nullopt;
     if (!worker.joinable()) {
         try { worker = std::thread(&V1DecodePrefetcher::run, this); }
         catch (...) { return std::nullopt; }
     }
-    active = ++issued;
+    token = std::make_shared<V1CancelToken>();
+    token->id = active = ++issued;
     if (seed) {
         queue = std::move(*seed);
         *seed = {};
@@ -105,8 +108,7 @@ std::optional<V1Epoch> V1DecodePrefetcher::start(V1CursorKey key, V1DecodeOne fn
     }
     queue.key = key;
     decode.swap(fn);
-    token.id = active;
-    token.control = V1CancelToken::NoneRequested;
+    firstReady.swap(ready);
     phase = V1DecodeState::Running;
     lock.unlock();
     if (trace) trace(eventFor(V1TracePoint::EpochStart, issued, key));
@@ -159,7 +161,7 @@ V1Handoff V1DecodePrefetcher::quiesce(V1QuiesceMode mode)
     const auto key = queue.key;
     phase = V1DecodeState::Quiescing;
     active = 0;
-    token.control = keep ? V1CancelToken::Preserve : V1CancelToken::Discard;
+    token->revoke(mode);
     lock.unlock();
     cv.notify_all();
     if (trace) trace(eventFor(V1TracePoint::Quiescing, epoch, key));
@@ -169,6 +171,7 @@ V1Handoff V1DecodePrefetcher::quiesce(V1QuiesceMode mode)
     queue = {};
     V1DecodeOne retired;
     retired.swap(decode);
+    firstReady = {};
     lock.unlock();
     retired = {};
     if (!keep) prefix = {};
@@ -195,12 +198,89 @@ static V1DecodeStep failure(V1ErrorStage stage, int code, bool recoverable = fal
     return {V1DecodeKind::Error, {}, {code, stage, recoverable}};
 }
 
+void V1DecodePrefetcher::revoke(std::function<void(V1Handoff)> preserve)
+{
+    std::unique_lock lock(mutex);
+    if (!active) return;
+    const auto epoch = active;
+    const auto key = queue.key;
+    phase = V1DecodeState::Quiescing;
+    active = 0;
+    handback.swap(preserve);
+    token->revoke(handback ? V1QuiesceMode::PreserveCursor : V1QuiesceMode::Discard);
+    lock.unlock();
+    if (trace) trace(eventFor(V1TracePoint::Quiescing, epoch, key));
+    lock.lock();
+    retiring = true;
+    cv.notify_all();
+}
+
+bool V1DecodePrefetcher::submit(std::function<void()> command)
+{
+    std::unique_lock lock(mutex);
+    if (active || shutdown) return false;
+    if (!worker.joinable()) {
+        try { worker = std::thread(&V1DecodePrefetcher::run, this); }
+        catch (...) { return false; }
+    }
+    pending.swap(command);
+    cv.notify_all();
+    return true;
+}
+
+void V1DecodePrefetcher::barrier()
+{
+    std::unique_lock lock(mutex);
+    cv.wait(lock, [&] { return !pending && !executing && !retiring; });
+}
+
+bool V1DecodePrefetcher::busy() const
+{
+    std::lock_guard lock(mutex);
+    return pending || executing || retiring;
+}
+
 void V1DecodePrefetcher::run()
 {
     std::unique_lock lock(mutex);
     for (;;) {
-        cv.wait(lock, [&] { return shutdown || (active && !queue.terminal && queue.count < capacity); });
+        cv.wait(lock, [&] { return shutdown || retiring || pending || (active && !queue.terminal && queue.count < capacity); });
         if (shutdown) return;
+        if (retiring) {
+            const auto epoch = token->epoch();
+            const auto key = queue.key;
+            auto retired = std::move(queue);
+            queue = {};
+            auto callback = std::move(decode);
+            auto preserve = std::move(handback);
+            firstReady = {};
+            lock.unlock();
+            callback = {};
+            if (preserve) {
+                retired.observe(trace);
+                preserve(std::move(retired));
+            }
+            retired = {};
+            preserve = {};
+            if (trace) trace(eventFor(V1TracePoint::Idle, epoch, key));
+            lock.lock();
+            phase = V1DecodeState::Idle;
+            retiring = false;
+            cv.notify_all();
+            continue;
+        }
+        if (pending) {
+            std::function<void()> command;
+            command.swap(pending);
+            executing = true;
+            lock.unlock();
+            command();
+            command = {};
+            lock.lock();
+            executing = false;
+            cv.notify_all();
+            continue;
+        }
         const auto epoch = active;
         const auto key = queue.key;
         reserved = true;
@@ -208,8 +288,8 @@ void V1DecodePrefetcher::run()
         V1DecodeStep step;
         try {
             if (trace) trace(eventFor(V1TracePoint::Reserve, epoch, key));
-            if (!token.discardRequested() && !token.preserveRequested())
-                step = decode(token);
+            if (!token->discardRequested() && !token->preserveRequested())
+                step = decode(*token);
         } catch (const std::bad_alloc&) {
             step = failure(V1ErrorStage::CallbackException, AVERROR(ENOMEM));
         } catch (...) {
@@ -225,13 +305,16 @@ void V1DecodePrefetcher::run()
         const bool live = active == epoch;
         // Once revoked the queue is private handoff storage. Only the last
         // reservation can append to it, before the barrier acknowledges.
-        if (live || token.preserveRequested()) queue.push(std::move(item));
+        if (live || token->preserveRequested()) queue.push(std::move(item));
         reserved = false;
-        if (!live || trace) {
+        std::function<void()> ready;
+        if (live && !retry) ready.swap(firstReady);
+        if (!live || trace || ready) {
             notifying = true;
             lock.unlock();
             item = {};
             if (live && trace) trace(event);
+            if (ready) ready();
             lock.lock();
             notifying = false;
         }
@@ -246,6 +329,15 @@ bool v1HardwareFrame(const AVFrame* frame)
 {
     const auto* desc = frame ? av_pix_fmt_desc_get(AVPixelFormat(frame->format)) : nullptr;
     return desc && (desc->flags & AV_PIX_FMT_FLAG_HWACCEL);
+}
+
+void V1FfmpegCursor::resetAfterFlush()
+{
+    if (packet) av_packet_unref(packet);
+    pendingPacket = demuxEof = drainAccepted = sendBlocked = drained = false;
+    receive = true;
+    fatal.reset();
+    deferredTransfer = {};
 }
 
 V1DecodeStep decodeV1Frame(V1FfmpegCursor& c, const V1CancelToken& token)
@@ -265,6 +357,12 @@ V1DecodeStep decodeV1Frame(V1FfmpegCursor& c, const V1CancelToken& token)
         event.epoch = token.epoch();
         c.observe(event);
     };
+    const auto revoked = [&] { return token.discardRequested() || token.preserveRequested(); };
+    const auto enter = [&](V1TracePoint point, bool drain = false) {
+        if (revoked()) return false;
+        observe(point);
+        return !revoked() && (!c.entering || c.entering(point, drain)) && !revoked();
+    };
     const auto release = [&] {
         av_packet_unref(c.packet);
         c.pendingPacket = false;
@@ -277,16 +375,23 @@ V1DecodeStep decodeV1Frame(V1FfmpegCursor& c, const V1CancelToken& token)
     const auto alloc = [&] { return c.allocFrame ? c.allocFrame() : av_frame_alloc(); };
     V1Frame output;
     try {
-        output.frame.reset(alloc());
-        if (!output.frame) return fatal(Stage::FrameAllocation, AVERROR(ENOMEM));
+        if (!c.deferredTransfer.frame) {
+            output.frame.reset(alloc());
+            if (!output.frame) return fatal(Stage::FrameAllocation, AVERROR(ENOMEM));
+        }
         for (;;) {
             if (token.discardRequested()) return {V1DecodeKind::Cancelled};
             if (token.preserveRequested()) return {};
-            if (c.receive) {
-                observe(V1TracePoint::BeforeReceive);
+            const bool haveOutput = c.deferredTransfer.frame || c.receive;
+            if (c.deferredTransfer.frame) {
+                output = std::move(c.deferredTransfer);
+            } else if (c.receive) {
+                if (!enter(V1TracePoint::BeforeReceive)) return {V1DecodeKind::Cancelled};
                 auto* frame = output.frame.get();
                 const int rc = c.receiveFrame ? c.receiveFrame(c.codec, frame)
                                               : avcodec_receive_frame(c.codec, frame);
+                if (c.exited) c.exited(V1TracePoint::BeforeReceive, rc);
+                if (token.discardRequested()) return {V1DecodeKind::Cancelled};
                 if (rc == AVERROR(EAGAIN)) {
                     if (c.sendBlocked || c.drainAccepted)
                         return fatal(Stage::Progress, AVERROR_BUG);
@@ -307,21 +412,33 @@ V1DecodeStep decodeV1Frame(V1FfmpegCursor& c, const V1CancelToken& token)
                 output.height = c.codec->height;
                 if (frame->opaque_ref && frame->opaque_ref->size >= sizeof(output.sentinel))
                     std::memcpy(&output.sentinel, frame->opaque_ref->data, sizeof(output.sentinel));
+            }
+            if (haveOutput) {
+                auto* frame = output.frame.get();
+                const auto defer = [&]() -> V1DecodeStep {
+                    if (token.preserveRequested()) c.deferredTransfer = std::move(output);
+                    return {V1DecodeKind::Cancelled};
+                };
                 if (c.download && v1HardwareFrame(frame)) {
-                    if (token.discardRequested()) return {V1DecodeKind::Cancelled};
+                    const auto lease = c.transferLease ? c.transferLease(frame) : nullptr;
+                    if (revoked()) return defer();
                     decltype(output.frame) sw(alloc());
                     if (!sw) return fatal(Stage::FrameAllocation, AVERROR(ENOMEM));
-                    if (token.discardRequested()) return {V1DecodeKind::Cancelled};
-                    observe(V1TracePoint::BeforeTransfer);
+                    if (revoked()) return defer();
+                    if (!enter(V1TracePoint::BeforeTransfer)) return defer();
                     int err = c.transferFrame ? c.transferFrame(sw.get(), frame, 0)
                                               : av_hwframe_transfer_data(sw.get(), frame, 0);
+                    if (c.exited) c.exited(V1TracePoint::BeforeTransfer, err);
+                    if (token.discardRequested()) return {V1DecodeKind::Cancelled};
                     if (err < 0) return failure(Stage::Transfer, err, true);
                     if (sw->width != frame->width || sw->height != frame->height || v1HardwareFrame(sw.get()))
                         return failure(Stage::Transfer, AVERROR(EINVAL), true);
-                    if (token.discardRequested()) return {V1DecodeKind::Cancelled};
-                    observe(V1TracePoint::BeforeCopyProps);
+                    if (revoked()) return defer();
+                    if (!enter(V1TracePoint::BeforeCopyProps)) return defer();
                     err = c.copyFrameProps ? c.copyFrameProps(sw.get(), frame)
                                            : av_frame_copy_props(sw.get(), frame);
+                    if (c.exited) c.exited(V1TracePoint::BeforeCopyProps, err);
+                    if (token.discardRequested()) return {V1DecodeKind::Cancelled};
                     if (err < 0) return failure(Stage::FrameProperties, err, true);
                     sw->pts = frame->pts;
                     sw->best_effort_timestamp = frame->best_effort_timestamp;
@@ -336,9 +453,11 @@ V1DecodeStep decodeV1Frame(V1FfmpegCursor& c, const V1CancelToken& token)
                 return {V1DecodeKind::Frame, std::move(output)};
             }
             if (!c.pendingPacket && !c.demuxEof) {
-                observe(V1TracePoint::BeforeRead);
+                if (!enter(V1TracePoint::BeforeRead)) return {V1DecodeKind::Cancelled};
                 const int rc = c.readFrame ? c.readFrame(c.format, c.packet)
                                            : av_read_frame(c.format, c.packet);
+                if (c.exited) c.exited(V1TracePoint::BeforeRead, rc);
+                if (token.discardRequested()) return {V1DecodeKind::Cancelled};
                 if (rc == AVERROR(EAGAIN)) return {};
                 if (rc == AVERROR_EOF) c.demuxEof = true;
                 else if (rc < 0) return fatal(Stage::Read, rc);
@@ -346,10 +465,12 @@ V1DecodeStep decodeV1Frame(V1FfmpegCursor& c, const V1CancelToken& token)
                 else c.pendingPacket = true;
                 continue;
             }
-            observe(V1TracePoint::BeforeSend);
+            if (!enter(V1TracePoint::BeforeSend, !c.pendingPacket)) return {V1DecodeKind::Cancelled};
             const auto* packet = c.pendingPacket ? c.packet : nullptr;
             const int rc = c.sendPacket ? c.sendPacket(c.codec, packet)
                                         : avcodec_send_packet(c.codec, packet);
+            if (c.exited) c.exited(V1TracePoint::BeforeSend, rc);
+            if (token.discardRequested()) return {V1DecodeKind::Cancelled};
             c.receive = true;
             c.sendBlocked = rc == AVERROR(EAGAIN);
             if (c.sendBlocked) continue;
