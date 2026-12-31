@@ -17,17 +17,17 @@ src/CameraMotionDialog.cpp:219	makeSpinBox(1.0, 100000.0, 1.0, 60.0)
 src/CameraSolver.cpp:302-373	applySolvedPosesToCamera(Camera3D& camera
 src/GLPreview.cpp:1201	if (m_brushAnimation && !cameraBaked && !specialCompositeHoldsBrush)
 src/GLPreview.cpp:160	clipanim::layer3DAt(clip, clipLocalSeconds)
-src/GLPreview.cpp:2337	m_projectCameraFrame = tlrender::renderFrameAt(
-src/GLPreview.cpp:3088	!m_solvePointOverlay.isEmpty()
-src/MainWindow.cpp:13739	400% = max
-src/MainWindow.cpp:17405	MainWindow::createNullAtSolvePoint(int index)
-src/MainWindow.cpp:18323-18326	applied.poses.cbegin(), applied.poses.cend()
-src/MainWindow.cpp:18336-18344	3D カメラ解析を適用できませんでした
-src/MainWindow.cpp:10040	preview/text3dProxyThreshold
-src/MainWindow.cpp:10444	active.layer.zOrder = trackIdx;
-src/MainWindow.cpp:10445	active.layer.layer3D = clipanim::layer3DAt(
-src/MainWindow.cpp:10487	activeLayers[a].layer.zOrder < activeLayers[b].layer.zOrder
-src/MainWindow.cpp:10531-10538	if (!hasTrackMatteLayer)
+src/GLPreview.cpp:2392	m_projectCameraFrame = tlrender::renderFrameAt(
+src/GLPreview.cpp:3143	!m_solvePointOverlay.isEmpty()
+src/MainWindow.cpp:13797	400% = max
+src/MainWindow.cpp:17464	MainWindow::createNullAtSolvePoint(int index)
+src/MainWindow.cpp:18382-18385	applied.poses.cbegin(), applied.poses.cend()
+src/MainWindow.cpp:18394-18402	3D カメラ解析を適用できませんでした
+src/MainWindow.cpp:10103	preview/text3dProxyThreshold
+src/MainWindow.cpp:10502	active.layer.zOrder = trackIdx;
+src/MainWindow.cpp:10503	active.layer.layer3D = clipanim::layer3DAt(
+src/MainWindow.cpp:10545	activeLayers[a].layer.zOrder < activeLayers[b].layer.zOrder
+src/MainWindow.cpp:10592-10599	if (!hasTrackMatteLayer)
 src/PlanarTrackerDialog.cpp:920	m_cameraFovWarning->setText(
 src/ProjectFile.cpp:1725	clip.dynamicTimeOffsetSec != 0.0
 src/RenderInPlace.cpp:27-29	The brush (brushData, brush_progress) is drawn
@@ -50,8 +50,8 @@ src/Timeline.cpp:2709	secondHalf.dynamicTimeOffsetSec += cutLocalSec;
 src/TimelineFrameRenderer.cpp:2366	bool timelineBrushWantsSpecialPath(
 src/TimelineFrameRenderer.cpp:2872-2875	hit.decodable = clipgeom::isNullObjectFilePath(
 src/TimelineFrameRenderer.cpp:4031	V1 base painted last
-src/VideoPlayer.cpp:5241	tlrender::EchoFrameProvider echoFrameProvider;
-src/VideoPlayer.cpp:5328	return VideoEffectProcessor::applyEffectStack(
+src/VideoPlayer.cpp:7146	tlrender::EchoFrameProvider echoFrameProvider;
+src/VideoPlayer.cpp:7233	return VideoEffectProcessor::applyEffectStack(
 src/clipanim/ClipAnim.cpp:712	Layer3DTransform layer3DAt(
 src/clipanim/ClipAnim.cpp:739	clipLocalSeconds + clip.dynamicTimeOffsetSec
 src/mcp/McpEditorTools.cpp:4887-4897	windowGuard->prepareExportAudioMix(
