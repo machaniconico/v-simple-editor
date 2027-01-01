@@ -1613,7 +1613,7 @@ struct NearFrameSeekPhase5c2Probe {
                         c.script(Patch::Hardware, Scope::Forward);
                     }
                     const auto at = c.mark();
-                    c.ingress(frameUs(28));
+                    c.ingress(frameUs(27));
                     const auto old = c.player->m_asyncGen;
                     c.hold(boundaries[phase], operations[op], true);
                     c.dispatch();

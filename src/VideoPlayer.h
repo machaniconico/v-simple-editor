@@ -21,6 +21,7 @@
 #include <QHash>
 #include <QRectF>
 #include <functional>
+#include <list>
 #include "VideoEffect.h"
 #include "PlaybackTypes.h"
 #include "color/ClipColor.h"
@@ -682,7 +683,7 @@ private:
     void preserveV1();
     void admitV1();
     bool seekV1(int64_t timestamp, bool tail, SeekPerfSample *sample);
-    playback::V1PollResult pollV1(bool probe);
+    playback::V1PollResult pollV1(bool probe, bool recovery = false);
     bool readV1(bool displayFrame, bool* decoderEof, AVFrame* raw);
     void reportV1Error(const playback::V1DecodeError& error);
     V1TestEvent v1Event(V1TestPoint) const;
@@ -711,9 +712,47 @@ private:
         QString file;
         int stream = -1, entry = -1;
         std::uint64_t decoder = 0, mapping = 0;
-        qint64 source = 0, timeline = 0, out = INT64_MAX;
+        qint64 request = 0, source = 0, timeline = 0, sourceIn = 0, out = INT64_MAX;
         bool precise = false;
+        std::uint64_t epoch = 0;
+        bool sameClip(const SeekTarget& other) const {
+            return epoch == other.epoch && decoder == other.decoder && mapping == other.mapping
+                && entry == other.entry && stream == other.stream && file == other.file
+                && sourceIn == other.sourceIn && out == other.out;
+        }
     };
+    using Reason = NearFrameReason;
+    using Route = NearFrameRoute;
+    struct CachedSelection {
+        SeekTarget target;
+        playback::V1Frame image;
+        V1Timing timing;
+        std::size_t bytes;
+    };
+    using History = std::list<CachedSelection>;
+    History m_history;
+    NearFrameTestSnapshot m_nearStats;
+    std::uint64_t m_contentEpoch = 1, m_seedEpoch = 0;
+    playback::V1CursorKey m_seedKey{};
+    V1Timing m_watermark{0, AV_NOPTS_VALUE, 0};
+    int64_t m_gopOrigin = AV_NOPTS_VALUE;
+    Reason m_ingressVeto = Reason::None;
+    bool m_cacheDirty = false, m_recoveringCache = false;
+    bool m_forceCanonical = false, m_skipWarm = false, m_holdReady = false;
+    bool m_syntheticPool = false, m_exhaustPool = false, m_missingIndex = false;
+    std::optional<int64_t> m_testNextSync;
+    std::optional<std::pair<AVRational, int64_t>> m_scriptTiming;
+    qint64 forwardWindow() const;
+    qint64 seekTolerance() const;
+    void invalidateHistory();
+    void cacheEvent(SeekPoint, qint64, Reason = Reason::None) const;
+    void releaseRecord(History::iterator, bool);
+    History::iterator cached(const SeekTarget&);
+    Reason remember(const SeekTarget&, const AVFrame*, V1Timing, std::uint64_t, bool);
+    Reason proveForward(const SeekTarget&, SeekJob&) const;
+    bool tryLocal(const std::shared_ptr<SeekJob>&, Route, const playback::V1Frame&, V1Timing, std::size_t);
+    bool stepLocal(qint64, Route);
+    void seekPreciseUs(qint64);
     bool m_asyncEnabled = false, m_asyncDirty = false, m_asyncPlay = false;
     int m_hwReserve = 0;
     playback::V1Frame m_boundaryFrame;
@@ -745,11 +784,11 @@ private:
     std::optional<int> seekFault(SeekFault) const;
     void seekTrace(SeekPoint, int64_t position = -1) const;
     std::optional<SeekTarget> resolveAsync(qint64, bool) const;
-    void beginAsync(int ms, bool precise);
-    bool dispatchAsync();
+    bool beginAsync(qint64 us, bool precise); // false once a callback superseded it
+    bool dispatchAsync(Route arrow = Route::None);
     void revokeAsync();
     void asyncBarrier(bool keepSeed = false);
-    void discardSeed();
+    void discardSeed(bool retiring = false);
     bool recoverAsync();
     void asyncWake();
     bool deliverAsync(std::uint64_t, int);
@@ -1106,6 +1145,7 @@ private:
     int m_videoStreamIndex = -1;
     bool m_playing = false;
     uint64_t m_startGeneration = 0;
+    uint64_t m_pauses = 0; // pause() calls. Internal seeks also advance m_startGeneration.
     bool m_retryPlayStart = false;
     void invalidatePlayStart();
     void queuePlayStartRetry();
@@ -1162,7 +1202,7 @@ private:
     bool m_pendingSizeRefresh = false;
     double m_playbackSpeed = 1.0;
     QImage m_currentFrameImage;
-    int m_pendingSeekMs = -1;
+    int m_pendingSeekMs = -1, m_pendingSubMs = 0;
     bool m_pendingSeekPrecise = false;
     bool m_seekInProgress = false;
     bool m_suppressUiUpdates = false; // guard against intermediate slider flashes during cross-file seeks

@@ -1614,11 +1614,12 @@ void reportTally(int passed, int failed, int skipped)
 
 static int runEntryChecked(const ArgvSelftestEntry &e)
 {
-    const bool previousAsyncSeek = playback::legacyAsyncSeekSelftest.exchange(true);
+    const bool nearFrameTest = e.fn == runNearFrameSeekPhase5c2Selftest;
+    const bool previousAsyncSeek = playback::legacyAsyncSeekSelftest.exchange(!nearFrameTest);
     const auto restoreAsyncSeek = qScopeGuard([previousAsyncSeek] {
         playback::legacyAsyncSeekSelftest = previousAsyncSeek;
     });
-    const bool previous = playback::legacySelftest.exchange(e.fn != runV1DecodePrefetchSelftest);
+    const bool previous = playback::legacySelftest.exchange(!nearFrameTest && e.fn != runV1DecodePrefetchSelftest);
     const auto restore = qScopeGuard([previous] { playback::legacySelftest = previous; });
     {
         std::lock_guard<std::mutex> lock(g_entryTallyMutex);

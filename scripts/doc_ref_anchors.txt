@@ -50,8 +50,8 @@ src/Timeline.cpp:2709	secondHalf.dynamicTimeOffsetSec += cutLocalSec;
 src/TimelineFrameRenderer.cpp:2366	bool timelineBrushWantsSpecialPath(
 src/TimelineFrameRenderer.cpp:2872-2875	hit.decodable = clipgeom::isNullObjectFilePath(
 src/TimelineFrameRenderer.cpp:4031	V1 base painted last
-src/VideoPlayer.cpp:7146	tlrender::EchoFrameProvider echoFrameProvider;
-src/VideoPlayer.cpp:7233	return VideoEffectProcessor::applyEffectStack(
+src/VideoPlayer.cpp:8463	tlrender::EchoFrameProvider echoFrameProvider;
+src/VideoPlayer.cpp:8550	return VideoEffectProcessor::applyEffectStack(
 src/clipanim/ClipAnim.cpp:712	Layer3DTransform layer3DAt(
 src/clipanim/ClipAnim.cpp:739	clipLocalSeconds + clip.dynamicTimeOffsetSec
 src/mcp/McpEditorTools.cpp:4887-4897	windowGuard->prepareExportAudioMix(
