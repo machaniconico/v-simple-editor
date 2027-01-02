@@ -1,17 +1,18 @@
 #pragma once
 
 #include <QImage>
-#include <QWidget>
 #include <QElapsedTimer>
+#include <QTimer>
+#include <QWidget>
 #include <QtMath>
 #include <array>
+#include <condition_variable>
+#include <functional>
 #include <memory>
+#include <mutex>
+#include <optional>
+#include <thread>
 #include <vector>
-#include <QHash>
-
-class QCheckBox;
-class QPainter;
-class QRect;
 
 // BT.709 Y'CbCr conversion helpers for vectorscope rendering.
 namespace LumetriColor {
@@ -45,40 +46,114 @@ struct RgbParadeData {
 RgbParadeData computeRgbParadeData(const QImage &frame);
 QImage renderRgbParadeImage(const RgbParadeData &data, int width, int height);
 
-// Abstract interface for a measurement scope (Histogram, Waveform,
-// Vectorscope, ...). Each scope implements its own data-accumulation
-// and painting logic so adding a fourth scope only requires one new
-// class and one push_back.
-class IScope {
-public:
-    virtual ~IScope() = default;
-    virtual QString name() const = 0;
-    virtual void updateFromFrame(const QImage &frame) = 0;
-    virtual void paint(QPainter &p, const QRect &target) = 0;
-    virtual bool isEnabled() const = 0;
-    virtual void setEnabled(bool) = 0;
-};
-
-// Lumetri-style measurement scopes (RGB Histogram + Luma Waveform +
-// Vectorscope + RGB Parade). Scopes share a single container widget that
-// exposes a setFrame() slot.  Frame ingestion is throttled to ~10 fps
-// so a 60 fps preview doesn't burn the GUI thread on histogram math.
+// Lumetri-style scopes with one worker and a GUI-owned presentation snapshot.
 class LumetriScopes : public QWidget
 {
     Q_OBJECT
 public:
     explicit LumetriScopes(QWidget *parent = nullptr);
+    ~LumetriScopes() override;
 
 public slots:
-    // Drop-in target for VideoPlayer::frameComposited. Internally rate-
-    // limits to roughly the kThrottleMs interval — for cheap shipboard
-    // monitoring rather than precision colourist work.
+    // GUI thread only. Externally backed pixels must stay immutable while shared.
     void setFrame(const QImage &frame);
 
+protected:
+    void showEvent(QShowEvent *event) override;
+    void hideEvent(QHideEvent *event) override;
+
 private:
-    std::vector<std::unique_ptr<IScope>> m_scopes;
-    QHash<QString, QCheckBox*> m_toggles;
-    QWidget *m_canvas = nullptr;
-    QElapsedTimer m_throttle;
-    static constexpr int kThrottleMs = 100;  // ~10 fps refresh
+    class ScopeCanvas;
+    friend class LumetriScopesAsyncTest;
+
+    enum Scope : unsigned {
+        Histogram = 1u << 0,
+        Waveform = 1u << 1,
+        Vectorscope = 1u << 2,
+        Parade = 1u << 3,
+    };
+
+    struct ScopeJob {
+        quint64 generation;
+        quint64 serial;
+        unsigned mask;
+        QImage frame;
+    };
+
+    struct ScopeSnapshot {
+        quint64 generation = 0;
+        quint64 serial = 0;
+        unsigned mask = 0;
+        std::array<RgbParadeData::ColumnHistogram, 3> histogram{};
+        int peak = 0;
+        int waveformWidth = 0;
+        std::vector<quint8> waveform; // Row-major luma on the sampled grid.
+        QImage vectorscope;
+        RgbParadeData parade;
+    };
+
+    struct WorkerMailbox {
+        std::mutex mutex;
+        std::condition_variable ready;
+        std::optional<ScopeJob> job;
+        bool stop = false;
+    };
+
+    struct PreparationStats {
+        int preparations = 0;
+        int scales = 0;
+        QSize sampleSize;
+    };
+
+    // Installed before the first dispatch by the selftest. Its barrier and
+    // progress notifications use a separate mutex from the production mailbox.
+    struct WorkerTestState {
+        std::mutex mutex;
+        std::condition_variable changed;
+        bool hold = false;
+        bool stop = false;
+        bool exited = false;
+        quint64 claimed = 0;
+        quint64 posted = 0;
+        int preparations = 0;
+        int scales = 0;
+        QSize sampleSize;
+        // GUI thread only, retained by the destruction test.
+        int dispatched = 0;
+        int delivered = 0;
+    };
+
+    using Snapshot = std::shared_ptr<const ScopeSnapshot>;
+
+    void invalidate();
+    qint64 nowMs() const;
+    void scheduleDispatch();
+    void dispatchDue();
+    void acceptSnapshot(Snapshot snapshot);
+    bool waitForIdleForTest(int timeoutMs);
+
+    static void runWorker(WorkerMailbox &mailbox, QObject *context,
+                          const std::function<void(Snapshot)> &deliver,
+                          const std::shared_ptr<WorkerTestState> &test);
+    static Snapshot buildSnapshot(const ScopeJob &job, PreparationStats &stats);
+
+    ScopeCanvas *m_canvas = nullptr;
+    QElapsedTimer m_clock;
+    QTimer m_dispatchTimer;
+    std::unique_ptr<QObject> m_completionContext;
+
+    QImage m_latestFrame;
+    Snapshot m_snapshot;
+    quint64 m_latestSerial = 0;
+    quint64 m_generation = 0;
+    quint64 m_inFlightGeneration = 0;
+    qint64 m_nextDispatchMs = 0;
+    bool m_pending = false;
+    unsigned m_enabledMask = Histogram | Waveform | Vectorscope;
+
+    WorkerMailbox m_mailbox;
+    std::thread m_worker;
+    std::shared_ptr<WorkerTestState> m_workerTest;
+    std::optional<qint64> m_testNowMs;
+    static constexpr int kThrottleMs = 100;
 };
