@@ -845,10 +845,13 @@ private:
     void updatePlaybackSpeedIndicator(double speed);
     void showPlaybackSpeedMenu();
     void saveWindowState();
+    void restoreWindowPreferences();
     void restoreWindowState();
     // WS-3: m_workspaces (toJson) を QSettings に永続化 / 起動時に復元する。
     void saveWorkspacesToSettings();
     void loadWorkspacesFromSettings();
+    void restoreStartupWorkspace();
+    void updateWorkspaceSelection();
     void applyDefaultWorkspacePreset(const QString &name);
     void showWelcomeScreen();
     void hideWelcomeScreen();
@@ -1196,6 +1199,7 @@ private:
     // WS-3: ワークスペース (名前付きドックレイアウト)。m_workspaces が SSOT、
     // m_workspaceMenu が「表示」配下のサブメニュー (rebuildWorkspaceMenu で動的再構築)。
     workspace::WorkspaceManager m_workspaces;
+    bool m_initialDockRestorePending = true;
     QMenu *m_workspaceMenu = nullptr;
     QToolBar *m_workspaceBar = nullptr;
     bool m_showToolbarTooltips = true;

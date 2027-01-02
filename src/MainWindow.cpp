@@ -3112,11 +3112,7 @@ MainWindow::MainWindow(QWidget *parent)
     // Show welcome screen initially
     showWelcomeScreen();
 
-    // Restore saved window state
-    restoreWindowState();
-
-    // WS-3: 保存済みワークスペースを QSettings から復元し、メニューを再構築する。
-    // 最後に使ったワークスペースがあれば、そのレイアウトに切り替える。
+    restoreWindowPreferences();
     loadWorkspacesFromSettings();
 
     m_timeline->setAudioMixer(m_player->audioMixer());
@@ -22300,6 +22296,8 @@ void MainWindow::hideWelcomeScreen()
 namespace {
 constexpr int kDockLayoutVersion = 3;
 constexpr int kWorkspaceLayoutVersion = 3;
+const QStringList kWorkspacePresets{QStringLiteral("編集"), QStringLiteral("エフェクト"),
+                                    QStringLiteral("カラー"), QStringLiteral("オーディオ")};
 }
 
 void MainWindow::saveWindowState()
@@ -22315,7 +22313,7 @@ void MainWindow::saveWindowState()
     uiSettings.setValue("historyDockVisible", m_historyDock ? m_historyDock->isVisible() : true);
 }
 
-void MainWindow::restoreWindowState()
+void MainWindow::restoreWindowPreferences()
 {
     QSettings settings("VSimpleEditor", "WindowState");
     if (settings.contains("geometry")) {
@@ -22323,15 +22321,6 @@ void MainWindow::restoreWindowState()
         if (!geometry.isEmpty())
             restoreGeometry(geometry);
     }
-    const int savedLayoutVersion = settings.value("dockLayoutVersion", 1).toInt();
-    const QByteArray windowState = settings.value("windowState").toByteArray();
-    const bool restoredWindowState = savedLayoutVersion >= kDockLayoutVersion && !windowState.isEmpty()
-        && restoreState(windowState);
-    if (!restoredWindowState)
-        applyDefaultWorkspacePreset(QStringLiteral("編集"));
-    // ウィンドウ状態から復元されたカラーグレーディングパネルを閉じる。
-    if (m_colorGradingPanel)
-        m_colorGradingPanel->close();
     if (m_mainSplitter && settings.contains("splitterState")) {
         m_mainSplitter->restoreState(settings.value("splitterState").toByteArray());
     }
@@ -22341,6 +22330,20 @@ void MainWindow::restoreWindowState()
         if (m_player)
             updatePlaybackSpeedIndicator(m_player->playbackSpeed());
     }
+}
+
+void MainWindow::restoreWindowState()
+{
+    QSettings settings("VSimpleEditor", "WindowState");
+    const int savedLayoutVersion = settings.value("dockLayoutVersion", 1).toInt();
+    const QByteArray windowState = settings.value("windowState").toByteArray();
+    const bool restoredWindowState = savedLayoutVersion >= kDockLayoutVersion && !windowState.isEmpty()
+        && restoreState(windowState);
+    if (!restoredWindowState)
+        applyDefaultWorkspacePreset(QStringLiteral("編集"));
+    // ウィンドウ状態から復元されたカラーグレーディングパネルを閉じる。
+    if (m_colorGradingPanel)
+        m_colorGradingPanel->close();
     if (restoredWindowState && m_historyDock) {
         QSettings uiSettings("VSimpleEditor", "UI");
         m_historyDock->setVisible(uiSettings.value("historyDockVisible", true).toBool());
@@ -22429,30 +22432,40 @@ void MainWindow::saveCurrentWorkspace()
         QStringLiteral("ワークスペース「%1」を保存しました").arg(name), 3000);
 }
 
+void MainWindow::updateWorkspaceSelection()
+{
+    if (!m_workspaceActionGroup)
+        return;
+    const QString current = m_workspaces.currentName();
+    for (auto *action : m_workspaceActionGroup->actions())
+        action->setChecked(action->data().toString() == current);
+}
+
 void MainWindow::switchWorkspace(const QString &name)
 {
     const workspace::Workspace *w = m_workspaces.get(name);
     if (!w)
         return;
-    // geometry を先に復元してから windowState (ドック配置) を復元する。
+
+    // Qt preserves the current dock state on failure. Apply geometry only after
+    // accepting the saved layout or choosing a built-in fallback.
+    const bool restored = !w->windowState.isEmpty() && restoreState(w->windowState);
+    if (!restored && !kWorkspacePresets.contains(name)) {
+        updateWorkspaceSelection();
+        statusBar()->showMessage(
+            QStringLiteral("ワークスペース「%1」の復元に失敗しました").arg(name), 3000);
+        return;
+    }
     if (!w->geometry.isEmpty())
         restoreGeometry(w->geometry);
-    if (!w->windowState.isEmpty())
-        restoreState(w->windowState);
-    else
+    if (!restored)
         applyDefaultWorkspacePreset(name);
+
     m_workspaces.setCurrent(name);
+    // 切替だけならボタンを再生成せず、キーボードフォーカスを維持する。
+    updateWorkspaceSelection();
     if (!property("suppressToolGuideOnce").toBool() && m_showToolGuidesAction->isChecked())
         m_toolGuidePopup->showGuide(ToolGuide::workspace(name));
-    // 切替だけならボタンを再生成せず、キーボードフォーカスを維持する。
-    if (m_workspaceActionGroup) {
-        for (auto *action : m_workspaceActionGroup->actions()) {
-            if (action->data().toString() == name) {
-                action->setChecked(true);
-                break;
-            }
-        }
-    }
     statusBar()->showMessage(
         QStringLiteral("ワークスペース「%1」に切り替えました").arg(name), 3000);
 }
@@ -22474,8 +22487,7 @@ void MainWindow::applyDefaultWorkspacePreset(const QString &name)
     } else if (name == QStringLiteral("カラー")) {
         leftTopTabs = {m_stillGalleryDock};
         leftBottomTabs = {m_effectControlsPanel};
-        rightTopTabs = {findChild<QDockWidget *>(QStringLiteral("LumetriScopesDock"),
-                                               Qt::FindDirectChildrenOnly)};
+        rightTopTabs = {findChild<QDockWidget *>(QStringLiteral("LumetriScopesDock"))};
         rightBottomTabs = {m_colorGradingPanel};
         rightTopRatio = 40;
     } else if (name == QStringLiteral("オーディオ")) {
@@ -22489,56 +22501,79 @@ void MainWindow::applyDefaultWorkspacePreset(const QString &name)
         return;
     }
 
-    // 以前の配置で移動・フロートしたドックも含め、メインウィンドウ直下だけを対象にする。
-    const auto docks = findChildren<QDockWidget *>(QString(), Qt::FindDirectChildrenOnly);
+    QList<QDockWidget *> presetDocks;
+    for (auto *tabs : {&leftTopTabs, &leftBottomTabs, &rightTopTabs, &rightBottomTabs}) {
+        tabs->removeIf([&presetDocks](QDockWidget *dock) {
+            if (!dock || presetDocks.contains(dock))
+                return true;
+            presetDocks.append(dock);
+            return false;
+        });
+    }
+    if (presetDocks.contains(bottomDock))
+        bottomDock = nullptr;
+    if (bottomDock)
+        presetDocks.append(bottomDock);
+
+    const bool animated = isAnimated();
+    setAnimated(false);
+    const auto restoreAnimation = qScopeGuard([this, animated] { setAnimated(animated); });
+
+    const auto docks = findChildren<QDockWidget *>();
     for (auto *dock : docks)
         dock->hide();
+    for (auto *dock : presetDocks)
+        removeDockWidget(dock);
 
-    auto showDock = [this](Qt::DockWidgetArea area, QDockWidget *dock) {
-        if (!dock)
-            return;
-        dock->setFloating(false);
-        addDockWidget(area, dock);
+    const auto placeColumn = [this](Qt::DockWidgetArea area, const QList<QDockWidget *> &topTabs,
+                                    const QList<QDockWidget *> &bottomTabs) {
+        auto *top = topTabs.value(0);
+        auto *bottom = bottomTabs.value(0);
+        if (top && bottom) {
+            addDockWidget(area, top);
+            // Split the anchors before attaching tabs to either group.
+            splitDockWidget(top, bottom, Qt::Vertical);
+        } else if (top || bottom) {
+            addDockWidget(area, top ? top : bottom);
+        }
+        for (const auto *tabs : {&topTabs, &bottomTabs}) {
+            for (qsizetype i = 1; i < tabs->size(); ++i)
+                tabifyDockWidget(tabs->first(), tabs->at(i));
+        }
+    };
+
+    placeColumn(Qt::LeftDockWidgetArea, leftTopTabs, leftBottomTabs);
+    placeColumn(Qt::RightDockWidgetArea, rightTopTabs, rightBottomTabs);
+    if (bottomDock)
+        addDockWidget(Qt::BottomDockWidgetArea, bottomDock);
+
+    // Qt 6.10 requires a dock area before it can clear the floating state.
+    for (auto *dock : presetDocks) {
+        if (dock->isFloating())
+            dock->setFloating(false);
         dock->show();
-    };
-    auto tabifyGroup = [this, &showDock](Qt::DockWidgetArea area, const QList<QDockWidget *> &tabs) {
-        auto *first = tabs.first();
-        for (auto *dock : tabs.sliced(1)) {
-            showDock(area, dock);
-            tabifyDockWidget(first, dock);
-        }
-        first->raise();
-    };
-    auto showColumn = [this, &showDock, &tabifyGroup](Qt::DockWidgetArea area,
-                                                     QList<QDockWidget *> &topTabs,
-                                                     QList<QDockWidget *> &bottomTabs,
-                                                     int topRatio) {
-        topTabs.removeAll(nullptr);
-        bottomTabs.removeAll(nullptr);
-        auto *topFirst = topTabs.value(0);
-        auto *bottomFirst = bottomTabs.value(0);
-        showDock(area, topFirst);
-        showDock(area, bottomFirst);
-        // タブ化したドックを分割すると同じタブグループに入るため、先に上下を分ける。
-        if (topFirst && bottomFirst && topFirst != bottomFirst) {
-            splitDockWidget(topFirst, bottomFirst, Qt::Vertical);
-            if (topRatio > 0 && topRatio < 100)
-                resizeDocks({topFirst, bottomFirst}, {topRatio * 8, (100 - topRatio) * 8}, Qt::Vertical);
-        }
-        if (topFirst)
-            tabifyGroup(area, topTabs);
-        if (bottomFirst)
-            tabifyGroup(area, bottomTabs);
-    };
+    }
+    layout()->activate();
 
-    showDock(Qt::BottomDockWidgetArea, bottomDock);
-    showColumn(Qt::LeftDockWidgetArea, leftTopTabs, leftBottomTabs, 55);
-    showColumn(Qt::RightDockWidgetArea, rightTopTabs, rightBottomTabs, rightTopRatio);
+    const auto resizeColumn = [this](Qt::DockWidgetArea area, QDockWidget *top,
+                                     QDockWidget *bottom, int topRatio) {
+        if (top && bottom && !top->isFloating() && !bottom->isFloating()
+            && dockWidgetArea(top) == area && dockWidgetArea(bottom) == area) {
+            resizeDocks({top, bottom}, {topRatio * 8, (100 - topRatio) * 8}, Qt::Vertical);
+        }
+    };
+    resizeColumn(Qt::LeftDockWidgetArea, leftTopTabs.value(0), leftBottomTabs.value(0), 55);
+    resizeColumn(Qt::RightDockWidgetArea, rightTopTabs.value(0), rightBottomTabs.value(0), rightTopRatio);
+    layout()->activate();
 
-    // Refresh Qt's active tab bars before deferred animation cleanup can
-    // try to show a tab bar removed by the preset switch (Qt 6.10).
-    if (isVisible())
-        layout()->activate();
+    for (const auto *tabs : {&leftTopTabs, &leftBottomTabs, &rightTopTabs, &rightBottomTabs}) {
+        if (tabs->size() > 1)
+            tabs->first()->raise();
+    }
+
+    // Refresh Qt's active dock tab bars after the final tab selection, before
+    // restoring AnimatedDocks and returning to deferred animation cleanup.
+    layout()->activate();
 }
 
 void MainWindow::deleteWorkspace()
@@ -22586,20 +22621,26 @@ void MainWindow::loadWorkspacesFromSettings()
     if (m_workspaces.count() == 0)
         m_workspaces.ensureDefaults();
 
+    rebuildWorkspaceMenu();
+}
+
+void MainWindow::restoreStartupWorkspace()
+{
+    QSettings settings("VSimpleEditor", "WindowState");
     const QString editPreset = QStringLiteral("編集");
     const QString colorPreset = QStringLiteral("カラー");
-    const QStringList presetNames{editPreset, QStringLiteral("エフェクト"),
-                                  colorPreset, QStringLiteral("オーディオ")};
     const QString last = m_workspaces.currentName();
     const bool useEditingLayout = settings.value("dockLayoutVersion", 1).toInt() < kDockLayoutVersion
-        && (last.isEmpty() || presetNames.contains(last));
+        && (last.isEmpty() || kWorkspacePresets.contains(last));
     const bool migrateWorkspaces = settings.value("workspaceLayoutVersion", 1).toInt()
         < kWorkspaceLayoutVersion;
-    if (last.isEmpty() || useEditingLayout)
+    // 移行済みの設定では、カスタム復元失敗後に保存した未選択状態を維持する。
+    if (useEditingLayout || (last.isEmpty()
+        && (migrateWorkspaces || settings.value("workspaces").toString().isEmpty())))
         m_workspaces.setCurrent(editPreset);
 
     if (migrateWorkspaces) {
-        for (const QString &name : presetNames) {
+        for (const QString &name : kWorkspacePresets) {
             const workspace::Workspace *w = m_workspaces.get(name);
             if (w && !w->windowState.isEmpty()) {
                 const QByteArray geometry = w->geometry;
@@ -22612,32 +22653,33 @@ void MainWindow::loadWorkspacesFromSettings()
         saveWorkspacesToSettings();
     }
 
-    rebuildWorkspaceMenu();
+    updateWorkspaceSelection();
 
     // ドック移行で適用した編集配置を、以前選択していた別の既定プリセットで上書きしない。
     // 移行後にユーザーが保存した編集ワークスペースは、ウィンドウ状態の保存前でも復元する。
-    if (useEditingLayout && last != editPreset)
+    if (last.isEmpty() || (useEditingLayout && last != editPreset))
         return;
 
-    if (!last.isEmpty()) {
-        const workspace::Workspace *w = m_workspaces.get(last);
-        if (!w)
-            return;
-        const bool hasSavedLayout = !w->windowState.isEmpty() || !w->geometry.isEmpty();
-        // 起動時は親ウィンドウも非表示なので、ドック自身の非表示状態を確認する。
-        const bool reopenColorPreset = last == colorPreset && m_colorGradingPanel
-            && m_colorGradingPanel->isHidden() && !hasSavedLayout;
-        const bool restoreDefaultPreset = !useEditingLayout && presetNames.contains(last)
-            && (migrateWorkspaces || reopenColorPreset);
-        if (restoreDefaultPreset || hasSavedLayout) {
-            const QVariant previous = property("suppressToolGuideOnce");
-            setProperty("suppressToolGuideOnce", true);
-            const auto restoreGuide = qScopeGuard([this, previous] {
-                setProperty("suppressToolGuideOnce", previous);
-            });
-            switchWorkspace(last);
-        }
-    }
+    const workspace::Workspace *w = m_workspaces.get(last);
+    if (!w)
+        return;
+    const bool hasSavedLayout = !w->windowState.isEmpty() || !w->geometry.isEmpty();
+    const bool isPreset = kWorkspacePresets.contains(last);
+    const bool reopenColorPreset = last == colorPreset && m_colorGradingPanel
+        && m_colorGradingPanel->isHidden() && !hasSavedLayout;
+    const bool restoreDefaultPreset = !useEditingLayout && isPreset
+        && (migrateWorkspaces || reopenColorPreset);
+    if (isPreset && !hasSavedLayout && !restoreDefaultPreset)
+        return;
+
+    if (!isPreset)
+        m_workspaces.setCurrent(QString());
+    const QVariant previous = property("suppressToolGuideOnce");
+    setProperty("suppressToolGuideOnce", true);
+    const auto restoreGuide = qScopeGuard([this, previous] {
+        setProperty("suppressToolGuideOnce", previous);
+    });
+    switchWorkspace(last);
 }
 
 void MainWindow::resizeEvent(QResizeEvent *event)
@@ -22689,6 +22731,13 @@ void MainWindow::dropEvent(QDropEvent *event)
 void MainWindow::showEvent(QShowEvent *event)
 {
     QMainWindow::showEvent(event);
+
+    if (m_initialDockRestorePending && isVisible()) {
+        // Qt 6.10 may retain a deferred layout with shared items while hidden.
+        m_initialDockRestorePending = false;
+        restoreWindowState();
+        restoreStartupWorkspace();
+    }
 
     if (!m_autoSaveStarted && m_autoSave) {
         m_autoSaveStarted = true;
@@ -22912,8 +22961,10 @@ void MainWindow::closeEvent(QCloseEvent *event)
         event->ignore();
         return;
     }
-    saveWindowState();
-    saveWorkspacesToSettings();  // WS-3: 名前付きワークスペースを永続化
+    if (!m_initialDockRestorePending) {
+        saveWindowState();
+        saveWorkspacesToSettings();
+    }
     if (m_autoSave) m_autoSave->markCleanShutdown();
     // US-SC-B: Sprint 12 — persist preset + custom bindings before shutdown.
     if (m_shortcutManager) m_shortcutManager->saveToSettings();
