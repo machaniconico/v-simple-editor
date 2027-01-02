@@ -525,6 +525,7 @@ add_executable(${PROJECT_NAME} ${APP_EXECUTABLE_TYPE}
     src/selftests/d3d11_interop_blit_selftest.cpp
     src/selftests/seek_perf_interop_selftest.cpp
     src/selftests/async_seek_phase5b_selftest.cpp
+    src/selftests/near_frame_seek_phase5c2_selftest.cpp
     src/selftests/qrhi_preview_selftest.cpp
     src/selftests/puppet_arap_selftest.cpp
     src/selftests/puppet_phase3_selftest.cpp

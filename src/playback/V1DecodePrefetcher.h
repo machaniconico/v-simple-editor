@@ -94,6 +94,9 @@ using V1Observer = std::function<void(const V1TraceEvent&)>;
 
 struct V1Handoff {
     V1PollResult tryPop();
+    const V1PollResult* probe(std::size_t offset) const {
+        return offset < count ? &items[(head + offset) % items.size()] : nullptr;
+    }
     std::size_t size() const { return count; }
     bool hasTerminal() const { return terminal.has_value(); }
     bool compatible(V1CursorKey cursor) const {
@@ -161,6 +164,8 @@ public:
     V1DecodeState state() const;
     // Owner only, before the first start. Observers run outside the queue lock.
     void setObserver(V1Observer observer) { trace = std::move(observer); }
+    using QueueObserver = std::function<void(V1Epoch, V1CursorKey, int64_t, int64_t)>;
+    void setQueueObserver(QueueObserver observer) { queueTrace = std::move(observer); }
     struct Counts { std::size_t queued, reserved; bool terminal; };
     Counts counts() const;
     bool waitReady(V1Epoch, std::size_t, bool, std::chrono::milliseconds);
@@ -181,6 +186,7 @@ private:
     bool retiring = false, executing = false;
     V1DecodeOne decode;
     V1Observer trace;
+    QueueObserver queueTrace;
     V1Handoff queue;
 };
 
@@ -196,6 +202,7 @@ struct V1FfmpegCursor {
     bool drained = false;
     V1Frame deferredTransfer;
     void resetAfterFlush();
+    int readNextPacket();
     // Report actual call boundaries independently of the cancellable trace.
     std::function<bool(V1TracePoint, bool)> entering;
     std::function<void(V1TracePoint, int)> exited;

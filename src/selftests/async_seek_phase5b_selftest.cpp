@@ -1670,6 +1670,7 @@ int runAsyncSeekPhase5bSelftest()
                     const auto pop = c.trace.first(Point::SeedPop, g);
                     REQUIRE(pop && pop->sentinel == 185 && c.trace.count(Point::SeedPop, g) == 1);
                     REQUIRE(c.snapshot().handedBack == capacity - 1 && noGuiDecode(c, from));
+                    c.p().forceNextSeekCanonicalForTest();
                     REQUIRE(warm(c));
                     continue;
                 }
@@ -1943,6 +1944,7 @@ int runAsyncSeekPhase5bSelftest()
             std::vector<Generation> queued;
             for (int ms : {4100, 6101, 7900, 10101}) {
                 const bool precise = ms == 6101 || ms == 10101;
+                if (ms == 10101) c->p().forceNextSeekCanonicalForTest();
                 REQUIRE(c->ingress(ms, precise));
                 if (ms == 10101 || (random() & 1)) {
                     c->dispatch();
@@ -2241,6 +2243,7 @@ int runAsyncSeekPhase5bSelftest()
             if (i % 3 == 0) c.trace.holdAt([](const Event& e) {
                 return e.point == Point::Enqueue && e.stage == 1;
             });
+            c.p().forceNextSeekCanonicalForTest();
             REQUIRE(c.request(ms));
             const auto g = c.gen();
             if (i % 3 == 0) {

@@ -13,6 +13,12 @@ std::atomic_bool legacyAsyncSeekSelftest{false};
 bool V1CancelToken::discardRequested() const noexcept { return control == Discard; }
 bool V1CancelToken::preserveRequested() const noexcept { return control == Preserve; }
 
+static int64_t queueTimeNs()
+{
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 static V1TraceEvent eventFor(V1TracePoint point, V1Epoch epoch, V1CursorKey key,
                              const V1PollResult* item = nullptr)
 {
@@ -141,10 +147,13 @@ V1PollResult V1DecodePrefetcher::tryPop(V1Epoch epoch)
 {
     std::unique_lock lock(mutex);
     if (!epoch || epoch != active) return {V1PollKind::Inactive};
+    const auto acquired = queueTrace ? queueTimeNs() : 0;
     auto item = queue.tryPop();
     item.epoch = epoch;
     const auto key = queue.key;
+    const auto releasing = queueTrace ? queueTimeNs() : 0;
     lock.unlock();
+    if (queueTrace) queueTrace(epoch, key, acquired, releasing);
     if (item.kind != V1PollKind::WouldBlock) {
         cv.notify_all();
         if (trace) trace(eventFor(V1TracePoint::Pop, epoch, key, &item));
@@ -302,6 +311,7 @@ void V1DecodePrefetcher::run()
                               epoch, key, &item);
         if (retry) event.delayMs = int(delay.count());
         lock.lock();
+        const auto acquired = queueTrace ? queueTimeNs() : 0;
         const bool live = active == epoch;
         // Once revoked the queue is private handoff storage. Only the last
         // reservation can append to it, before the barrier acknowledges.
@@ -309,9 +319,11 @@ void V1DecodePrefetcher::run()
         reserved = false;
         std::function<void()> ready;
         if (live && !retry) ready.swap(firstReady);
-        if (!live || trace || ready) {
+        if (!live || trace || ready || queueTrace) {
             notifying = true;
+            const auto releasing = queueTrace ? queueTimeNs() : 0;
             lock.unlock();
+            if (queueTrace) queueTrace(epoch, key, acquired, releasing);
             item = {};
             if (live && trace) trace(event);
             if (ready) ready();
@@ -340,6 +352,17 @@ void V1FfmpegCursor::resetAfterFlush()
     deferredTransfer = {};
 }
 
+int V1FfmpegCursor::readNextPacket()
+{
+    const int rc = readFrame ? readFrame(format, packet) : av_read_frame(format, packet);
+    if (rc == AVERROR_EOF) demuxEof = true;
+    if (rc >= 0) {
+        pendingPacket = packet->stream_index == stream;
+        if (!pendingPacket) av_packet_unref(packet);
+    }
+    return rc;
+}
+
 V1DecodeStep decodeV1Frame(V1FfmpegCursor& c, const V1CancelToken& token)
 {
     using Stage = V1ErrorStage;
@@ -361,7 +384,9 @@ V1DecodeStep decodeV1Frame(V1FfmpegCursor& c, const V1CancelToken& token)
     const auto enter = [&](V1TracePoint point, bool drain = false) {
         if (revoked()) return false;
         observe(point);
-        return !revoked() && (!c.entering || c.entering(point, drain)) && !revoked();
+        // The entry hook performs the final cancellation check before
+        // reporting the actual invocation. Do not cancel between the two.
+        return !revoked() && (!c.entering || c.entering(point, drain));
     };
     const auto release = [&] {
         av_packet_unref(c.packet);
@@ -454,15 +479,11 @@ V1DecodeStep decodeV1Frame(V1FfmpegCursor& c, const V1CancelToken& token)
             }
             if (!c.pendingPacket && !c.demuxEof) {
                 if (!enter(V1TracePoint::BeforeRead)) return {V1DecodeKind::Cancelled};
-                const int rc = c.readFrame ? c.readFrame(c.format, c.packet)
-                                           : av_read_frame(c.format, c.packet);
+                const int rc = c.readNextPacket();
                 if (c.exited) c.exited(V1TracePoint::BeforeRead, rc);
                 if (token.discardRequested()) return {V1DecodeKind::Cancelled};
                 if (rc == AVERROR(EAGAIN)) return {};
-                if (rc == AVERROR_EOF) c.demuxEof = true;
-                else if (rc < 0) return fatal(Stage::Read, rc);
-                else if (c.packet->stream_index != c.stream) release();
-                else c.pendingPacket = true;
+                if (rc < 0 && rc != AVERROR_EOF) return fatal(Stage::Read, rc);
                 continue;
             }
             if (!enter(V1TracePoint::BeforeSend, !c.pendingPacket)) return {V1DecodeKind::Cancelled};

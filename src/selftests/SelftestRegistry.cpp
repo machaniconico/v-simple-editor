@@ -1112,6 +1112,8 @@ const ArgvSelftestEntry kArgvSelftests[] = {
       "Preview A/V sync guards, continuous cuts, bounded timer correction and overrun recovery" },
     { "async-seek-phase5b", nullptr, runAsyncSeekPhase5bSelftest, true,
       "Phase 5B async seek, staged presentation and warm cursor handoff (20 gates)" },
+    { "near-frame-seek-phase5c2", nullptr, runNearFrameSeekPhase5c2Selftest, true,
+      "Phase 5C-2 paused seek routes, software cache and transport recovery (18 gates)" },
     { "seek-perf-interop", "VEDITOR_SEEK_PERF_INTEROP_SELFTEST", runSeekPerfInteropSelftest, true,
       "Seek stages, D3D11 submission, lazy CPU pixels, recovery, Main10 and AV1 (8 gates)" },
     { "d3d11-interop-blit", "VEDITOR_D3D11_INTEROP_BLIT_SELFTEST",
@@ -1612,11 +1614,12 @@ void reportTally(int passed, int failed, int skipped)
 
 static int runEntryChecked(const ArgvSelftestEntry &e)
 {
-    const bool previousAsyncSeek = playback::legacyAsyncSeekSelftest.exchange(true);
+    const bool nearFrameTest = e.fn == runNearFrameSeekPhase5c2Selftest;
+    const bool previousAsyncSeek = playback::legacyAsyncSeekSelftest.exchange(!nearFrameTest);
     const auto restoreAsyncSeek = qScopeGuard([previousAsyncSeek] {
         playback::legacyAsyncSeekSelftest = previousAsyncSeek;
     });
-    const bool previous = playback::legacySelftest.exchange(e.fn != runV1DecodePrefetchSelftest);
+    const bool previous = playback::legacySelftest.exchange(!nearFrameTest && e.fn != runV1DecodePrefetchSelftest);
     const auto restore = qScopeGuard([previous] { playback::legacySelftest = previous; });
     {
         std::lock_guard<std::mutex> lock(g_entryTallyMutex);

@@ -21,6 +21,7 @@
 #include <QHash>
 #include <QRectF>
 #include <functional>
+#include <list>
 #include "VideoEffect.h"
 #include "PlaybackTypes.h"
 #include "color/ClipColor.h"
@@ -510,6 +511,7 @@ private:
     friend int runAvSyncPlaybackSelftest();
     friend int runV1DecodePrefetchSelftest();
     friend int runAsyncSeekPhase5bSelftest();
+    friend struct NearFrameSeekPhase5c2Probe;
     enum class V1TestTick { Regular, Retry, PendingSeekWindow };
     using V1TestPoint = playback::V1TracePoint;
     using V1TestEvent = playback::V1TraceEvent;
@@ -522,7 +524,18 @@ private:
         Pause, Preserve, MixerPause, MixerSeek, MixerStop, Preroll, PrerollDone, MixerPlay,
         PlayAccepted, Deadline, PlaybackTick, SeekInternal, Conversion, Upload, Blit,
         Register, Unregister, DeviceOpen, DeviceClose, FrameRetain, FrameRelease,
-        FfmpegLock, DeviceLock, WglLock, QueueLock, Wait, Veto, PoolExhausted, PoolRetry, CodecClose
+        FfmpegLock, DeviceLock, WglLock, QueueLock, Wait, Veto, PoolExhausted, PoolRetry, CodecClose,
+        NearRouteVeto, ForwardAttempt, DecodedOutput, ForwardOutput, ForwardFallback,
+        BeforeAcknowledge, PositionPublish, FrameSignal, PlaybackPresented, PoolAdmission,
+        CacheInsert, CacheHit, CacheEvict, CacheInvalidate, CacheReject, CacheRelease
+    };
+    enum class NearFrameRoute { None, Prefix, Forward, Cache };
+    enum class NearFrameReason {
+        None, Ingress, Admission, Window, Epoch, Dirty, CursorKey, Unacknowledged, Terminal,
+        Boundary, Lookahead, Drain, NoProof, RoundedAnchor, Watermark, ExactKey, Radius, BeforeTarget,
+        Eof, Recoverable, Fatal, MissingPts, NonIncreasingPts, NewGop, Overshoot,
+        OutputBudget, CallBudget, TimeBudget, Pool, Presentation, CacheReference,
+        Hardware, Backing, Opaque, Extent, Overflow, Oversize, Allocation
     };
     struct AsyncSeekTestEvent {
         AsyncSeekTestPoint point;
@@ -538,13 +551,17 @@ private:
         const void* bindingIdentity = nullptr;
         bool hardware = false, warm = false, precise = false, busy = false, drain = false;
         bool guiHeld = false;
+        NearFrameRoute nearRoute = NearFrameRoute::None;
+        NearFrameReason nearReason = NearFrameReason::None;
+        std::uint64_t consumerGeneration = 0, requestId = 0;
+        bool lockHeld = false, cursorDirty = false;
     };
     enum class AsyncSeekTestFault {
         Admission, CursorAdapter, Flush, EnsureSwFrame, FrameToImage, Present, Materialize,
         SeedWorkerBusy, SeedOversize, SeedWorkerKey, SeedEpochExhausted, WarmAdmission, InlineConsumer,
         InteropVeto, InteropSetup, InteropRegister,
         InteropBlit, DeviceStatus, PoolHeadroom, PoolCapacity, MappingIdentity, DecoderIdentity,
-        RetainCommittedDisplay
+        RetainCommittedDisplay, NearCacheReference
     };
     struct V1TestOptions {
         std::size_t capacity = 3;
@@ -572,6 +589,9 @@ private:
         // An unset override uses the normal result of the operation.
         std::function<std::optional<int>(AsyncSeekTestFault)> asyncSeekFault;
         std::function<void(std::function<void(AudioMixer::PrerollResult)>)> asyncSeekPreroll;
+        std::size_t forwardOutputPreincrement = 0, forwardCallPreincrement = 0;
+        std::function<std::int64_t()> forwardNowNs;
+        std::function<std::uint64_t(const AVFrame*)> nearFrameSentinel;
     };
     struct V1TestSnapshot {
         playback::V1DecodeState state;
@@ -597,6 +617,30 @@ private:
     void driveV1TickForTest(V1TestTick kind, std::uint64_t ticket = 0);
     bool deliverAsyncSeekForTest(std::uint64_t generation, int stage);
     bool expireAsyncSeekFirstReadyForTest();
+
+    struct NearFrameTestSnapshot {
+        std::size_t records = 0, chargedBytes = 0, cacheHwRefs = 0;
+        std::uint64_t inserts = 0, hits = 0, evictions = 0, invalidations = 0;
+        std::uint64_t rejects = 0, releases = 0;
+        QVector<std::uint64_t> prefix;
+        bool terminal = false, boundary = false, lookahead = false;
+        std::uint64_t seedGeneration = 0, epoch = 0;
+        std::int64_t watermarkUs = AV_NOPTS_VALUE;
+        std::int64_t framePeriodUs = 0, windowUs = 0, toleranceUs = 0;
+    };
+    enum class NearFrameTestInput {
+        EofTerminal, ErrorTerminal, BoundaryFrame, SeedKeyMismatch, SeedEpochMismatch,
+        PrefixMissingPts, PrefixNonIncreasingPts, PrefixErrorItem, Lookahead, Draining,
+        MissingIndex, RoundedAnchor, SuppressNextWarm, DelayFirstReady, ReleaseFirstReady, DecoderReset,
+        StreamChange, DeviceRebind, ProxyReplacement, FormatDiscontinuity, ContentRevision,
+        DisableAsync, ExhaustGeneration, SyntheticPool, PoolExhaustion
+    };
+    NearFrameTestSnapshot nearFrameSnapshotForTest() const;
+    bool setNearFrameInputForTest(NearFrameTestInput input);
+    bool setNearFrameScriptTimingForTest(AVRational timeBase, std::int64_t start);
+    NearFrameReason insertNearFrameForTest(qint64 timelineUs, const AVFrame *frame);
+    void seekPreciseUsForTest(qint64 positionUs);
+    void forceNextSeekCanonicalForTest();
 
     const V1TestOptions m_v1Options;
     const bool m_v1Enabled;
@@ -639,7 +683,7 @@ private:
     void preserveV1();
     void admitV1();
     bool seekV1(int64_t timestamp, bool tail, SeekPerfSample *sample);
-    playback::V1PollResult pollV1(bool probe);
+    playback::V1PollResult pollV1(bool probe, bool recovery = false);
     bool readV1(bool displayFrame, bool* decoderEof, AVFrame* raw);
     void reportV1Error(const playback::V1DecodeError& error);
     V1TestEvent v1Event(V1TestPoint) const;
@@ -668,9 +712,47 @@ private:
         QString file;
         int stream = -1, entry = -1;
         std::uint64_t decoder = 0, mapping = 0;
-        qint64 source = 0, timeline = 0, out = INT64_MAX;
+        qint64 request = 0, source = 0, timeline = 0, sourceIn = 0, out = INT64_MAX;
         bool precise = false;
+        std::uint64_t epoch = 0;
+        bool sameClip(const SeekTarget& other) const {
+            return epoch == other.epoch && decoder == other.decoder && mapping == other.mapping
+                && entry == other.entry && stream == other.stream && file == other.file
+                && sourceIn == other.sourceIn && out == other.out;
+        }
     };
+    using Reason = NearFrameReason;
+    using Route = NearFrameRoute;
+    struct CachedSelection {
+        SeekTarget target;
+        playback::V1Frame image;
+        V1Timing timing;
+        std::size_t bytes;
+    };
+    using History = std::list<CachedSelection>;
+    History m_history;
+    NearFrameTestSnapshot m_nearStats;
+    std::uint64_t m_contentEpoch = 1, m_seedEpoch = 0;
+    playback::V1CursorKey m_seedKey{};
+    V1Timing m_watermark{0, AV_NOPTS_VALUE, 0};
+    int64_t m_gopOrigin = AV_NOPTS_VALUE;
+    Reason m_ingressVeto = Reason::None;
+    bool m_cacheDirty = false, m_recoveringCache = false;
+    bool m_forceCanonical = false, m_skipWarm = false, m_holdReady = false;
+    bool m_syntheticPool = false, m_exhaustPool = false, m_missingIndex = false;
+    std::optional<int64_t> m_testNextSync;
+    std::optional<std::pair<AVRational, int64_t>> m_scriptTiming;
+    qint64 forwardWindow() const;
+    qint64 seekTolerance() const;
+    void invalidateHistory();
+    void cacheEvent(SeekPoint, qint64, Reason = Reason::None) const;
+    void releaseRecord(History::iterator, bool);
+    History::iterator cached(const SeekTarget&);
+    Reason remember(const SeekTarget&, const AVFrame*, V1Timing, std::uint64_t, bool);
+    Reason proveForward(const SeekTarget&, SeekJob&) const;
+    bool tryLocal(const std::shared_ptr<SeekJob>&, Route, const playback::V1Frame&, V1Timing, std::size_t);
+    bool stepLocal(qint64, Route);
+    void seekPreciseUs(qint64);
     bool m_asyncEnabled = false, m_asyncDirty = false, m_asyncPlay = false;
     int m_hwReserve = 0;
     playback::V1Frame m_boundaryFrame;
@@ -702,11 +784,11 @@ private:
     std::optional<int> seekFault(SeekFault) const;
     void seekTrace(SeekPoint, int64_t position = -1) const;
     std::optional<SeekTarget> resolveAsync(qint64, bool) const;
-    void beginAsync(int ms, bool precise);
-    bool dispatchAsync();
+    bool beginAsync(qint64 us, bool precise); // false once a callback superseded it
+    bool dispatchAsync(Route arrow = Route::None);
     void revokeAsync();
     void asyncBarrier(bool keepSeed = false);
-    void discardSeed();
+    void discardSeed(bool retiring = false);
     bool recoverAsync();
     void asyncWake();
     bool deliverAsync(std::uint64_t, int);
@@ -1063,6 +1145,7 @@ private:
     int m_videoStreamIndex = -1;
     bool m_playing = false;
     uint64_t m_startGeneration = 0;
+    uint64_t m_pauses = 0; // pause() calls. Internal seeks also advance m_startGeneration.
     bool m_retryPlayStart = false;
     void invalidatePlayStart();
     void queuePlayStartRetry();
@@ -1119,7 +1202,7 @@ private:
     bool m_pendingSizeRefresh = false;
     double m_playbackSpeed = 1.0;
     QImage m_currentFrameImage;
-    int m_pendingSeekMs = -1;
+    int m_pendingSeekMs = -1, m_pendingSubMs = 0;
     bool m_pendingSeekPrecise = false;
     bool m_seekInProgress = false;
     bool m_suppressUiUpdates = false; // guard against intermediate slider flashes during cross-file seeks
